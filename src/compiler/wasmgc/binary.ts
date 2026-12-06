@@ -59,6 +59,7 @@ export const OP = {
   I32_EQ: 0x46,
   I32_NE: 0x47,
   I32_LT_S: 0x48,
+  I32_LT_U: 0x49,
   I32_GT_S: 0x4a,
   I32_LE_S: 0x4c,
   I32_GE_S: 0x4e,

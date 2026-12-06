@@ -81,6 +81,15 @@ export default function App() {
     runCompileAndExecute(code, optLevel);
   }
 
+  function handleUploadProgram(filename: string, code: string, options?: { switchToCompiler?: boolean }) {
+    setSource(code);
+    setActiveLabel(`Uploaded — ${filename}`);
+    if (options?.switchToCompiler) {
+      setActiveTab('compiler');
+    }
+    runCompileAndExecute(code, optLevel);
+  }
+
   const navItems: Array<{ id: AppTab; label: string }> = [
     { id: 'compiler', label: 'Compiler' },
     { id: 'kernel', label: 'Shen 43.7 Kernel' },
@@ -103,7 +112,7 @@ export default function App() {
             Shen WasmGC
           </button>
 
-          {/* Zone 2: 4 clean single-line text navigation links */}
+          {/* Zone 2: 5 clean single-line text navigation links */}
           <nav aria-label="Primary navigation" className="flex items-center gap-6 overflow-x-auto">
             {navItems.map((item) => {
               const active = activeTab === item.id;
@@ -154,6 +163,7 @@ export default function App() {
             onChangeOptLevel={handleChangeOptLevel}
             onChangeSource={setSource}
             onSelectPreset={handleSelectPreset}
+            onUploadProgram={(filename, code) => handleUploadProgram(filename, code)}
             onCompileAndRun={() => runCompileAndExecute(source, optLevel)}
             compilation={compilation}
             execution={execution}
@@ -167,7 +177,11 @@ export default function App() {
           <BenchmarkSuite onLoadBenchmarkCode={handleLoadBenchmarkCode} />
         )}
         {activeTab === 'superopt' && (
-          <SuperoptView workbenchSource={source} workbenchLabel={activeLabel} />
+          <SuperoptView
+            workbenchSource={source}
+            workbenchLabel={activeLabel}
+            onUploadProgram={(filename, code) => handleUploadProgram(filename, code)}
+          />
         )}
         {activeTab === 'architecture' && <ArchitectureView />}
       </main>

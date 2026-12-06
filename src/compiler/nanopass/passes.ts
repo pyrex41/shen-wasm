@@ -530,6 +530,54 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
 
     const externalFns: Record<string, number> = {};
 
+    // Pre-pass: compute maximum call-site arity for unresolved external symbols so that
+    // partial applications of external kernel functions curry cleanly against a single
+    // canonical Wasm import signature (preventing arity collisions across call sites).
+    const externalMaxArity = new Map<string, number>();
+    function scanExternalArities(e: L1_Expr, bound: Set<string>): void {
+      switch (e.tag) {
+        case 'Num': case 'Str': case 'Bool': case 'Nil': case 'Sym':
+          return;
+        case 'If':
+          scanExternalArities(e.test, bound);
+          scanExternalArities(e.conseq, bound);
+          scanExternalArities(e.alt, bound);
+          return;
+        case 'Let': {
+          scanExternalArities(e.init, bound);
+          const next = new Set(bound);
+          next.add(e.name);
+          scanExternalArities(e.body, next);
+          return;
+        }
+        case 'Lambda': {
+          const next = new Set(bound);
+          next.add(e.param);
+          scanExternalArities(e.body, next);
+          return;
+        }
+        case 'TrapError':
+          scanExternalArities(e.body, bound);
+          scanExternalArities(e.handler, bound);
+          return;
+        case 'App': {
+          for (const a of e.args) scanExternalArities(a, bound);
+          if (e.fn.tag === 'Sym') {
+            const symName = e.fn.name;
+            if (!bound.has(symName) && !defunArity.has(symName) && !KL_PRIMITIVES[symName]) {
+              const prev = externalMaxArity.get(symName) ?? 0;
+              if (e.args.length > prev) externalMaxArity.set(symName, e.args.length);
+            }
+          } else {
+            scanExternalArities(e.fn, bound);
+          }
+          return;
+        }
+      }
+    }
+    for (const d of prog.defuns) scanExternalArities(d.body, new Set(d.params));
+    for (const t of prog.topExprs) scanExternalArities(t, new Set());
+
     function resolve(e: L1_Expr, env: Map<string, string>): L2_Expr {
       switch (e.tag) {
         case 'Num': return { tag: 'Num', value: e.value };
@@ -573,23 +621,8 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
             if (boundVar !== undefined) {
               return { tag: 'DynCall', callee: { tag: 'VarRef', name: boundVar }, args: resolvedArgs };
             }
-            const prim = KL_PRIMITIVES[symName];
-            if (prim && resolvedArgs.length === prim.arity) {
-              return { tag: 'PrimCall', prim: symName, args: resolvedArgs };
-            }
-            if (prim && resolvedArgs.length < prim.arity) {
-              const missing = prim.arity - resolvedArgs.length;
-              const extraParams = Array.from({ length: missing }, (_, i) => rename(`_p${i}`));
-              let body: L2_Expr = {
-                tag: 'PrimCall',
-                prim: symName,
-                args: [...resolvedArgs, ...extraParams.map((p): L2_Expr => ({ tag: 'VarRef', name: p }))],
-              };
-              for (let i = extraParams.length - 1; i >= 0; i--) {
-                body = { tag: 'Lambda', param: extraParams[i], body };
-              }
-              return body;
-            }
+            // Explicit (defun ...) definitions in the program take precedence over standalone
+            // KL_PRIMITIVES fallbacks (e.g., Shen 43.7 kernel definitions of symbol?, empty?, hdstr, pr).
             const arity = defunArity.get(symName);
             if (arity !== undefined) {
               if (resolvedArgs.length === arity) {
@@ -618,8 +651,37 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
               }
               return acc;
             }
-            if (!(symName in externalFns)) {
-              externalFns[symName] = resolvedArgs.length;
+            const prim = KL_PRIMITIVES[symName];
+            if (prim && resolvedArgs.length === prim.arity) {
+              return { tag: 'PrimCall', prim: symName, args: resolvedArgs };
+            }
+            if (prim && resolvedArgs.length < prim.arity) {
+              const missing = prim.arity - resolvedArgs.length;
+              const extraParams = Array.from({ length: missing }, (_, i) => rename(`_p${i}`));
+              let body: L2_Expr = {
+                tag: 'PrimCall',
+                prim: symName,
+                args: [...resolvedArgs, ...extraParams.map((p): L2_Expr => ({ tag: 'VarRef', name: p }))],
+              };
+              for (let i = extraParams.length - 1; i >= 0; i--) {
+                body = { tag: 'Lambda', param: extraParams[i], body };
+              }
+              return body;
+            }
+            const extArity = externalMaxArity.get(symName) ?? resolvedArgs.length;
+            externalFns[symName] = extArity;
+            if (resolvedArgs.length < extArity) {
+              const missing = extArity - resolvedArgs.length;
+              const extraParams = Array.from({ length: missing }, (_, i) => rename(`_p${i}`));
+              let body: L2_Expr = {
+                tag: 'DirectCall',
+                fn: symName,
+                args: [...resolvedArgs, ...extraParams.map((p): L2_Expr => ({ tag: 'VarRef', name: p }))],
+              };
+              for (let i = extraParams.length - 1; i >= 0; i--) {
+                body = { tag: 'Lambda', param: extraParams[i], body };
+              }
+              return body;
             }
             return { tag: 'DirectCall', fn: symName, args: resolvedArgs };
           }
@@ -1576,9 +1638,11 @@ export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Pro
             };
           case 'If':
             if (c.test.tag === 'Bool') {
-              constFolded++;
               const chosen = c.test.value ? c.conseq : c.alt;
-              if (chosen.tag === 'Halt') return optC(chosen.expr);
+              if (chosen.tag === 'Halt') {
+                constFolded++;
+                return optC(chosen.expr);
+              }
             }
             return {
               tag: 'If',
@@ -1618,9 +1682,32 @@ export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Pro
         }
       }
 
+      function spliceLetContinuation(chosen: L6_AExpr, bindName: string, cont: L6_AExpr): L6_AExpr {
+        if (chosen.tag === 'Halt') {
+          return { tag: 'Let', name: bindName, init: chosen.expr, body: cont };
+        }
+        return {
+          tag: 'Let',
+          name: chosen.name,
+          init: chosen.init,
+          body: spliceLetContinuation(chosen.body, bindName, cont),
+        };
+      }
+
       function optA(a: L5_AExpr): L6_AExpr {
         if (a.tag === 'Halt') {
+          // Fold constant-boolean (if true/false conseq alt) regardless of whether chosen branch is Halt or Let
+          if (a.expr.tag === 'If' && a.expr.test.tag === 'Bool') {
+            constFolded++;
+            return optA(a.expr.test.value ? a.expr.conseq : a.expr.alt);
+          }
           return { tag: 'Halt', expr: optC(a.expr) };
+        }
+        if (a.init.tag === 'If' && a.init.test.tag === 'Bool') {
+          constFolded++;
+          const chosen = optA(a.init.test.value ? a.init.conseq : a.init.alt);
+          const rest = optA(a.body);
+          return spliceLetContinuation(chosen, a.name, rest);
         }
         const init = optC(a.init);
         const body = optA(a.body);

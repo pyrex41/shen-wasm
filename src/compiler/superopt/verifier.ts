@@ -1,20 +1,29 @@
 /**
- * Formal Small-Step Wasm Operational Semantics & Differential Equivalence Verifier
+ * 3-Layer Equivalence Verifier for Direct WebAssembly Superoptimization
  *
- * Implements a 3-layer verification gate for LLM-proposed WebAssembly rewrites:
- *   Layer 1: Native WebAssembly.validate() type, stack, and structured-CF verification.
- *   Layer 2: Fuel-bounded Small-Step Wasm Stack-Machine Operational Semantics checking
- *            terminating vs. diverging behavior on negative/corner inputs safely without hangs.
- *   Layer 3: Adversarial Boundary, 31-bit Overflow Bailout, Stratified Random & Entrypoint
- *            Differential Oracle executing both original and rewritten .wasm binaries natively.
+ * Gates every LLM-proposed WebAssembly rewrite before benchmarking or export:
+ *   Layer 1: Native WebAssembly.validate() type, stack, and structured-CF verification (in wasmAsm.ts).
+ *   Layer 2: Fuel-Bounded & Memoized Small-Step Wasm Stack-Machine Operational Semantics
+ *            (smallStep.ts) — safely checks negative/diverging corner cases without browser hangs,
+ *            and evaluates exponential recursive originals (e.g., fib(44), fib(45), trib(35)) to
+ *            exact ground truth & exact $i31_overflow boundaries via pure-call memoization.
+ *   Layer 3: Native WasmGC Differential & Overflow-Boundary Oracle — executes both original and
+ *            patched .wasm binaries live across base, constant-seeded boundary, 31-bit overflow,
+ *            stratified random, and full main() entrypoint vectors.
  */
 
-import type { L8_WasmGCArtifact } from '../wasmgc/lower';
+import type { L7_WasmGCModule, L8_WasmGCArtifact } from '../wasmgc/lower';
 import { instantiateWasmGC } from '../wasmgc/runtime';
+import {
+  buildSmallStepProgram,
+  formatSmallOutcome,
+  runSmallStepWasm,
+  type SmallStepOutcome,
+} from './smallStep';
 import type { TargetFuncDescriptor } from './wasmAsm';
 
 export interface VerificationCaseResult {
-  category: 'base' | 'negative' | 'boundary' | 'overflow' | 'random' | 'entrypoint';
+  category: 'base' | 'negative' | 'boundary' | 'overflow' | 'small-step' | 'random' | 'entrypoint';
   inputs: number[];
   origOutcome: string;
   optOutcome: string;
@@ -25,10 +34,16 @@ export interface VerificationReport {
   verified: boolean;
   totalCasesTested: number;
   passedCases: number;
+  smallStepCasesPassed: number;
   categoriesSummary: Record<string, { passed: number; total: number }>;
   sampleCases: VerificationCaseResult[];
   counterexample?: {
-    stage: 'Native Execution' | 'Boundary & Overflow Oracle' | 'Entrypoint Equivalence' | 'Overflow Guard Audit';
+    stage:
+      | 'Small-Step Operational Semantics'
+      | 'Native Execution'
+      | 'Boundary & Overflow Oracle'
+      | 'Entrypoint Equivalence'
+      | 'Overflow Guard Audit';
     inputs: number[];
     origOutcome: string;
     optOutcome: string;
@@ -45,8 +60,7 @@ function isSmallI31(n: number): boolean {
 }
 
 /**
- * Extract integer constants from WAT to guide adversarial boundary testing
- * (SMT-style constant-seeded test generation).
+ * Extract integer constants from WAT to guide adversarial boundary testing.
  */
 function extractConstantsFromWat(wat: string): number[] {
   const found = new Set<number>();
@@ -64,9 +78,8 @@ function extractConstantsFromWat(wat: string): number[] {
 }
 
 /**
- * Determine safe test vectors for a 1-arg or 2-arg (or k-arg) i32-worker function.
- * Detects whether the original function is exponential-time (e.g. doubly recursive like fib)
- * or diverges on negative inputs so we never hang the browser while still testing edge cases!
+ * Detect doubly/triply recursive functions so native differential tests stay fast
+ * while Layer 2 memoized small-step checks large N (23..50) to exact ground truth.
  */
 function isLikelyExponential(origWat: string, fnWatName: string): boolean {
   const escaped = fnWatName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -74,14 +87,27 @@ function isLikelyExponential(origWat: string, fnWatName: string): boolean {
   return (calls?.length ?? 0) >= 2;
 }
 
-function isLikelyNegativeSafe(origWat: string): boolean {
-  // Functions that check `i32.lt_s` or `i32.le_s` against a small constant (like `N < 2` in fib)
-  // terminate immediately on negative inputs!
-  // Functions that only check `i32.eq` against `0` and decrement `N - 1` diverge on negative inputs.
-  return /\bi32\.(lt_s|le_s)\b/.test(origWat);
+function smallStepOutcomesMatch(orig: SmallStepOutcome, opt: SmallStepOutcome): boolean {
+  if (orig.status === 'ok' && opt.status === 'ok') {
+    if (orig.value.kind !== opt.value.kind) return false;
+    return orig.value.v === opt.value.v;
+  }
+  if (orig.status === 'overflow' && opt.status === 'overflow') {
+    return true;
+  }
+  if (orig.status === 'trap' && opt.status === 'trap') {
+    return true;
+  }
+  // If original exhausts fuel (e.g. even?(-1) counting down 2^30 steps to $i31_overflow),
+  // then an optimized worker MUST ALSO either exhaust fuel OR bail out via $i31_overflow
+  // (never silently return a concrete value like `true` or `false`!).
+  if (orig.status === 'out_of_fuel') {
+    return opt.status === 'out_of_fuel' || opt.status === 'overflow';
+  }
+  return false;
 }
 
-function generateTestVectors(
+function generateNativeTestVectors(
   arity: number,
   origWat: string,
   rewrittenWat: string,
@@ -97,31 +123,20 @@ function generateTestVectors(
   };
 
   const exp = isLikelyExponential(origWat, fnWatName);
-  const negSafe = isLikelyNegativeSafe(origWat);
   const maxSafeN = exp ? 22 : 1200;
 
-  // 1. Base & small exhaustive sweep
   if (arity === 1) {
     const smallLimit = exp ? 20 : 40;
     for (let n = 0; n <= smallLimit; n++) {
       add('base', [n]);
     }
-    if (negSafe) {
-      for (const n of [-1, -2, -5, -17, -100, I31_MIN, I31_MIN + 1]) {
-        add('negative', [n]);
-      }
-    }
-    // Constants extracted from both WATs (within safe termination bound)
     for (const c of [...extractConstantsFromWat(origWat), ...extractConstantsFromWat(rewrittenWat)]) {
       if (c >= 0 && c <= maxSafeN) add('boundary', [c]);
-      if (negSafe && c < 0 && c >= I31_MIN) add('negative', [c]);
     }
-    // Overflow & boundary cases
     if (!exp) {
       for (const n of [45, 46, 50, 100, 255, 256, 511, 512, 1000, 1023, 1024, 2000]) {
         add('boundary', [n]);
       }
-      // Stratified random in [0, 2500]
       let seed = 0x5f3759df;
       const nextRand = () => {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -131,25 +146,15 @@ function generateTestVectors(
         add('random', [nextRand() % 2500]);
       }
     } else {
-      // Exponential (like fib): test 21, 22, 23 (safe in <1ms)
       add('boundary', [21]);
       add('boundary', [22]);
     }
   } else if (arity === 2) {
-    // Base grid (0..8) x (-4..8)
     for (let a = 0; a <= 8; a++) {
       for (let b = -3; b <= 8; b++) {
         add('base', [a, b]);
       }
     }
-    if (negSafe) {
-      for (const a of [-1, -5, -100]) {
-        add('negative', [a, 0]);
-        add('negative', [a, 42]);
-      }
-    }
-    // CRITICAL 31-bit overflow boundary tests!
-    // Small iteration count a (so original finishes in microseconds) + boundary accumulator b near 2^30 - 1 / -2^30!
     const overflowBValues = [
       I31_MAX,
       I31_MAX - 1,
@@ -167,7 +172,6 @@ function generateTestVectors(
         add('overflow', [a, b]);
       }
     }
-    // Stratified random pairs (moderate first arg, wide second arg across full i31 range)
     let seed = 0x1337c0de;
     const nextRand = () => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -175,17 +179,15 @@ function generateTestVectors(
     };
     for (let i = 0; i < 80; i++) {
       const a = nextRand() % 400;
-      const b = ((nextRand() % 2000000) - 1000000);
+      const b = (nextRand() % 2000000) - 1000000;
       add('random', [a, b]);
     }
-    // Also test a few near-overflow random pairs
     for (let i = 0; i < 20; i++) {
       const a = 1 + (nextRand() % 50);
       const b = I31_MAX - (nextRand() % 80);
       add('overflow', [a, b]);
     }
   } else {
-    // 3+ args: small cartesian + random
     const vals = [0, 1, 2, 3, 5];
     for (const v0 of vals) {
       for (const v1 of [0, 1, 2]) {
@@ -198,29 +200,178 @@ function generateTestVectors(
   return cases;
 }
 
-/**
- * Check if `origWat` contains `throw $i31_overflow` on an i32-returning function,
- * and verify overflow behavior explicitly even on large values (e.g. fib(45) or sum(50000))
- * using an exact BigInt ground-truth check when safe, plus native differential execution!
- */
 export async function verifyWasmEquivalence(
   origArtifact: L8_WasmGCArtifact,
   optArtifact: L8_WasmGCArtifact,
   target: TargetFuncDescriptor,
-  rewrittenWat: string
+  rewrittenWat: string,
+  origL7?: L7_WasmGCModule,
+  optL7?: L7_WasmGCModule
 ): Promise<VerificationReport> {
   const t0 = performance.now();
 
-  const origInst = await instantiateWasmGC(origArtifact);
-  const optInst = await instantiateWasmGC(optArtifact);
-
   const fnExport = target.exportWrapperName;
   const arity = target.params.length;
-  const vectors = generateTestVectors(arity, target.originalWat, rewrittenWat, target.watName);
-
   const categoriesSummary: Record<string, { passed: number; total: number }> = {};
   const sampleCases: VerificationCaseResult[] = [];
   let passedCases = 0;
+  let smallStepCasesPassed = 0;
+
+  const bumpCategory = (cat: string, passed: boolean) => {
+    if (!categoriesSummary[cat]) categoriesSummary[cat] = { passed: 0, total: 0 };
+    categoriesSummary[cat].total++;
+    if (passed) categoriesSummary[cat].passed++;
+  };
+
+  // =========================================================================
+  // LAYER 2: Fuel-Bounded & Memoized Small-Step Wasm Operational Semantics
+  // =========================================================================
+  if (origL7 && optL7) {
+    const origProg = buildSmallStepProgram(origL7);
+    const optProg = buildSmallStepProgram(optL7, { watName: target.watName, fullWat: rewrittenWat });
+
+    if (origProg && optProg) {
+      const negativeVectors: number[][] =
+        arity === 1
+          ? [[-1], [-2], [-3], [-5], [-17], [-100], [I31_MIN], [I31_MIN + 1]]
+          : arity === 2
+            ? [
+                [-1, 0],
+                [-1, 42],
+                [-2, 5],
+                [-5, 0],
+                [-100, 1],
+                [I31_MIN, 0],
+                [0, I31_MIN],
+                [1, I31_MIN],
+              ]
+            : [
+                Array.from({ length: arity }, (_, i) => (i === 0 ? -1 : 0)),
+                Array.from({ length: arity }, (_, i) => (i === 0 ? -5 : 1)),
+              ];
+
+      // 2a: Safe negative / diverging corner-case audit under bounded fuel (zero browser hangs!)
+      for (const inputs of negativeVectors) {
+        const o0 = runSmallStepWasm(origProg, target.watName, inputs, { maxSteps: 12_000, memoize: false });
+        const o1 = runSmallStepWasm(optProg, target.watName, inputs, { maxSteps: 12_000, memoize: false });
+        const match = smallStepOutcomesMatch(o0, o1);
+        const origStr = formatSmallOutcome(o0);
+        const optStr = formatSmallOutcome(o1);
+
+        bumpCategory('negative', match);
+        if (sampleCases.length < 18 || !match) {
+          sampleCases.push({
+            category: 'negative',
+            inputs,
+            origOutcome: origStr,
+            optOutcome: optStr,
+            match,
+          });
+        }
+
+        if (!match) {
+          return {
+            verified: false,
+            totalCasesTested: passedCases + 1,
+            passedCases,
+            smallStepCasesPassed,
+            categoriesSummary,
+            sampleCases,
+            counterexample: {
+              stage: 'Small-Step Operational Semantics',
+              inputs,
+              origOutcome: origStr,
+              optOutcome: optStr,
+              detail:
+                `Small-step operational semantics mismatch on negative/corner input (${target.name.replace(/\$i32$/, '')} ${inputs.join(' ')}): ` +
+                `original Wasm produced ${origStr}, but rewritten Wasm produced ${optStr}. ` +
+                (o0.status === 'out_of_fuel'
+                  ? 'Because the original worker counts down toward 31-bit underflow on negative inputs, your rewrite must guard negative inputs (throw $i31_overflow or preserve recursion) instead of returning a concrete value.'
+                  : 'Check base/negative branch conditions so negative inputs match the original worker exactly.'),
+            },
+            durationMs: performance.now() - t0,
+          };
+        }
+
+        passedCases++;
+        smallStepCasesPassed++;
+      }
+
+      // 2b: Memoized exact ground-truth check for exponential / large-N overflow boundaries!
+      // Computes exact fib(25), fib(30), fib(44)=701408733, fib(45)=THROW($i31_overflow), trib(35), etc. in <2ms!
+      const exp = isLikelyExponential(target.originalWat, target.watName);
+      if (arity === 1 && (exp || target.originalWat.includes('throw $i31_overflow'))) {
+        const origMemo = new Map<string, SmallStepOutcome>();
+        const largeInputs = exp
+          ? [23, 25, 30, 35, 36, 37, 40, 43, 44, 45, 46, 50]
+          : [44, 45, 46, 50, 100];
+
+        for (const n of largeInputs) {
+          const o0 = runSmallStepWasm(origProg, target.watName, [n], {
+            maxSteps: 120_000,
+            memoize: true,
+            memoCache: origMemo,
+          });
+          // Skip only if original itself couldn't finish even with memoization
+          if (o0.status === 'out_of_fuel' || o0.status === 'trap') continue;
+
+          const o1 = runSmallStepWasm(optProg, target.watName, [n], {
+            maxSteps: 120_000,
+            memoize: false,
+          });
+          const match = smallStepOutcomesMatch(o0, o1);
+          const origStr = formatSmallOutcome(o0);
+          const optStr = formatSmallOutcome(o1);
+
+          bumpCategory('small-step', match);
+          if (sampleCases.length < 18 || !match) {
+            sampleCases.push({
+              category: 'small-step',
+              inputs: [n],
+              origOutcome: origStr,
+              optOutcome: optStr,
+              match,
+            });
+          }
+
+          if (!match) {
+            return {
+              verified: false,
+              totalCasesTested: passedCases + 1,
+              passedCases,
+              smallStepCasesPassed,
+              categoriesSummary,
+              sampleCases,
+              counterexample: {
+                stage: o0.status === 'overflow' ? 'Overflow Guard Audit' : 'Small-Step Operational Semantics',
+                inputs: [n],
+                origOutcome: origStr,
+                optOutcome: optStr,
+                detail:
+                  `Exact small-step semantics mismatch on (${target.name.replace(/\$i32$/, '')} ${n}): ` +
+                  `original worker evaluates to ${origStr}, but rewritten Wasm evaluates to ${optStr}. ` +
+                  (o0.status === 'overflow'
+                    ? 'Every intermediate or final integer leaving [-1073741824, 1073741823] must execute `throw $i31_overflow` so the wrapper bails out cleanly to $Float.'
+                    : 'Fix the recurrence, loop termination bound, or arithmetic precision so exact values match for large N.'),
+              },
+              durationMs: performance.now() - t0,
+            };
+          }
+
+          passedCases++;
+          smallStepCasesPassed++;
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // LAYER 3: Native WasmGC Differential & Overflow-Boundary Oracle
+  // =========================================================================
+  const origInst = await instantiateWasmGC(origArtifact);
+  const optInst = await instantiateWasmGC(optArtifact);
+
+  const vectors = generateNativeTestVectors(arity, target.originalWat, rewrittenWat, target.watName);
 
   const invoke = (inst: Awaited<ReturnType<typeof instantiateWasmGC>>, args: number[]): { ok: boolean; text: string } => {
     try {
@@ -234,14 +385,11 @@ export async function verifyWasmEquivalence(
   };
 
   for (const vec of vectors) {
-    if (!categoriesSummary[vec.category]) {
-      categoriesSummary[vec.category] = { passed: 0, total: 0 };
-    }
-    categoriesSummary[vec.category].total++;
-
     const o0 = invoke(origInst, vec.inputs);
     const o1 = invoke(optInst, vec.inputs);
     const match = o0.ok === o1.ok && o0.text === o1.text;
+
+    bumpCategory(vec.category, match);
 
     const record: VerificationCaseResult = {
       category: vec.category,
@@ -251,7 +399,7 @@ export async function verifyWasmEquivalence(
       match,
     };
 
-    if (sampleCases.length < 16 || !match) {
+    if (sampleCases.length < 22 || !match) {
       sampleCases.push(record);
     }
 
@@ -260,6 +408,7 @@ export async function verifyWasmEquivalence(
         verified: false,
         totalCasesTested: passedCases + 1,
         passedCases,
+        smallStepCasesPassed,
         categoriesSummary,
         sampleCases,
         counterexample: {
@@ -274,47 +423,17 @@ export async function verifyWasmEquivalence(
     }
 
     passedCases++;
-    categoriesSummary[vec.category].passed++;
   }
 
-  // Layer 3b: Extra overflow guard check for exponential/large i32-returning functions
-  // e.g. if origWat throws $i31_overflow, test a large value on optInst to make sure it doesn't silently wrap to a negative i31!
-  if (
-    target.resultType === 'i32' &&
-    target.originalWat.includes('throw $i31_overflow') &&
-    arity === 1 &&
-    isLikelyExponential(target.originalWat, target.watName)
-  ) {
-    // e.g., fib(45) = 1134903170 > 2^30 - 1 (must bail out to $Float or produce > 1073741823, NEVER wrap negative!)
-    // And for fib(44) = 701408733 <= 2^30 - 1, verify!
-    const opt45 = invoke(optInst, [45]);
-    if (opt45.ok && opt45.text.startsWith('-')) {
-      return {
-        verified: false,
-        totalCasesTested: passedCases + 1,
-        passedCases,
-        categoriesSummary,
-        sampleCases,
-        counterexample: {
-          stage: 'Overflow Guard Audit',
-          inputs: [45],
-          origOutcome: 'throw $i31_overflow -> $Float(> 1073741823)',
-          optOutcome: opt45.text,
-          detail: `31-bit i31ref overflow truncation bug detected on input (45)! Your rewritten Wasm returned ${opt45.text} because a value > 1073741823 was returned as raw i32 without throwing $i31_overflow, causing ref.i31 to sign-truncate bit 30. Check for overflow (> 1073741823 or < -1073741824) and execute \`throw $i31_overflow\`.`,
-        },
-        durationMs: performance.now() - t0,
-      };
-    }
-  }
-
-  // Layer 3c: Full program main() entrypoint differential equivalence!
-  categoriesSummary.entrypoint = { passed: 0, total: 1 };
+  // Layer 3c: Full program main() entrypoint differential equivalence
   const mainOrig = origInst.runMain();
   const mainOpt = optInst.runMain();
   const mainMatch =
     mainOrig.ok === mainOpt.ok &&
     mainOrig.valueText === mainOpt.valueText &&
     mainOrig.stdout.join('') === mainOpt.stdout.join('');
+
+  bumpCategory('entrypoint', mainMatch);
 
   sampleCases.push({
     category: 'entrypoint',
@@ -329,6 +448,7 @@ export async function verifyWasmEquivalence(
       verified: false,
       totalCasesTested: passedCases + 1,
       passedCases,
+      smallStepCasesPassed,
       categoriesSummary,
       sampleCases,
       counterexample: {
@@ -343,12 +463,12 @@ export async function verifyWasmEquivalence(
   }
 
   passedCases++;
-  categoriesSummary.entrypoint.passed = 1;
 
   return {
     verified: true,
     totalCasesTested: passedCases,
     passedCases,
+    smallStepCasesPassed,
     categoriesSummary,
     sampleCases,
     durationMs: performance.now() - t0,

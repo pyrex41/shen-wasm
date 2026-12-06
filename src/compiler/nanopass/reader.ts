@@ -22,21 +22,30 @@ type Token =
   | { kind: 'str'; value: string; pos: number }
   | { kind: 'atom'; text: string; pos: number };
 
-const DELIM = new Set(['(', ')', '[', ']', ' ', '\t', '\r', '\n', '"', ';']);
+const DELIM = new Set(['(', ')', '[', ']', ' ', '\t', '\r', '\n', '"']);
 
 export function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
   const n = source.length;
+  let atLineStart = true;
 
   while (i < n) {
     const ch = source[i];
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
       i++;
       continue;
     }
-    // Line comments starting with ;
-    if (ch === ';') {
+    if (ch === '\n') {
+      i++;
+      atLineStart = true;
+      continue;
+    }
+    // Line comments: start-of-line `;`, `;;`, or Shen `\\`
+    if (
+      (ch === ';' && (atLineStart || (i + 1 < n && source[i + 1] === ';'))) ||
+      (ch === '\\' && i + 1 < n && source[i + 1] === '\\')
+    ) {
       while (i < n && source[i] !== '\n') i++;
       continue;
     }
@@ -44,11 +53,13 @@ export function tokenize(source: string): Token[] {
     if (ch === '\\' && i + 1 < n && source[i + 1] === '*') {
       i += 2;
       while (i + 1 < n && !(source[i] === '*' && source[i + 1] === '\\')) {
+        if (source[i] === '\n') atLineStart = true;
         i++;
       }
       i += 2;
       continue;
     }
+    atLineStart = false;
     if (ch === '(') {
       tokens.push({ kind: 'lparen', pos: i++ });
       continue;
@@ -76,12 +87,8 @@ export function tokenize(source: string): Token[] {
           closed = true;
           break;
         }
-        // In Shen KLambda, strings contain literal newlines and standard escapes
-        if (c === '\\' && i + 1 < n && (source[i + 1] === '"' || source[i + 1] === '\\')) {
-          val += source[i + 1];
-          i += 2;
-          continue;
-        }
+        // Per the official Shen KLambda spec, string literals contain raw characters
+        // (including literal newlines and backslashes) until the next double quote.
         val += c;
         i++;
       }

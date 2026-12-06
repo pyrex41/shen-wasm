@@ -27,7 +27,7 @@ export const KL_PRIMITIVES: Record<string, PrimMeta> = {
   // Arithmetic
   '+': { name: '+', arity: 2, pure: true, category: 'arithmetic', wasmgcLowering: 'i31 fast-path i32.add / $Float f64.add' },
   '-': { name: '-', arity: 2, pure: true, category: 'arithmetic', wasmgcLowering: 'i31 fast-path i32.sub / $Float f64.sub' },
-  '*': { name: '*', arity: 2, pure: true, category: 'arithmetic', wasmgcLowering: 'i31 fast-path i32.mul / $Float f64.mul' },
+  '*': { name: '*', arity: 2, pure: true, category: 'arithmetic', wasmgcLowering: 'f64.mul -> i31ref if exact int else $Float (overflow-safe)' },
   '/': { name: '/', arity: 2, pure: true, category: 'arithmetic', wasmgcLowering: 'f64.div -> i31ref if exact int else $Float' },
 
   // Comparisons

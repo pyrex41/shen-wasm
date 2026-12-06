@@ -203,6 +203,7 @@ export async function runCegisSuperopt(params: {
   programName: string;
   klambdaSource: string;
   targetFnName?: string;
+  model?: string;
   maxAttempts?: number;
   apiBaseUrl?: string;
   onProgress?: (statusText: string, attemptsSoFar: CegisAttemptRecord[]) => void;
@@ -211,6 +212,7 @@ export async function runCegisSuperopt(params: {
     programName,
     klambdaSource,
     targetFnName,
+    model,
     maxAttempts = 3,
     apiBaseUrl = '',
     onProgress,
@@ -230,13 +232,13 @@ export async function runCegisSuperopt(params: {
 
   const target = (targetFnName ? targets.find((t) => t.name === targetFnName) : undefined) ?? targets[0];
   const attempts: CegisAttemptRecord[] = [];
-  let modelUsed = 'gemini-4-hydrogen';
+  let modelUsed = model?.trim() || 'gemini-4-hydrogen';
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     onProgress?.(
       attempt === 1
-        ? `Round 1/${maxAttempts}: Requesting Wasm rewrite & formal proof from Gemini...`
-        : `Round ${attempt}/${maxAttempts}: Sending verifier counterexample back to Gemini (CEGIS repair)...`,
+        ? `Round 1/${maxAttempts}: Requesting Wasm rewrite & proof sketch from ${modelUsed}...`
+        : `Round ${attempt}/${maxAttempts}: Sending verifier counterexample back to ${modelUsed} (CEGIS repair)...`,
       [...attempts]
     );
 
@@ -247,6 +249,7 @@ export async function runCegisSuperopt(params: {
       body: JSON.stringify({
         programName,
         klambdaSource,
+        ...(model?.trim() ? { model: model.trim() } : {}),
         targetFn: target,
         previousAttempts: attempts.map((a) => ({
           attempt: a.attempt,
@@ -308,7 +311,7 @@ export async function runCegisSuperopt(params: {
     }
 
     onProgress?.(
-      `Round ${attempt}/${maxAttempts}: Running formal boundary, overflow & differential equivalence oracle...`,
+      `Round ${attempt}/${maxAttempts}: Running small-step semantics, overflow boundary & differential oracle...`,
       [...attempts]
     );
 
@@ -316,10 +319,17 @@ export async function runCegisSuperopt(params: {
       compiled.artifact,
       patched.artifact,
       target,
-      patched.rewrittenWat
+      patched.rewrittenWat,
+      compiled.l7Module,
+      patched.patchedL7
     );
 
     if (!verification.verified) {
+      const ceStage = verification.counterexample?.stage ?? 'Equivalence Oracle';
+      const layerPrefix =
+        ceStage === 'Small-Step Operational Semantics' || ceStage === 'Overflow Guard Audit'
+          ? 'Layer 2'
+          : 'Layer 3';
       attempts.push({
         attempt,
         status: 'rejected',
@@ -329,7 +339,7 @@ export async function runCegisSuperopt(params: {
         extraLocals: prop.extraLocals ?? [],
         rewrittenWat: patched.rewrittenWat,
         opCount: patched.opCount,
-        failureStage: `Layer 3: ${verification.counterexample?.stage ?? 'Equivalence Oracle'}`,
+        failureStage: `${layerPrefix}: ${ceStage}`,
         failureDetail: verification.counterexample?.detail ?? 'Equivalence mismatch detected.',
         verification,
         proofObligations: prop.proofObligations,
@@ -385,5 +395,133 @@ export async function runCegisSuperopt(params: {
     target,
     attempts,
     error: `All ${maxAttempts} CEGIS attempts were rejected by the equivalence verifier — original O2 binary preserved safely.`,
+  };
+}
+
+/**
+ * Offline/Manual verification path (Skip AI):
+ * Parses user-written flat Wasm instructions (including optional `(local $name i32|i64)` lines),
+ * splices them into the L7 binary, runs all 3 verification layers, and benchmarks live against O2.
+ */
+export async function runManualWasmVerifyAndBenchmark(params: {
+  klambdaSource: string;
+  targetFnName?: string;
+  rawBodyText: string;
+}): Promise<SuperoptSessionResult> {
+  const { klambdaSource, targetFnName, rawBodyText } = params;
+  const compiled = compileKLambdaToWasmGC(klambdaSource, { optLevel: 'O2' });
+  if (!compiled.ok || !compiled.artifact || !compiled.l7Module) {
+    throw new Error(`O2 compilation failed: ${compiled.error ?? 'unknown error'}`);
+  }
+  const targets = extractSuperoptTargets(compiled.l7Module);
+  if (targets.length === 0) {
+    throw new Error('No unboxed i32-worker hot paths found in this program.');
+  }
+  const target = (targetFnName ? targets.find((t) => t.name === targetFnName) : undefined) ?? targets[0];
+
+  const extraLocals: ExtraLocalSpec[] = [];
+  const instructions: string[] = [];
+  for (const rawLine of rawBodyText.split('\n')) {
+    const clean = rawLine.replace(/;;.*$/, '').trim();
+    if (!clean) continue;
+    const locMatch = clean.match(/^\(local\s+(\$[^\s()]+)\s+(i32|i64)\)$/);
+    if (locMatch) {
+      extraLocals.push({ name: locMatch[1], type: locMatch[2] as 'i32' | 'i64' });
+    } else {
+      instructions.push(clean);
+    }
+  }
+
+  const t0 = performance.now();
+  const emptyProof: ProofObligations = {
+    domain: `∀ args ∈ [-2^30, 2^30 - 1]^${target.params.length}`,
+    invariant: 'Manual user-provided Wasm rewrite (verified locally without AI).',
+    overflowPreservation: 'Checked directly by Layer 2 small-step semantics & Layer 3 differential oracle.',
+    steps: ['Assembled flat Wasm instructions and validated via WebAssembly.validate().', 'Checked negative/diverging and large-N overflow semantics in small-step interpreter.', 'Verified live differential equivalence and main() output against O2.'],
+  };
+
+  const patched = patchL7WithRewrittenFunction(compiled.l7Module, target.name, extraLocals, instructions);
+  if (!patched.ok || !patched.artifact || !patched.rewrittenWat) {
+    const attempt: CegisAttemptRecord = {
+      attempt: 1,
+      status: 'rejected',
+      strategy: 'Manual Wasm Rewrite',
+      explanation: 'User-edited Wasm instructions evaluated locally (AI skipped).',
+      instructions,
+      extraLocals,
+      failureStage: patched.stage === 'validate' ? 'Layer 1: WebAssembly.validate()' : 'Layer 1: Wasm Assembler',
+      failureDetail: patched.error ?? 'Failed to assemble or validate Wasm bytecode.',
+      proofObligations: emptyProof,
+      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by 3-layer verifier.',
+      llmMs: performance.now() - t0,
+    };
+    return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
+  }
+
+  const verification = await verifyWasmEquivalence(
+    compiled.artifact,
+    patched.artifact,
+    target,
+    patched.rewrittenWat,
+    compiled.l7Module,
+    patched.patchedL7
+  );
+
+  if (!verification.verified) {
+    const ceStage = verification.counterexample?.stage ?? 'Equivalence Oracle';
+    const layerPrefix =
+      ceStage === 'Small-Step Operational Semantics' || ceStage === 'Overflow Guard Audit'
+        ? 'Layer 2'
+        : 'Layer 3';
+    const attempt: CegisAttemptRecord = {
+      attempt: 1,
+      status: 'rejected',
+      strategy: 'Manual Wasm Rewrite',
+      explanation: 'User-edited Wasm instructions evaluated locally (AI skipped).',
+      instructions,
+      extraLocals,
+      rewrittenWat: patched.rewrittenWat,
+      opCount: patched.opCount,
+      failureStage: `${layerPrefix}: ${ceStage}`,
+      failureDetail: verification.counterexample?.detail ?? 'Equivalence mismatch detected.',
+      verification,
+      proofObligations: emptyProof,
+      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by 3-layer verifier.',
+      llmMs: performance.now() - t0,
+    };
+    return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
+  }
+
+  const winner: CegisAttemptRecord = {
+    attempt: 1,
+    status: 'passed',
+    strategy: 'Manual Wasm Rewrite',
+    explanation: 'User-edited Wasm instructions verified locally (AI skipped).',
+    instructions,
+    extraLocals,
+    rewrittenWat: patched.rewrittenWat,
+    opCount: patched.opCount,
+    verification,
+    proofObligations: emptyProof,
+    lean4Theorem: '-- Skipped AI generation; manual rewrite verified locally by 3-layer verifier.',
+    llmMs: performance.now() - t0,
+  };
+
+  const benchmark = await benchmarkArtifacts(
+    compiled.artifact,
+    patched.artifact,
+    target.originalOpCount,
+    patched.opCount ?? instructions.length
+  );
+
+  return {
+    ok: true,
+    verified: true,
+    model: 'manual (offline)',
+    target,
+    attempts: [winner],
+    winningAttempt: winner,
+    winningArtifact: patched.artifact,
+    benchmark,
   };
 }

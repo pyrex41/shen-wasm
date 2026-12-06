@@ -10,6 +10,24 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const SUPEROPT_MODEL = 'gemini-4-hydrogen';
+const DEPRECATED_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+]);
+
+function supportsMediumThinking(model: string): boolean {
+  return (
+    model === 'gemini-4-hydrogen' ||
+    model === 'gemini-4-neon' ||
+    model === 'gemini-4-argon' ||
+    model === 'gemini-4-carbon'
+  );
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -37,6 +55,7 @@ interface PreviousAttempt {
 interface ProposeRequestBody {
   programName: string;
   klambdaSource: string;
+  model?: string;
   targetFn: {
     name: string;
     watName: string;
@@ -160,6 +179,14 @@ function validateProposeBody(body: unknown): { ok: true; data: ProposeRequestBod
   ) {
     return { ok: false, error: 'Invalid targetFn specification.' };
   }
+  if (b.model !== undefined && b.model !== '') {
+    if (typeof b.model !== 'string' || !/^[a-zA-Z0-9._-]{1,80}$/.test(b.model.trim())) {
+      return { ok: false, error: 'Invalid model identifier.' };
+    }
+    if (DEPRECATED_MODELS.has(b.model.trim())) {
+      return { ok: false, error: `Model "${b.model.trim()}" is deprecated and unsupported.` };
+    }
+  }
   if (b.previousAttempts !== undefined) {
     if (!Array.isArray(b.previousAttempts) || b.previousAttempts.length > 6) {
       return { ok: false, error: 'Invalid previousAttempts array.' };
@@ -173,7 +200,11 @@ async function startServer() {
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, hasGeminiKey: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY') });
+    res.json({
+      ok: true,
+      model: SUPEROPT_MODEL,
+      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+    });
   });
 
   app.post('/api/superopt/propose', async (req: Request, res: Response) => {
@@ -183,7 +214,8 @@ async function startServer() {
       return;
     }
 
-    const { programName, klambdaSource, targetFn, previousAttempts = [] } = parsed.data;
+    const { programName, klambdaSource, targetFn, previousAttempts = [], model } = parsed.data;
+    const requestedModel = model?.trim() || SUPEROPT_MODEL;
 
     let ai: GoogleGenAI;
     try {
@@ -227,13 +259,15 @@ async function startServer() {
 
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: requestedModel,
         contents: userPrompt,
         config: {
           systemInstruction: SUPEROPT_SYSTEM_INSTRUCTION,
           responseMimeType: 'application/json',
           responseSchema: RESPONSE_SCHEMA,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          ...(supportsMediumThinking(requestedModel)
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
+            : {}),
         },
       });
 
@@ -244,7 +278,7 @@ async function startServer() {
       }
 
       const proposal = JSON.parse(rawText);
-      res.json({ ok: true, model: 'gemini-4-hydrogen', proposal });
+      res.json({ ok: true, model: requestedModel, proposal });
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       const statusMatch = msg.match(/\b(400|403|404|429|500|503)\b/);

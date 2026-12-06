@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   FileCode2,
   Play,
   Terminal,
+  Upload,
 } from 'lucide-react';
 import type { CompileOptLevel } from '../compiler/nanopass/ast';
 import type { CompilationResult } from '../compiler/pipeline';
@@ -21,6 +22,7 @@ interface CompilerWorkbenchProps {
   onChangeOptLevel: (next: CompileOptLevel) => void;
   onChangeSource: (next: string) => void;
   onSelectPreset: (id: string) => void;
+  onUploadProgram: (filename: string, code: string) => void;
   onCompileAndRun: () => void;
   compilation: CompilationResult | null;
   execution: ExecutionResult | null;
@@ -46,6 +48,7 @@ export function CompilerWorkbench({
   onChangeOptLevel,
   onChangeSource,
   onSelectPreset,
+  onUploadProgram,
   onCompileAndRun,
   compilation,
   execution,
@@ -56,6 +59,30 @@ export function CompilerWorkbench({
   const [showGrammar, setShowGrammar] = useState(false);
   const [comparePrev, setComparePrev] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB limit for KLambda/Shen source files
+
+  async function loadUploadedFile(file: File | null | undefined) {
+    if (!file) return;
+    setUploadError(null);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setUploadError(`File "${file.name}" exceeds the 2 MB source limit.`);
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (!text.trim()) {
+        setUploadError(`File "${file.name}" is empty.`);
+        return;
+      }
+      onUploadProgram(file.name, text);
+    } catch (e) {
+      setUploadError(e instanceof Error ? e.message : 'Failed to read uploaded file.');
+    }
+  }
 
   const snapshots = compilation?.snapshots ?? [];
   const safeIdx = Math.min(selectedPassIdx, Math.max(0, snapshots.length - 1));
@@ -122,6 +149,26 @@ export function CompilerWorkbench({
               </option>
             ))}
           </select>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".kl,.shen,.lisp,.lsp,.scm,.txt"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              void loadUploadedFile(file);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Upload .kl
+          </button>
 
           <div
             role="group"
@@ -209,15 +256,48 @@ export function CompilerWorkbench({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* LEFT PANE: KLambda / Shen Source Editor + Live WasmGC Runtime Output */}
         <div className="lg:col-span-5 flex flex-col gap-4">
-          {/* Source Editor Container */}
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          {/* Source Editor Container (supports drag-and-drop file upload) */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!isDraggingFile) setIsDraggingFile(true);
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setIsDraggingFile(false);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDraggingFile(false);
+              const file = e.dataTransfer.files?.[0];
+              void loadUploadedFile(file);
+            }}
+            className={`bg-white border rounded-lg overflow-hidden transition-colors ${
+              isDraggingFile ? 'border-blue-600 ring-2 ring-blue-600/20' : 'border-slate-200'
+            }`}
+          >
             <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50/70">
               <div className="flex items-center gap-2 text-xs">
                 <span className="font-semibold text-slate-900">KLambda / Shen Source</span>
                 <span aria-hidden="true" className="text-slate-300">·</span>
                 <span className="text-slate-500 tabular-nums">{lineCount} lines</span>
+                {isDraggingFile && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    <span className="font-medium text-blue-700">Drop file to load</span>
+                  </>
+                )}
               </div>
               <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900 transition-colors"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Upload
+                </button>
                 <button
                   type="button"
                   onClick={() => handleCopy('src', source)}
@@ -236,6 +316,19 @@ export function CompilerWorkbench({
                 </button>
               </div>
             </div>
+
+            {uploadError && (
+              <div className="px-4 py-2 bg-red-50 border-b border-red-200 text-xs text-red-700 flex items-center justify-between gap-2">
+                <span>{uploadError}</span>
+                <button
+                  type="button"
+                  onClick={() => setUploadError(null)}
+                  className="text-red-600 hover:text-red-900 font-medium"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
             <textarea
               aria-label="KLambda or Shen source code"

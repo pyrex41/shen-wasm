@@ -276,6 +276,17 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
 
     const importCount = imports.length;
 
+    // Pre-intern static error messages so checked WasmGC guards throw $shen_err instead of trapping
+    const ERR_STR = {
+      NOT_NUM: internStr('expected a number'),
+      DIV_ZERO: internStr('division by zero'),
+      NOT_CONS: internStr('hd/tl: argument is not a non-empty list'),
+      VEC_BOUNDS: internStr('vector access: invalid vector or index out of bounds'),
+      VEC_SIZE: internStr('absvector: expected a non-negative integer size'),
+      NOT_CLOSURE: internStr('cannot apply non-function value'),
+      NOT_ERR: internStr('error-to-string: expected an error object'),
+    };
+
     const RT = {
       TO_F64: importCount + 0,
       FROM_F64: importCount + 1,
@@ -290,28 +301,33 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
       APPLY1: importCount + 10,
       IS_TRUE: importCount + 11,
       THROW_ERR: importCount + 12,
-      JS_GET_NIL: importCount + 13,
-      JS_GET_BOOL: importCount + 14,
-      JS_MAKE_STR: importCount + 15,
-      JS_GET_STR: importCount + 16,
-      JS_MAKE_SYM: importCount + 17,
-      JS_GET_SYM_ID: importCount + 18,
-      JS_MAKE_FLOAT: importCount + 19,
-      JS_GET_FLOAT: importCount + 20,
-      JS_MAKE_CONS: importCount + 21,
-      JS_CONS_HD: importCount + 22,
-      JS_CONS_TL: importCount + 23,
-      JS_MAKE_VEC: importCount + 24,
-      JS_VEC_LEN: importCount + 25,
-      JS_VEC_GET: importCount + 26,
-      JS_VEC_SET: importCount + 27,
-      JS_MAKE_ERR: importCount + 28,
-      JS_GET_ERR: importCount + 29,
-      JS_TAG: importCount + 30,
-      JS_STATIC_SYM: importCount + 31,
+      THROW_STR_ID: importCount + 13,
+      VEC_NEW: importCount + 14,
+      VEC_GET: importCount + 15,
+      VEC_SET: importCount + 16,
+      ERR_TO_STR: importCount + 17,
+      JS_GET_NIL: importCount + 18,
+      JS_GET_BOOL: importCount + 19,
+      JS_MAKE_STR: importCount + 20,
+      JS_GET_STR: importCount + 21,
+      JS_MAKE_SYM: importCount + 22,
+      JS_GET_SYM_ID: importCount + 23,
+      JS_MAKE_FLOAT: importCount + 24,
+      JS_GET_FLOAT: importCount + 25,
+      JS_MAKE_CONS: importCount + 26,
+      JS_CONS_HD: importCount + 27,
+      JS_CONS_TL: importCount + 28,
+      JS_MAKE_VEC: importCount + 29,
+      JS_VEC_LEN: importCount + 30,
+      JS_VEC_GET: importCount + 31,
+      JS_VEC_SET: importCount + 32,
+      JS_MAKE_ERR: importCount + 33,
+      JS_GET_ERR: importCount + 34,
+      JS_TAG: importCount + 35,
+      JS_STATIC_SYM: importCount + 36,
     };
 
-    const RT_COUNT = 32;
+    const RT_COUNT = 37;
     const userFnBase = importCount + RT_COUNT;
     const userFnIdx = new Map<string, number>();
     prog.functions.forEach((f, i) => {
@@ -326,7 +342,7 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
       workerIdx.set(w.fnName, workerBase + i);
     });
 
-    const rtFuncs = buildRuntimeFunctions(RT, G_NIL, G_TRUE, G_FALSE, IMP, symbols.length);
+    const rtFuncs = buildRuntimeFunctions(RT, G_NIL, G_TRUE, G_FALSE, IMP, symbols.length, ERR_STR);
 
     let tailCallInstructions = 0;
     let closureAllocations = 0;
@@ -598,12 +614,30 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
           const cLoc = allocLocal(`$cons_${arg.name}_${locals.length}`, refNullType(TYPE_IDX.CONS), '(ref null $Cons)');
           consCacheStack[consCacheStack.length - 1].set(arg.name, cLoc);
           emitAtom(arg);
+          emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
+          emit([OP.I32_EQZ], 'i32.eqz');
+          emit([OP.IF, 0x40], 'if ;; trap-free Shen error check');
+          emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CONS)], `  i32.const ${ERR_STR.NOT_CONS}`);
+          emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+          emit([OP.DROP], '  drop');
+          emit([OP.END], 'end');
+          emitAtom(arg);
           emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], 'ref.cast (ref $Cons)');
           emit([OP.LOCAL_TEE, ...uleb128(cLoc)], `local.tee $cons_${sanitizeWatName(arg.name).slice(1)}`);
           emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
           return;
         }
+        const tmpLoc = allocLocal(`$cons_chk_${locals.length}`);
         emitAtom(arg);
+        emit([OP.LOCAL_TEE, ...uleb128(tmpLoc)], 'local.tee $cons_chk');
+        emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
+        emit([OP.I32_EQZ], 'i32.eqz');
+        emit([OP.IF, 0x40], 'if ;; trap-free Shen error check');
+        emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CONS)], `  i32.const ${ERR_STR.NOT_CONS}`);
+        emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+        emit([OP.DROP], '  drop');
+        emit([OP.END], 'end');
+        emit([OP.LOCAL_GET, ...uleb128(tmpLoc)], 'local.get $cons_chk');
         emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], 'ref.cast (ref $Cons)');
         emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
       };
@@ -770,33 +804,17 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
             emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
             return;
           case 'absvector':
-            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
             emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], 'ref.cast (ref i31)');
-            emit([OP.GC_PREFIX, GC.I31_GET_S], 'i31.get_s');
-            emit([OP.GC_PREFIX, GC.ARRAY_NEW, ...uleb128(TYPE_IDX.VEC)], 'array.new $Vec');
+            emit([OP.CALL, ...uleb128(RT.VEC_NEW)], 'call $rt_vec_new ;; checked');
             return;
           case '<-address':
-            emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.VEC)], 'ref.cast (ref $Vec)');
-            emitAtom(args[1]);
-            emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], 'ref.cast (ref i31)');
-            emit([OP.GC_PREFIX, GC.I31_GET_S], 'i31.get_s');
-            emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], 'array.get $Vec');
+            emitAtom(args[0]); emitAtom(args[1]);
+            emit([OP.CALL, ...uleb128(RT.VEC_GET)], 'call $rt_vec_get ;; bounds-checked');
             return;
-          case 'address->': {
-            const vLoc = getTmpVec();
-            emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.VEC)], 'ref.cast (ref $Vec)');
-            emit([OP.LOCAL_TEE, ...uleb128(vLoc)], 'local.tee $tmp_vec');
-            emitAtom(args[1]);
-            emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], 'ref.cast (ref i31)');
-            emit([OP.GC_PREFIX, GC.I31_GET_S], 'i31.get_s');
-            emitAtom(args[2]);
-            emit([OP.GC_PREFIX, GC.ARRAY_SET, ...uleb128(TYPE_IDX.VEC)], 'array.set $Vec');
-            emit([OP.LOCAL_GET, ...uleb128(vLoc)], 'local.get $tmp_vec');
+          case 'address->':
+            emitAtom(args[0]); emitAtom(args[1]); emitAtom(args[2]);
+            emit([OP.CALL, ...uleb128(RT.VEC_SET)], 'call $rt_vec_set ;; bounds-checked');
             return;
-          }
           case 'absvector?':
             emitAtom(args[0]);
             emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC)], 'ref.test (ref $Vec)');
@@ -881,9 +899,7 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
             return;
           case 'error-to-string':
             emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.ERR)], 'ref.cast (ref $Err)');
-            emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.ERR), 0], 'struct.get $Err 0');
-            emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.STR)], 'struct.new $Str');
+            emit([OP.CALL, ...uleb128(RT.ERR_TO_STR)], 'call $rt_err_to_str ;; checked');
             return;
           case 'thaw':
             emitAtom(args[0]);
@@ -1020,7 +1036,29 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
           }
           case 'ClosureCall': {
             const cLoc = getTmpClos();
-            emitAtom(c.callee);
+            if (c.callee.tag === 'VarRef') {
+              emitAtom(c.callee);
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.test (ref $Closure)');
+              emit([OP.I32_EQZ], 'i32.eqz');
+              emit([OP.IF, 0x40], 'if ;; trap-free closure check');
+              emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE)], `  i32.const ${ERR_STR.NOT_CLOSURE}`);
+              emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+              emit([OP.DROP], '  drop');
+              emit([OP.END], 'end');
+              emitAtom(c.callee);
+            } else {
+              const chkLoc = allocLocal(`$clos_chk_${locals.length}`);
+              emitAtom(c.callee);
+              emit([OP.LOCAL_TEE, ...uleb128(chkLoc)], 'local.tee $clos_chk');
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.test (ref $Closure)');
+              emit([OP.I32_EQZ], 'i32.eqz');
+              emit([OP.IF, 0x40], 'if ;; trap-free closure check');
+              emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE)], `  i32.const ${ERR_STR.NOT_CLOSURE}`);
+              emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+              emit([OP.DROP], '  drop');
+              emit([OP.END], 'end');
+              emit([OP.LOCAL_GET, ...uleb128(chkLoc)], 'local.get $clos_chk');
+            }
             emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.cast (ref $Closure)');
             emit([OP.LOCAL_TEE, ...uleb128(cLoc)], 'local.tee $tmp_clos');
             emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 1], 'struct.get $Closure 1 ;; env');
@@ -1106,7 +1144,7 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
       const locals: Array<{ type: number[]; watType: string; name: string }> = [];
       const allocI32 = (name: string): number => {
         const idx = fn.params.length + locals.length;
-        locals.push({ type: I32, watType: 'i32', name });
+        locals.push({ type: I32, watType: 'i32', name: name === '$ov' ? '$ov' : sanitizeWatName(name) });
         localMap.set(name, idx);
         return idx;
       };
@@ -1378,7 +1416,8 @@ function buildRuntimeFunctions(
   G_TRUE: number,
   G_FALSE: number,
   IMP: Record<string, number>,
-  symbolCount: number
+  symbolCount: number,
+  ERR_STR: Record<string, number>
 ): WasmFuncDef[] {
   const EQ = [VAL.EQREF];
   const I32 = [VAL.I32];
@@ -1419,10 +1458,18 @@ function buildRuntimeFunctions(
       OP.IF, VAL.F64,
         OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, HEAP.I31, OP.GC_PREFIX, GC.I31_GET_S, OP.F64_CONVERT_I32_S,
       OP.ELSE,
-        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.FLOAT), OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FLOAT), 0,
+        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.FLOAT),
+        OP.IF, VAL.F64,
+          OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.FLOAT), OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FLOAT), 0,
+        OP.ELSE,
+          OP.I32_CONST, ...sleb128(ERR_STR.NOT_NUM),
+          OP.CALL, ...uleb128(RT.THROW_STR_ID),
+          OP.DROP,
+          OP.F64_CONST, ...encodeF64(0),
+        OP.END,
       OP.END,
     ],
-    [';; unboxes i31 or $Float to f64']
+    [';; unboxes i31 or $Float to f64, throwing $shen_err on non-numbers']
   );
 
   const rtFromF64 = mk(
@@ -1490,7 +1537,23 @@ function buildRuntimeFunctions(
   const rtAdd = mkArith('$rt_add', OP.I32_ADD, OP.F64_ADD, true);
   const rtSub = mkArith('$rt_sub', OP.I32_SUB, OP.F64_SUB, true);
   const rtMul = mkArith('$rt_mul', OP.I32_MUL, OP.F64_MUL, false);
-  const rtDiv = mkArith('$rt_div', OP.I32_MUL, OP.F64_DIV, false);
+  const rtDiv = mk(
+    '$rt_div', 'runtime', undefined, [EQ, EQ], [EQ], ['(param $a eqref)', '(param $b eqref)'], ['(result eqref)'],
+    [{ type: F64, watType: 'f64', name: '$fa' }, { type: F64, watType: 'f64', name: '$fb' }],
+    [
+      OP.LOCAL_GET, 0, OP.CALL, ...uleb128(RT.TO_F64), OP.LOCAL_SET, 2,
+      OP.LOCAL_GET, 1, OP.CALL, ...uleb128(RT.TO_F64), OP.LOCAL_TEE, 3,
+      OP.F64_CONST, ...encodeF64(0), OP.F64_EQ,
+      OP.IF, VAL.EQREF,
+        OP.I32_CONST, ...sleb128(ERR_STR.DIV_ZERO),
+        OP.CALL, ...uleb128(RT.THROW_STR_ID),
+      OP.ELSE,
+        OP.LOCAL_GET, 2, OP.LOCAL_GET, 3, OP.F64_DIV,
+        OP.CALL, ...uleb128(RT.FROM_F64),
+      OP.END,
+    ],
+    [';; checked division throwing $shen_err on division by zero']
+  );
 
   // Raw i32 comparison helper (used directly by O2 fused branches & wrapped by $rt_cmp)
   const rtCmpI32 = mk(
@@ -1644,6 +1707,12 @@ function buildRuntimeFunctions(
     ['(param $callee eqref)', '(param $arg eqref)'], ['(result eqref)'],
     [{ type: refNullType(TYPE_IDX.CLOSURE), watType: '(ref null $Closure)', name: '$c' }],
     [
+      OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE), OP.I32_EQZ,
+      OP.IF, 0x40,
+        OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE),
+        OP.CALL, ...uleb128(RT.THROW_STR_ID),
+        OP.RETURN,
+      OP.END,
       OP.LOCAL_GET, 0,
       OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CLOSURE),
       OP.LOCAL_TEE, 2,
@@ -1653,7 +1722,7 @@ function buildRuntimeFunctions(
       OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 0,
       OP.RETURN_CALL_REF, ...uleb128(TYPE_IDX.FN1),
     ],
-    [';; closure application via return_call_ref $Fn1']
+    [';; checked closure application via return_call_ref $Fn1']
   );
 
   const rtIsTrue = mk(
@@ -1677,6 +1746,106 @@ function buildRuntimeFunctions(
       OP.THROW, ...uleb128(TAG_IDX.SHEN_ERR),
     ],
     [';; wraps message in $Err and throws native Wasm tag $shen_err']
+  );
+
+  const rtThrowStrId = mk(
+    '$rt_throw_str_id', 'runtime', undefined, [I32], [EQ], ['(param $id i32)'], ['(result eqref)'], [],
+    [
+      OP.LOCAL_GET, 0,
+      OP.CALL, ...uleb128(IMP.CONST_STR),
+      OP.CALL, ...uleb128(RT.THROW_ERR),
+    ],
+    [';; throws static runtime error string as catchable $shen_err']
+  );
+
+  const rtVecNew = mk(
+    '$rt_vec_new', 'runtime', undefined, [EQ], [EQ], ['(param $n eqref)'], ['(result eqref)'],
+    [{ type: I32, watType: 'i32', name: '$len' }],
+    [
+      OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, HEAP.I31,
+      OP.IF, VAL.EQREF,
+        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, HEAP.I31, OP.GC_PREFIX, GC.I31_GET_S, OP.LOCAL_TEE, 1,
+        OP.I32_CONST, 0, OP.I32_GE_S,
+        OP.IF, VAL.EQREF,
+          OP.GLOBAL_GET, ...uleb128(G_NIL), OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.ARRAY_NEW, ...uleb128(TYPE_IDX.VEC),
+        OP.ELSE,
+          OP.I32_CONST, ...sleb128(ERR_STR.VEC_SIZE), OP.CALL, ...uleb128(RT.THROW_STR_ID),
+        OP.END,
+      OP.ELSE,
+        OP.I32_CONST, ...sleb128(ERR_STR.VEC_SIZE), OP.CALL, ...uleb128(RT.THROW_STR_ID),
+      OP.END,
+    ],
+    [';; checked absvector allocation throwing $shen_err on invalid size']
+  );
+
+  const rtVecGet = mk(
+    '$rt_vec_get', 'runtime', undefined, [EQ, EQ], [EQ], ['(param $v eqref)', '(param $i eqref)'], ['(result eqref)'],
+    [
+      { type: refNullType(TYPE_IDX.VEC), watType: '(ref null $Vec)', name: '$vec' },
+      { type: I32, watType: 'i32', name: '$idx' },
+    ],
+    [
+      OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC),
+      OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_TEST, HEAP.I31,
+      OP.I32_AND,
+      OP.IF, VAL.EQREF,
+        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.VEC), OP.LOCAL_SET, 2,
+        OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_CAST, HEAP.I31, OP.GC_PREFIX, GC.I31_GET_S, OP.LOCAL_TEE, 3,
+        // Check: idx <_u len (single unsigned compare catches both idx < 0 and idx >= len!)
+        OP.LOCAL_GET, 2, OP.GC_PREFIX, GC.ARRAY_LEN, OP.I32_LT_U,
+        OP.IF, VAL.EQREF,
+          OP.LOCAL_GET, 2, OP.LOCAL_GET, 3, OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC),
+        OP.ELSE,
+          OP.I32_CONST, ...sleb128(ERR_STR.VEC_BOUNDS), OP.CALL, ...uleb128(RT.THROW_STR_ID),
+        OP.END,
+      OP.ELSE,
+        OP.I32_CONST, ...sleb128(ERR_STR.VEC_BOUNDS), OP.CALL, ...uleb128(RT.THROW_STR_ID),
+      OP.END,
+    ],
+    [';; bounds-checked <-address throwing catchable $shen_err (never Wasm trap)']
+  );
+
+  const rtVecSet = mk(
+    '$rt_vec_set', 'runtime', undefined, [EQ, EQ, EQ], [EQ],
+    ['(param $v eqref)', '(param $i eqref)', '(param $x eqref)'], ['(result eqref)'],
+    [
+      { type: refNullType(TYPE_IDX.VEC), watType: '(ref null $Vec)', name: '$vec' },
+      { type: I32, watType: 'i32', name: '$idx' },
+    ],
+    [
+      OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC),
+      OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_TEST, HEAP.I31,
+      OP.I32_AND,
+      OP.IF, VAL.EQREF,
+        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.VEC), OP.LOCAL_SET, 3,
+        OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_CAST, HEAP.I31, OP.GC_PREFIX, GC.I31_GET_S, OP.LOCAL_TEE, 4,
+        OP.LOCAL_GET, 3, OP.GC_PREFIX, GC.ARRAY_LEN, OP.I32_LT_U,
+        OP.IF, VAL.EQREF,
+          OP.LOCAL_GET, 3, OP.LOCAL_GET, 4, OP.LOCAL_GET, 2, OP.GC_PREFIX, GC.ARRAY_SET, ...uleb128(TYPE_IDX.VEC),
+          OP.LOCAL_GET, 0,
+        OP.ELSE,
+          OP.I32_CONST, ...sleb128(ERR_STR.VEC_BOUNDS), OP.CALL, ...uleb128(RT.THROW_STR_ID),
+        OP.END,
+      OP.ELSE,
+        OP.I32_CONST, ...sleb128(ERR_STR.VEC_BOUNDS), OP.CALL, ...uleb128(RT.THROW_STR_ID),
+      OP.END,
+    ],
+    [';; bounds-checked address-> throwing catchable $shen_err (never Wasm trap)']
+  );
+
+  const rtErrToStr = mk(
+    '$rt_err_to_str', 'runtime', undefined, [EQ], [EQ], ['(param $e eqref)'], ['(result eqref)'], [],
+    [
+      OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.ERR),
+      OP.IF, VAL.EQREF,
+        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.ERR),
+        OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.ERR), 0,
+        OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.STR),
+      OP.ELSE,
+        OP.I32_CONST, ...sleb128(ERR_STR.NOT_ERR), OP.CALL, ...uleb128(RT.THROW_STR_ID),
+      OP.END,
+    ],
+    [';; checked error-to-string throwing $shen_err on non-error']
   );
 
   const jsGetNil = mk('$js_get_nil', 'bridge', '$get_nil', [], [EQ], [], ['(result eqref)'], [],
@@ -1763,6 +1932,7 @@ function buildRuntimeFunctions(
 
   return [
     rtToF64, rtFromF64, rtAdd, rtSub, rtMul, rtDiv, rtCmpI32, rtCmp, rtEq, rtEqBool, rtApply1, rtIsTrue, rtThrowErr,
+    rtThrowStrId, rtVecNew, rtVecGet, rtVecSet, rtErrToStr,
     jsGetNil, jsGetBool, jsMakeStr, jsGetStr, jsMakeSym, jsGetSymId, jsMakeFloat, jsGetFloat,
     jsMakeCons, jsConsHd, jsConsTl, jsMakeVec, jsVecLen, jsVecGet, jsVecSet, jsMakeErr, jsGetErr, jsTag, jsStaticSym,
   ];

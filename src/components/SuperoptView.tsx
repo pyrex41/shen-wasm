@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -7,12 +7,14 @@ import {
   FileCode2,
   Play,
   ShieldCheck,
+  Upload,
   XCircle,
 } from 'lucide-react';
 import { compileKLambdaToWasmGC } from '../compiler/pipeline';
 import {
   type CegisAttemptRecord,
   runCegisSuperopt,
+  runManualWasmVerifyAndBenchmark,
   SUPEROPT_PRESETS,
   type SuperoptSessionResult,
 } from '../compiler/superopt/cegis';
@@ -21,11 +23,27 @@ import { extractSuperoptTargets } from '../compiler/superopt/wasmAsm';
 interface SuperoptViewProps {
   workbenchSource: string;
   workbenchLabel: string;
+  onUploadProgram: (filename: string, code: string) => void;
 }
 
-export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewProps) {
+type ModelMode = '__default__' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite' | '__custom__' | '__skip__';
+
+function extractEditableBodyFromWat(originalWat: string): string {
+  const lines = originalWat.split('\n');
+  // Strip outer (func ...) header and closing )
+  return lines
+    .slice(1, lines[lines.length - 1]?.trim() === ')' ? -1 : undefined)
+    .map((l) => l.replace(/^  /, ''))
+    .join('\n');
+}
+
+export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram }: SuperoptViewProps) {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(SUPEROPT_PRESETS[0].id);
   const [selectedTargetFn, setSelectedTargetFn] = useState<string>('');
+  const [modelMode, setModelMode] = useState<ModelMode>('__default__');
+  const [customModelId, setCustomModelId] = useState<string>('');
+  const [serverDefaultModel, setServerDefaultModel] = useState<string>('gemini-4-hydrogen');
+  const [manualWasmBody, setManualWasmBody] = useState<string>('');
   const [isRunning, setIsRunning] = useState(false);
   const [progressText, setProgressText] = useState<string>('');
   const [liveAttempts, setLiveAttempts] = useState<CegisAttemptRecord[]>([]);
@@ -34,6 +52,44 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
   const [rightTab, setRightTab] = useState<'cegis' | 'proof' | 'lean4'>('cegis');
   const [showSource, setShowSource] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { model?: string } | null) => {
+        if (active && data?.model) setServerDefaultModel(data.model);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleFileUpload(file: File | null | undefined) {
+    if (!file) return;
+    if (file.size > 512 * 1024) {
+      setFatalError(`File "${file.name}" exceeds the 512 KB superoptimizer source limit.`);
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (!text.trim()) {
+        setFatalError(`File "${file.name}" is empty.`);
+        return;
+      }
+      onUploadProgram(file.name, text);
+      setSelectedPresetId('__workbench__');
+      setSelectedTargetFn('');
+      setSession(null);
+      setLiveAttempts([]);
+      setFatalError(null);
+      setProgressText('');
+    } catch (e) {
+      setFatalError(e instanceof Error ? e.message : 'Failed to read uploaded file.');
+    }
+  }
 
   const activeProgram = useMemo(() => {
     if (selectedPresetId === '__workbench__') {
@@ -65,6 +121,22 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
     );
   }, [compiledBaseline.targets, selectedTargetFn]);
 
+  // Seed manual Wasm editor whenever the selected target changes
+  useEffect(() => {
+    if (activeTarget) {
+      setManualWasmBody(extractEditableBodyFromWat(activeTarget.originalWat));
+    }
+  }, [activeTarget]);
+
+  const effectiveModel = useMemo(() => {
+    if (modelMode === '__skip__') return undefined;
+    if (modelMode === '__default__') return undefined;
+    if (modelMode === '__custom__') return customModelId.trim() || undefined;
+    return modelMode;
+  }, [modelMode, customModelId]);
+
+  const isSkipAi = modelMode === '__skip__';
+
   function handleSelectProgram(id: string) {
     setSelectedPresetId(id);
     setSelectedTargetFn('');
@@ -80,6 +152,26 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
     setSession(null);
     setLiveAttempts([]);
     setFatalError(null);
+
+    if (isSkipAi) {
+      setProgressText('Assembling manual Wasm & running 3-layer verifier...');
+      try {
+        const result = await runManualWasmVerifyAndBenchmark({
+          klambdaSource: activeProgram.source,
+          targetFnName: activeTarget.name,
+          rawBodyText: manualWasmBody,
+        });
+        setSession(result);
+        setLiveAttempts(result.attempts);
+      } catch (e) {
+        setFatalError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setIsRunning(false);
+        setProgressText('');
+      }
+      return;
+    }
+
     setProgressText('Initializing CEGIS loop...');
 
     try {
@@ -87,6 +179,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
         programName: activeProgram.title,
         klambdaSource: activeProgram.source,
         targetFnName: activeTarget.name,
+        model: effectiveModel,
         maxAttempts: 3,
         onProgress: (status, attemptsSoFar) => {
           setProgressText(status);
@@ -151,17 +244,18 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <span>Direct WebAssembly 3.0 superoptimization</span>
             <span aria-hidden="true">·</span>
-            <span>CEGIS verification loop (up to 3 rounds)</span>
+            <span>CEGIS repair loop (up to 3 rounds)</span>
             <span aria-hidden="true">·</span>
-            <span>Native binary patching + Lean 4 certificate</span>
+            <span>Small-step semantics + differential oracle + Lean 4 sketch</span>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Verified Wasm Superoptimizer
+            Wasm Superoptimizer &amp; Equivalence Verifier
           </h1>
           <p className="text-sm text-slate-600">
             Rewrites hot <code className="font-mono">O2</code>-compiled WebAssembly functions directly for a single
-            program, then gates every rewrite through <code className="font-mono">WebAssembly.validate()</code>,
-            31-bit overflow boundary checks, and differential execution before benchmarking live speedups.
+            program, gating every candidate through <code className="font-mono">WebAssembly.validate()</code>, a
+            fuel-bounded &amp; memoized small-step Wasm interpreter, and native differential + 31-bit overflow testing
+            before benchmarking live speedups.
           </p>
         </div>
 
@@ -193,7 +287,13 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
-            {isRunning ? 'Running CEGIS Loop...' : 'Run Verified Superopt'}
+            {isRunning
+              ? isSkipAi
+                ? 'Verifying Wasm...'
+                : 'Running CEGIS Loop...'
+              : isSkipAi
+                ? 'Verify & Benchmark Manual Wasm'
+                : 'Run Verified Superopt'}
           </button>
         </div>
       </div>
@@ -219,6 +319,27 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
             <option value="__workbench__">Current Workbench ({workbenchLabel})</option>
           </select>
 
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".kl,.shen,.lisp,.lsp,.scm,.txt"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              void handleFileUpload(file);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={isRunning}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Upload .kl
+          </button>
+
           {compiledBaseline.targets.length > 0 && activeTarget && (
             <>
               <label htmlFor="superopt-fn" className="text-xs font-medium text-slate-600 pl-2">
@@ -242,6 +363,38 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
                 ))}
               </select>
             </>
+          )}
+
+          <label htmlFor="superopt-model" className="text-xs font-medium text-slate-600 pl-2">
+            Model
+          </label>
+          <select
+            id="superopt-model"
+            value={modelMode}
+            onChange={(e) => {
+              setModelMode(e.target.value as ModelMode);
+              setFatalError(null);
+            }}
+            disabled={isRunning}
+            className="px-3 py-1.5 text-xs font-mono font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+          >
+            <option value="__default__">Default ({serverDefaultModel})</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+            <option value="__custom__">Custom model ID...</option>
+            <option value="__skip__">Skip AI (Manual Wasm)</option>
+          </select>
+
+          {modelMode === '__custom__' && (
+            <input
+              type="text"
+              aria-label="Custom Gemini model ID"
+              placeholder="e.g. gemini-4-hydrogen"
+              value={customModelId}
+              onChange={(e) => setCustomModelId(e.target.value)}
+              disabled={isRunning}
+              className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 w-48 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+            />
           )}
 
           <button
@@ -364,28 +517,50 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
                 </pre>
               </div>
 
-              {/* Superoptimized Wasm */}
+              {/* Superoptimized Wasm (or Manual Wasm Editor when Skip AI is selected) */}
               <div className="flex flex-col min-w-0">
                 <div className="px-3.5 py-2 border-b border-slate-100 bg-blue-50/30 flex items-center justify-between text-[11px] font-mono">
                   <span className={session?.verified ? 'text-emerald-700 font-semibold' : 'text-blue-700'}>
-                    {session?.verified
-                      ? `Verified Superopt (${activeAttempt?.opCount ?? 0} ops)`
-                      : activeAttempt
-                        ? `Candidate #${activeAttempt.attempt} (${activeAttempt.status})`
-                        : 'Awaiting Gemini Proposal'}
+                    {isSkipAi
+                      ? session?.verified
+                        ? `Verified Manual Wasm (${activeAttempt?.opCount ?? 0} ops)`
+                        : 'Manual Wasm Body (Skip AI — Editable)'
+                      : session?.verified
+                        ? `Verified Superopt (${activeAttempt?.opCount ?? 0} ops)`
+                        : activeAttempt
+                          ? `Candidate #${activeAttempt.attempt} (${activeAttempt.status})`
+                          : 'Awaiting Model Proposal'}
                   </span>
-                  {activeAttempt?.rewrittenWat && (
+                  {isSkipAi ? (
                     <button
                       type="button"
-                      onClick={() => handleCopy('opt', activeAttempt.rewrittenWat!)}
-                      className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900"
+                      onClick={() => setManualWasmBody(extractEditableBodyFromWat(activeTarget.originalWat))}
+                      className="text-slate-500 hover:text-slate-900"
                     >
-                      <Copy className="w-3 h-3" />
-                      {copiedKey === 'opt' ? 'Copied' : 'Copy'}
+                      Reset
                     </button>
+                  ) : (
+                    activeAttempt?.rewrittenWat && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('opt', activeAttempt.rewrittenWat!)}
+                        className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900"
+                      >
+                        <Copy className="w-3 h-3" />
+                        {copiedKey === 'opt' ? 'Copied' : 'Copy'}
+                      </button>
+                    )
                   )}
                 </div>
-                {activeAttempt?.rewrittenWat ? (
+                {isSkipAi ? (
+                  <textarea
+                    aria-label="Manual WebAssembly function body"
+                    value={manualWasmBody}
+                    onChange={(e) => setManualWasmBody(e.target.value)}
+                    spellCheck={false}
+                    className="w-full p-3.5 h-[480px] resize-none font-mono text-[11.5px] leading-relaxed text-slate-900 bg-white focus:outline-none code-scroll"
+                  />
+                ) : activeAttempt?.rewrittenWat ? (
                   <pre className="p-3.5 h-[480px] overflow-auto font-mono text-[11.5px] leading-relaxed text-slate-900 code-scroll">
                     {activeAttempt.rewrittenWat}
                   </pre>
@@ -397,12 +572,14 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
                   <div className="p-6 h-[480px] flex flex-col justify-center text-xs text-slate-500 space-y-2">
                     <p className="font-medium text-slate-700">
                       Click <span className="text-blue-700">Run Verified Superopt</span> to optimize{' '}
-                      <code className="font-mono">{activeTarget.watName}</code> beyond <code className="font-mono">O2</code>.
+                      <code className="font-mono">{activeTarget.watName}</code> beyond <code className="font-mono">O2</code>,
+                      or switch <span className="font-medium text-slate-800">Model</span> to{' '}
+                      <code className="font-mono">Skip AI (Manual Wasm)</code> to edit and verify locally.
                     </p>
                     <p className="leading-relaxed">
-                      Gemini inspects this specific Wasm function, proposes an idiosyncratic bytecode rewrite plus
-                      formal proof obligations, splices it into the real WasmGC binary, and loops through CEGIS
-                      counterexample repair until every validation, boundary, and 31-bit overflow check passes.
+                      Every candidate rewrite is assembled directly into the WasmGC binary and gated through{' '}
+                      <code className="font-mono">WebAssembly.validate()</code>, the small-step Wasm operational
+                      semantics interpreter, and native differential + 31-bit overflow tests.
                     </p>
                   </div>
                 )}
@@ -450,15 +627,17 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
                           <code className="font-mono">WebAssembly.validate()</code>.
                         </div>
                         <div>
-                          <span className="font-semibold text-slate-900">2. Boundary &amp; 31-Bit Overflow Oracle:</span>{' '}
-                          Seeds adversarial inputs from WAT constants, negative edge cases, and{' '}
-                          <code className="font-mono">[-2^30, 2^30 - 1]</code> overflow boundaries to catch silent{' '}
-                          <code className="font-mono">ref.i31</code> truncation bugs.
+                          <span className="font-semibold text-slate-900">2. Small-Step Wasm Operational Semantics:</span>{' '}
+                          Runs both original and rewritten functions on a fuel-bounded stack-machine interpreter to test
+                          negative/diverging inputs safely without hangs, plus pure-call memoization to verify exact
+                          exponential values and <code className="font-mono">$i31_overflow</code> boundaries (e.g.{' '}
+                          <code className="font-mono">fib(44)</code>, <code className="font-mono">fib(45)</code>).
                         </div>
                         <div>
-                          <span className="font-semibold text-slate-900">3. Counterexample-Guided Repair (CEGIS):</span>{' '}
-                          Any rejected rewrite feeds the exact failing input and expected vs. actual result back to
-                          Gemini for automatic repair (up to 3 rounds).
+                          <span className="font-semibold text-slate-900">3. Native Differential Oracle &amp; CEGIS:</span>{' '}
+                          Runs both compiled <code className="font-mono">.wasm</code> binaries natively across boundary,
+                          overflow, stratified random, and <code className="font-mono">main()</code> cases, feeding any
+                          counterexample back to Gemini for repair (up to 3 rounds).
                         </div>
                       </div>
                     </div>
@@ -582,9 +761,9 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
 
               {rightTab === 'lean4' && (
                 activeAttempt?.lean4Theorem ? (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900">Lean 4 Equivalence Certificate</span>
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">Draft Lean 4 Proof Sketch (Unchecked)</span>
                       <button
                         type="button"
                         onClick={() => handleCopy('lean4', activeAttempt.lean4Theorem)}
@@ -594,13 +773,20 @@ export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewPr
                         {copiedKey === 'lean4' ? 'Copied' : 'Copy'}
                       </button>
                     </div>
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      Generated by the LLM as an accompanying formalization sketch and not kernel-checked in-browser.
+                      Equivalence gating above is enforced by <code className="font-mono">WebAssembly.validate()</code>,
+                      the small-step Wasm interpreter, and native differential testing; export{' '}
+                      <code className="font-mono">.lean</code> to check externally with Lean 4.
+                    </p>
                     <pre className="p-3 bg-slate-50 border border-slate-200 rounded-md font-mono text-[11.5px] leading-relaxed text-slate-800 overflow-x-auto whitespace-pre-wrap">
                       {activeAttempt.lean4Theorem}
                     </pre>
                   </div>
                 ) : (
                   <div className="text-slate-500">
-                    Run the superoptimizer to generate the Lean 4 small-step Wasm equivalence theorem.
+                    Run the superoptimizer to generate an accompanying Lean 4 proof sketch (exportable as{' '}
+                    <code className="font-mono">.lean</code>).
                   </div>
                 )
               )}

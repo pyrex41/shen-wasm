@@ -210,7 +210,70 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
     return formatValue(v);
   }
 
+  const EVAL_CLOSURE_SYM = Symbol('EvalKlClosure');
+  interface EvalKlClosure {
+    [EVAL_CLOSURE_SYM]: true;
+    call: (arg: WasmVal) => WasmVal;
+  }
+  const dynamicFns = new Map<string, { params: string[]; body: WasmVal }>();
+
+  function isEvalClosure(v: unknown): v is EvalKlClosure {
+    return Boolean(v && typeof v === 'object' && EVAL_CLOSURE_SYM in (v as object));
+  }
+
+  function applyCallable(callee: WasmVal, arg: WasmVal): WasmVal {
+    if (isEvalClosure(callee)) return callee.call(arg);
+    return exp.apply1(callee, arg);
+  }
+
+  function wasmEq(a: WasmVal, b: WasmVal): boolean {
+    const ta = exp.$tag(a);
+    const tb = exp.$tag(b);
+    if ((ta === 3 || ta === 4) && (tb === 3 || tb === 4)) {
+      return exp.$get_float(a) === exp.$get_float(b);
+    }
+    if (ta !== tb) return false;
+    switch (ta) {
+      case 0: return true;
+      case 1: case 2: return true;
+      case 5: return exp.$get_sym_id(a) === exp.$get_sym_id(b);
+      case 6: return exp.$get_str(a) === exp.$get_str(b);
+      case 7: return wasmEq(exp.$cons_hd(a), exp.$cons_hd(b)) && wasmEq(exp.$cons_tl(a), exp.$cons_tl(b));
+      case 8: {
+        const len = exp.$vec_len(a);
+        if (len !== exp.$vec_len(b)) return false;
+        for (let i = 0; i < len; i++) {
+          if (!wasmEq(exp.$vec_get(a, i), exp.$vec_get(b, i))) return false;
+        }
+        return true;
+      }
+      default: return a === b;
+    }
+  }
+
+  function requireNum(v: WasmVal, op: string): number {
+    const t = exp.$tag(v);
+    if (t !== 3 && t !== 4) raiseShenError(`${op}: expected number, got ${formatValue(v)}`);
+    return exp.$get_float(v);
+  }
+
+  function requireStr(v: WasmVal, op: string): string {
+    if (exp.$tag(v) !== 6) raiseShenError(`${op}: expected string, got ${formatValue(v)}`);
+    return exp.$get_str(v);
+  }
+
+  function listToArray(node: WasmVal): WasmVal[] {
+    const out: WasmVal[] = [];
+    let cur = node;
+    while (exp.$tag(cur) === 7) {
+      out.push(exp.$cons_hd(cur));
+      cur = exp.$cons_tl(cur);
+    }
+    return out;
+  }
+
   function evalKlValue(node: WasmVal, lexEnv: Map<string, WasmVal>): WasmVal {
+    if (isEvalClosure(node)) return node;
     const tag = exp.$tag(node);
     if (tag === 0 || tag === 1 || tag === 2 || tag === 3 || tag === 4 || tag === 6 || tag === 8 || tag === 9 || tag === 10) {
       return node;
@@ -221,19 +284,53 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
       return node;
     }
     if (tag === 7) {
-      const list: WasmVal[] = [];
-      let cur = node;
-      while (exp.$tag(cur) === 7) {
-        list.push(exp.$cons_hd(cur));
-        cur = exp.$cons_tl(cur);
-      }
+      const list = listToArray(node);
       if (list.length === 0) return exp.$get_nil();
       const head = list[0];
       if (exp.$tag(head) === 5) {
         const op = getSymName(head);
+        if (op === 'defun') {
+          const fnName = getSymName(list[1]);
+          const params = listToArray(list[2]).map((p) => getSymName(p));
+          dynamicFns.set(fnName, { params, body: list[3] });
+          return internSymbol(fnName);
+        }
+        if (op === 'lambda') {
+          const param = getSymName(list[1]);
+          const bodyExpr = list[2];
+          const capturedEnv = new Map(lexEnv);
+          const closure: EvalKlClosure = {
+            [EVAL_CLOSURE_SYM]: true,
+            call: (arg: WasmVal) => {
+              const next = new Map(capturedEnv);
+              next.set(param, arg);
+              return evalKlValue(bodyExpr, next);
+            },
+          };
+          return closure;
+        }
+        if (op === 'freeze') {
+          const bodyExpr = list[1];
+          const capturedEnv = new Map(lexEnv);
+          const thunk: EvalKlClosure = {
+            [EVAL_CLOSURE_SYM]: true,
+            call: () => evalKlValue(bodyExpr, new Map(capturedEnv)),
+          };
+          return thunk;
+        }
         if (op === 'if') {
           const cond = evalKlValue(list[1], lexEnv);
           return exp.$tag(cond) === 1 ? evalKlValue(list[2], lexEnv) : evalKlValue(list[3], lexEnv);
+        }
+        if (op === 'cond') {
+          for (let i = 1; i < list.length; i++) {
+            const clause = listToArray(list[i]);
+            if (clause.length >= 2) {
+              const test = evalKlValue(clause[0], lexEnv);
+              if (exp.$tag(test) === 1) return evalKlValue(clause[1], lexEnv);
+            }
+          }
+          raiseShenError('cond: no matching clause');
         }
         if (op === 'let') {
           const varName = getSymName(list[1]);
@@ -241,6 +338,10 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           const next = new Map(lexEnv);
           next.set(varName, val);
           return evalKlValue(list[3], next);
+        }
+        if (op === 'do') {
+          evalKlValue(list[1], lexEnv);
+          return evalKlValue(list[2], lexEnv);
         }
         if (op === 'and') {
           const l = evalKlValue(list[1], lexEnv);
@@ -256,42 +357,150 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           } catch (e) {
             const { wasmErr } = extractCaughtWasmErr(e);
             const handler = evalKlValue(list[2], lexEnv);
-            return exp.apply1(handler, wasmErr);
+            return applyCallable(handler, wasmErr);
           }
         }
+
         const evalArgs = list.slice(1).map((a) => evalKlValue(a, lexEnv));
-        if (op === '+') return exp.$make_float(exp.$get_float(evalArgs[0]) + exp.$get_float(evalArgs[1]));
-        if (op === '-') return exp.$make_float(exp.$get_float(evalArgs[0]) - exp.$get_float(evalArgs[1]));
-        if (op === '*') return exp.$make_float(exp.$get_float(evalArgs[0]) * exp.$get_float(evalArgs[1]));
-        if (op === '/') return exp.$make_float(exp.$get_float(evalArgs[0]) / exp.$get_float(evalArgs[1]));
-        if (op === 'cons') return exp.$make_cons(evalArgs[0], evalArgs[1]);
-        if (op === 'hd') return exp.$cons_hd(evalArgs[0]);
-        if (op === 'tl') return exp.$cons_tl(evalArgs[0]);
-        if (op === 'cn') return exp.$make_str(exp.$get_str(evalArgs[0]) + exp.$get_str(evalArgs[1]));
-        if (op === 'set') { globals.set(getSymName(evalArgs[0]), evalArgs[1]); return evalArgs[1]; }
-        if (op === 'value') {
-          const k = getSymName(evalArgs[0]);
-          if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
-          const v = globals.get(k);
-          return v;
+
+        // Dynamic eval-kl defuns take precedence over static fallbacks
+        const dynFn = dynamicFns.get(op);
+        if (dynFn) {
+          const invokeDyn = (args: WasmVal[]): WasmVal => {
+            if (args.length < dynFn.params.length) {
+              const closure: EvalKlClosure = {
+                [EVAL_CLOSURE_SYM]: true,
+                call: (nextArg: WasmVal) => invokeDyn([...args, nextArg]),
+              };
+              return closure;
+            }
+            const nextEnv = new Map<string, WasmVal>();
+            for (let i = 0; i < dynFn.params.length; i++) nextEnv.set(dynFn.params[i], args[i]);
+            let res = evalKlValue(dynFn.body, nextEnv);
+            for (let i = dynFn.params.length; i < args.length; i++) {
+              res = applyCallable(res, args[i]);
+            }
+            return res;
+          };
+          return invokeDyn(evalArgs);
         }
-        if (op === 'simple-error') {
-          raiseShenError(exp.$get_str(evalArgs[0]));
-        }
+
+        // Compiled module defuns take precedence over standalone primitives
         const compiledFn = exp[`fn:${op}`];
         if (typeof compiledFn === 'function') {
           return (compiledFn as (...args: WasmVal[]) => WasmVal)(...evalArgs);
         }
+
         if (lexEnv.has(op)) {
           let acc: WasmVal = lexEnv.get(op);
-          for (const a of evalArgs) acc = exp.apply1(acc, a);
+          for (const a of evalArgs) acc = applyCallable(acc, a);
           return acc;
+        }
+
+        // Core KLambda primitives
+        if (op === '+') return exp.$make_float(requireNum(evalArgs[0], '+') + requireNum(evalArgs[1], '+'));
+        if (op === '-') return exp.$make_float(requireNum(evalArgs[0], '-') - requireNum(evalArgs[1], '-'));
+        if (op === '*') return exp.$make_float(requireNum(evalArgs[0], '*') * requireNum(evalArgs[1], '*'));
+        if (op === '/') {
+          const d = requireNum(evalArgs[1], '/');
+          if (d === 0) raiseShenError('division by zero');
+          return exp.$make_float(requireNum(evalArgs[0], '/') / d);
+        }
+        if (op === '=') return exp.$get_bool(wasmEq(evalArgs[0], evalArgs[1]) ? 1 : 0);
+        if (op === '<') return exp.$get_bool(requireNum(evalArgs[0], '<') < requireNum(evalArgs[1], '<') ? 1 : 0);
+        if (op === '>') return exp.$get_bool(requireNum(evalArgs[0], '>') > requireNum(evalArgs[1], '>') ? 1 : 0);
+        if (op === '<=') return exp.$get_bool(requireNum(evalArgs[0], '<=') <= requireNum(evalArgs[1], '<=') ? 1 : 0);
+        if (op === '>=') return exp.$get_bool(requireNum(evalArgs[0], '>=') >= requireNum(evalArgs[1], '>=') ? 1 : 0);
+        if (op === 'cons') return exp.$make_cons(evalArgs[0], evalArgs[1]);
+        if (op === 'hd') {
+          if (exp.$tag(evalArgs[0]) !== 7) raiseShenError('hd: expected non-empty list');
+          return exp.$cons_hd(evalArgs[0]);
+        }
+        if (op === 'tl') {
+          if (exp.$tag(evalArgs[0]) !== 7) raiseShenError('tl: expected non-empty list');
+          return exp.$cons_tl(evalArgs[0]);
+        }
+        if (op === 'cons?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 7 ? 1 : 0);
+        if (op === 'empty?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 0 ? 1 : 0);
+        if (op === 'number?') {
+          const t = exp.$tag(evalArgs[0]);
+          return exp.$get_bool(t === 3 || t === 4 ? 1 : 0);
+        }
+        if (op === 'string?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 6 ? 1 : 0);
+        if (op === 'symbol?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 5 ? 1 : 0);
+        if (op === 'absvector?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 8 ? 1 : 0);
+        if (op === 'absvector') {
+          const n = Math.trunc(requireNum(evalArgs[0], 'absvector'));
+          if (n < 0) raiseShenError('absvector: size must be a non-negative integer');
+          return exp.$make_vec(n);
+        }
+        if (op === '<-address') {
+          if (exp.$tag(evalArgs[0]) !== 8) raiseShenError('<-address: expected absvector');
+          const idx = Math.trunc(requireNum(evalArgs[1], '<-address'));
+          if (idx < 0 || idx >= exp.$vec_len(evalArgs[0])) raiseShenError('absvector index out of bounds');
+          return exp.$vec_get(evalArgs[0], idx);
+        }
+        if (op === 'address->') {
+          if (exp.$tag(evalArgs[0]) !== 8) raiseShenError('address->: expected absvector');
+          const idx = Math.trunc(requireNum(evalArgs[1], 'address->'));
+          if (idx < 0 || idx >= exp.$vec_len(evalArgs[0])) raiseShenError('absvector index out of bounds');
+          return exp.$vec_set(evalArgs[0], idx, evalArgs[2]);
+        }
+        if (op === 'cn') return exp.$make_str(requireStr(evalArgs[0], 'cn') + requireStr(evalArgs[1], 'cn'));
+        if (op === 'pos') {
+          const s = requireStr(evalArgs[0], 'pos');
+          const i = Math.trunc(requireNum(evalArgs[1], 'pos'));
+          if (i < 0 || i >= s.length) raiseShenError(`pos: index ${i} out of bounds`);
+          return exp.$make_str(s[i]);
+        }
+        if (op === 'hdstr') {
+          const s = requireStr(evalArgs[0], 'hdstr');
+          if (s.length === 0) raiseShenError('hdstr: empty string');
+          return exp.$make_str(s[0]);
+        }
+        if (op === 'tlstr') {
+          const s = requireStr(evalArgs[0], 'tlstr');
+          if (s.length === 0) raiseShenError('tlstr: empty string');
+          return exp.$make_str(s.slice(1));
+        }
+        if (op === 'str') return exp.$make_str(atomToStr(evalArgs[0]));
+        if (op === 'string->n') {
+          const s = requireStr(evalArgs[0], 'string->n');
+          return exp.$make_float(s.length > 0 ? s.charCodeAt(0) : 0);
+        }
+        if (op === 'n->string') {
+          return exp.$make_str(String.fromCharCode(Math.trunc(requireNum(evalArgs[0], 'n->string'))));
+        }
+        if (op === 'intern') return internSymbol(requireStr(evalArgs[0], 'intern'));
+        if (op === 'set') { globals.set(getSymName(evalArgs[0]), evalArgs[1]); return evalArgs[1]; }
+        if (op === 'value') {
+          const k = getSymName(evalArgs[0]);
+          if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
+          return globals.get(k);
+        }
+        if (op === 'thaw') return applyCallable(evalArgs[0], exp.$get_nil());
+        if (op === 'simple-error') {
+          const msg = exp.$tag(evalArgs[0]) === 6 ? exp.$get_str(evalArgs[0]) : formatValue(evalArgs[0]);
+          raiseShenError(msg);
+        }
+        if (op === 'error-to-string') {
+          if (exp.$tag(evalArgs[0]) !== 10) raiseShenError('error-to-string: expected error');
+          return exp.$make_str(exp.$get_err(evalArgs[0]));
+        }
+        if (op === 'get-time') {
+          const m = exp.$tag(evalArgs[0]) === 5 ? getSymName(evalArgs[0]) : 'run';
+          return exp.$make_float(m === 'unix' ? Date.now() / 1000 : (performance.now() - startMs) / 1000);
+        }
+        if (op === 'pr') {
+          const text = exp.$tag(evalArgs[0]) === 6 ? exp.$get_str(evalArgs[0]) : formatValue(evalArgs[0]);
+          stdout.push(text);
+          return evalArgs[0];
         }
         raiseShenError(`eval-kl: undefined function ${op}`);
       }
       let callee = evalKlValue(head, lexEnv);
       for (let i = 1; i < list.length; i++) {
-        callee = exp.apply1(callee, evalKlValue(list[i], lexEnv));
+        callee = applyCallable(callee, evalKlValue(list[i], lexEnv));
       }
       return callee;
     }
