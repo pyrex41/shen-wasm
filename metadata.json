@@ -1,0 +1,6 @@
+{
+  "name": "Shen WasmGC — Nanopass Compiler Workbench",
+  "description": "Direct KLambda and Shen 43.7 to WebAssembly GC (WasmGC) compiler built on a Nanopass IR framework with live in-browser WasmGC execution and benchmarks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

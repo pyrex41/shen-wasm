@@ -1,0 +1,435 @@
+/**
+ * Minimal WasmGC + JS Host Interop Runtime & Hybrid eval-kl Interpreter
+ *
+ * Bridges both O0 (JS try/catch trap_call) and O2 (native Wasm 3.0 WebAssembly.Exception
+ * using the module's exported $err_tag so host errors are caught natively by Wasm try_table).
+ */
+
+import type { L8_WasmGCArtifact } from './lower';
+
+export type WasmVal = unknown;
+
+interface WasmExceptionConstructor {
+  new (tag: unknown, payload: unknown[]): Error & {
+    is: (tag: unknown) => boolean;
+    getArg: (tag: unknown, index: number) => WasmVal;
+  };
+}
+
+interface BridgeExports {
+  main: () => WasmVal;
+  apply1: (callee: WasmVal, arg: WasmVal) => WasmVal;
+  $err_tag?: unknown;
+  $get_nil: () => WasmVal;
+  $get_bool: (b: number) => WasmVal;
+  $make_str: (s: string) => WasmVal;
+  $get_str: (v: WasmVal) => string;
+  $make_sym: (id: number) => WasmVal;
+  $get_sym_id: (v: WasmVal) => number;
+  $make_float: (x: number) => WasmVal;
+  $get_float: (v: WasmVal) => number;
+  $make_cons: (h: WasmVal, t: WasmVal) => WasmVal;
+  $cons_hd: (v: WasmVal) => WasmVal;
+  $cons_tl: (v: WasmVal) => WasmVal;
+  $make_vec: (n: number) => WasmVal;
+  $vec_len: (v: WasmVal) => number;
+  $vec_get: (v: WasmVal, i: number) => WasmVal;
+  $vec_set: (v: WasmVal, i: number, x: WasmVal) => WasmVal;
+  $make_err: (m: string) => WasmVal;
+  $get_err: (v: WasmVal) => string;
+  $tag: (v: WasmVal) => number;
+  $static_sym: (idx: number) => WasmVal;
+  [key: string]: unknown;
+}
+
+class ShenRuntimeError extends Error {
+  wasmErr: WasmVal;
+  constructor(message: string, wasmErr: WasmVal) {
+    super(message);
+    this.name = 'ShenRuntimeError';
+    this.wasmErr = wasmErr;
+  }
+}
+
+export interface ExecutionResult {
+  ok: boolean;
+  valueText: string;
+  valueType: string;
+  stdout: string[];
+  durationMs: number;
+  error?: string;
+}
+
+export interface WasmGCInstance {
+  exports: BridgeExports;
+  runMain: () => ExecutionResult;
+  callExport: (fnName: string, ...args: WasmVal[]) => WasmVal;
+  formatValue: (v: WasmVal) => string;
+  describeType: (v: WasmVal) => string;
+  jsToWasm: (v: unknown) => WasmVal;
+  getStdout: () => string[];
+  clearStdout: () => void;
+}
+
+function getWasmExceptionCtor(): WasmExceptionConstructor | null {
+  const WA = WebAssembly as unknown as { Exception?: WasmExceptionConstructor };
+  return typeof WA.Exception === 'function' ? WA.Exception : null;
+}
+
+export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<WasmGCInstance> {
+  if (!artifact.valid) {
+    throw new Error(`Cannot instantiate invalid WasmGC binary: ${artifact.validationError}`);
+  }
+
+  let exp!: BridgeExports;
+  const stdout: string[] = [];
+  const globals = new Map<string, WasmVal>();
+  const symNameById: string[] = [...artifact.symbols];
+  const symRefByName = new Map<string, WasmVal>();
+  const constStrCache: WasmVal[] = new Array(artifact.strings.length);
+  const startMs = performance.now();
+  const WasmExn = getWasmExceptionCtor();
+
+  // Throw a native WebAssembly.Exception($err_tag, [wasmErr]) when supported so Wasm try_table catches host errors!
+  function raiseShenError(msg: string): never {
+    const wasmErr = exp.$make_err(msg);
+    if (WasmExn && exp.$err_tag) {
+      throw new WasmExn(exp.$err_tag, [wasmErr]);
+    }
+    throw new ShenRuntimeError(msg, wasmErr);
+  }
+
+  function extractCaughtWasmErr(e: unknown): { msg: string; wasmErr: WasmVal } {
+    if (
+      e &&
+      typeof e === 'object' &&
+      'is' in e &&
+      'getArg' in e &&
+      typeof (e as { is: unknown }).is === 'function' &&
+      typeof (e as { getArg: unknown }).getArg === 'function' &&
+      exp.$err_tag &&
+      (e as { is: (t: unknown) => boolean }).is(exp.$err_tag)
+    ) {
+      const wasmErr = (e as { getArg: (t: unknown, i: number) => WasmVal }).getArg(exp.$err_tag, 0);
+      return { msg: exp.$get_err(wasmErr), wasmErr };
+    }
+    if (e instanceof ShenRuntimeError) {
+      return { msg: e.message, wasmErr: e.wasmErr };
+    }
+    const msg = e instanceof Error ? e.message : String(e);
+    return { msg, wasmErr: exp.$make_err(msg) };
+  }
+
+  function internSymbol(name: string): WasmVal {
+    const existing = symRefByName.get(name);
+    if (existing !== undefined) return existing;
+    const id = symNameById.length;
+    symNameById.push(name);
+    const ref = exp.$make_sym(id);
+    symRefByName.set(name, ref);
+    return ref;
+  }
+
+  function getSymName(v: WasmVal): string {
+    const tag = exp.$tag(v);
+    if (tag === 5) {
+      const id = exp.$get_sym_id(v);
+      return symNameById[id] ?? `#sym:${id}`;
+    }
+    if (tag === 6) return exp.$get_str(v);
+    raiseShenError(`Expected symbol, got ${formatValue(v)}`);
+  }
+
+  function formatValue(v: WasmVal, depth = 0): string {
+    if (depth > 24) return '...';
+    const tag = exp.$tag(v);
+    switch (tag) {
+      case 0: return '()';
+      case 1: return 'true';
+      case 2: return 'false';
+      case 3:
+      case 4: {
+        const n = exp.$get_float(v);
+        return Object.is(n, -0) ? '0' : String(n);
+      }
+      case 5: {
+        const id = exp.$get_sym_id(v);
+        return symNameById[id] ?? `#sym:${id}`;
+      }
+      case 6:
+        return JSON.stringify(exp.$get_str(v));
+      case 7: {
+        const elems: string[] = [];
+        let cur: WasmVal = v;
+        let steps = 0;
+        while (exp.$tag(cur) === 7 && steps < 64) {
+          elems.push(formatValue(exp.$cons_hd(cur), depth + 1));
+          cur = exp.$cons_tl(cur);
+          steps++;
+        }
+        if (exp.$tag(cur) === 0) return `[${elems.join(' ')}]`;
+        if (steps >= 64) return `[${elems.join(' ')} ...]`;
+        return `[${elems.join(' ')} | ${formatValue(cur, depth + 1)}]`;
+      }
+      case 8: {
+        const len = exp.$vec_len(v);
+        const preview: string[] = [];
+        const lim = Math.min(len, 12);
+        for (let i = 0; i < lim; i++) preview.push(formatValue(exp.$vec_get(v, i), depth + 1));
+        if (len > lim) preview.push(`...(${len - lim} more)`);
+        return `#<absvector:${len} [${preview.join(' ')}]>`;
+      }
+      case 9: return '#<closure>';
+      case 10: return `#<error ${JSON.stringify(exp.$get_err(v))}>`;
+      default: return String(v);
+    }
+  }
+
+  function describeType(v: WasmVal): string {
+    const tag = exp.$tag(v);
+    switch (tag) {
+      case 0: return '$Nil (empty list)';
+      case 1:
+      case 2: return '$Bool (singleton struct)';
+      case 3: return 'i31ref (unboxed 31-bit int)';
+      case 4: return '$Float (boxed f64 struct)';
+      case 5: return '$Sym (interned symbol struct)';
+      case 6: return '$Str (JS externref struct)';
+      case 7: return '$Cons (GC cons list)';
+      case 8: return '$Vec (GC mutable array)';
+      case 9: return '$Closure (GC fn1 + $Env)';
+      case 10: return '$Err (error struct)';
+      default: return 'eqref';
+    }
+  }
+
+  function atomToStr(v: WasmVal): string {
+    const tag = exp.$tag(v);
+    if (tag === 6) return exp.$get_str(v);
+    if (tag === 5) return symNameById[exp.$get_sym_id(v)] ?? '';
+    return formatValue(v);
+  }
+
+  function evalKlValue(node: WasmVal, lexEnv: Map<string, WasmVal>): WasmVal {
+    const tag = exp.$tag(node);
+    if (tag === 0 || tag === 1 || tag === 2 || tag === 3 || tag === 4 || tag === 6 || tag === 8 || tag === 9 || tag === 10) {
+      return node;
+    }
+    if (tag === 5) {
+      const name = getSymName(node);
+      if (lexEnv.has(name)) return lexEnv.get(name);
+      return node;
+    }
+    if (tag === 7) {
+      const list: WasmVal[] = [];
+      let cur = node;
+      while (exp.$tag(cur) === 7) {
+        list.push(exp.$cons_hd(cur));
+        cur = exp.$cons_tl(cur);
+      }
+      if (list.length === 0) return exp.$get_nil();
+      const head = list[0];
+      if (exp.$tag(head) === 5) {
+        const op = getSymName(head);
+        if (op === 'if') {
+          const cond = evalKlValue(list[1], lexEnv);
+          return exp.$tag(cond) === 1 ? evalKlValue(list[2], lexEnv) : evalKlValue(list[3], lexEnv);
+        }
+        if (op === 'let') {
+          const varName = getSymName(list[1]);
+          const val = evalKlValue(list[2], lexEnv);
+          const next = new Map(lexEnv);
+          next.set(varName, val);
+          return evalKlValue(list[3], next);
+        }
+        if (op === 'and') {
+          const l = evalKlValue(list[1], lexEnv);
+          return exp.$tag(l) === 1 ? evalKlValue(list[2], lexEnv) : exp.$get_bool(0);
+        }
+        if (op === 'or') {
+          const l = evalKlValue(list[1], lexEnv);
+          return exp.$tag(l) === 1 ? exp.$get_bool(1) : evalKlValue(list[2], lexEnv);
+        }
+        if (op === 'trap-error') {
+          try {
+            return evalKlValue(list[1], lexEnv);
+          } catch (e) {
+            const { wasmErr } = extractCaughtWasmErr(e);
+            const handler = evalKlValue(list[2], lexEnv);
+            return exp.apply1(handler, wasmErr);
+          }
+        }
+        const evalArgs = list.slice(1).map((a) => evalKlValue(a, lexEnv));
+        if (op === '+') return exp.$make_float(exp.$get_float(evalArgs[0]) + exp.$get_float(evalArgs[1]));
+        if (op === '-') return exp.$make_float(exp.$get_float(evalArgs[0]) - exp.$get_float(evalArgs[1]));
+        if (op === '*') return exp.$make_float(exp.$get_float(evalArgs[0]) * exp.$get_float(evalArgs[1]));
+        if (op === '/') return exp.$make_float(exp.$get_float(evalArgs[0]) / exp.$get_float(evalArgs[1]));
+        if (op === 'cons') return exp.$make_cons(evalArgs[0], evalArgs[1]);
+        if (op === 'hd') return exp.$cons_hd(evalArgs[0]);
+        if (op === 'tl') return exp.$cons_tl(evalArgs[0]);
+        if (op === 'cn') return exp.$make_str(exp.$get_str(evalArgs[0]) + exp.$get_str(evalArgs[1]));
+        if (op === 'set') { globals.set(getSymName(evalArgs[0]), evalArgs[1]); return evalArgs[1]; }
+        if (op === 'value') {
+          const k = getSymName(evalArgs[0]);
+          if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
+          const v = globals.get(k);
+          return v;
+        }
+        if (op === 'simple-error') {
+          raiseShenError(exp.$get_str(evalArgs[0]));
+        }
+        const compiledFn = exp[`fn:${op}`];
+        if (typeof compiledFn === 'function') {
+          return (compiledFn as (...args: WasmVal[]) => WasmVal)(...evalArgs);
+        }
+        if (lexEnv.has(op)) {
+          let acc: WasmVal = lexEnv.get(op);
+          for (const a of evalArgs) acc = exp.apply1(acc, a);
+          return acc;
+        }
+        raiseShenError(`eval-kl: undefined function ${op}`);
+      }
+      let callee = evalKlValue(head, lexEnv);
+      for (let i = 1; i < list.length; i++) {
+        callee = exp.apply1(callee, evalKlValue(list[i], lexEnv));
+      }
+      return callee;
+    }
+    return node;
+  }
+
+  const kernelStubs: Record<string, (...args: WasmVal[]) => WasmVal> = {};
+  for (const extName of Object.keys(artifact.externalFns)) {
+    kernelStubs[extName] = () => {
+      raiseShenError(`External kernel function '${extName}' not linked in standalone module`);
+    };
+  }
+
+  const hostImports = {
+    host: {
+      const_str: (idx: number) => {
+        if (constStrCache[idx] === undefined) {
+          constStrCache[idx] = exp.$make_str(artifact.strings[idx] ?? '');
+        }
+        return constStrCache[idx];
+      },
+      str_cn: (a: WasmVal, b: WasmVal) => exp.$make_str(exp.$get_str(a) + exp.$get_str(b)),
+      str_pos: (s: WasmVal, idx: WasmVal) => {
+        const str = exp.$get_str(s);
+        const i = Math.trunc(exp.$get_float(idx));
+        if (i < 0 || i >= str.length) {
+          raiseShenError(`pos: index ${i} out of bounds for string of length ${str.length}`);
+        }
+        return exp.$make_str(str[i]);
+      },
+      str_tlstr: (s: WasmVal) => {
+        const str = exp.$get_str(s);
+        if (str.length === 0) raiseShenError('tlstr: empty string');
+        return exp.$make_str(str.slice(1));
+      },
+      val_to_str: (v: WasmVal) => exp.$make_str(atomToStr(v)),
+      str_to_n: (s: WasmVal) => {
+        const str = exp.$get_str(s);
+        return exp.$make_float(str.length > 0 ? str.charCodeAt(0) : 0);
+      },
+      n_to_str: (n: WasmVal) => exp.$make_str(String.fromCharCode(Math.trunc(exp.$get_float(n)))),
+      str_eq: (a: string, b: string) => (a === b ? 1 : 0),
+      intern: (s: WasmVal) => internSymbol(exp.$get_str(s)),
+      global_set: (sym: WasmVal, val: WasmVal) => {
+        const name = getSymName(sym);
+        globals.set(name, val);
+        return val;
+      },
+      global_get: (sym: WasmVal) => {
+        const name = getSymName(sym);
+        if (!globals.has(name)) raiseShenError(`global variable ${name} has no value`);
+        return globals.get(name);
+      },
+      simple_error: (msgVal: WasmVal) => {
+        const msg = exp.$tag(msgVal) === 6 ? exp.$get_str(msgVal) : formatValue(msgVal);
+        raiseShenError(msg);
+      },
+      trap_call: (thunk: WasmVal, handler: WasmVal) => {
+        try {
+          return exp.apply1(thunk, exp.$get_nil());
+        } catch (e) {
+          const { wasmErr } = extractCaughtWasmErr(e);
+          return exp.apply1(handler, wasmErr);
+        }
+      },
+      eval_kl: (expr: WasmVal) => evalKlValue(expr, new Map()),
+      get_time: (mode: WasmVal) => {
+        const m = exp.$tag(mode) === 5 ? getSymName(mode) : 'run';
+        if (m === 'unix') return exp.$make_float(Date.now() / 1000);
+        return exp.$make_float((performance.now() - startMs) / 1000);
+      },
+      io_op: (op: number, a: WasmVal, _b: WasmVal) => {
+        if (op === 1) {
+          const text = exp.$tag(a) === 6 ? exp.$get_str(a) : formatValue(a);
+          stdout.push(text);
+          return a;
+        }
+        return exp.$get_nil();
+      },
+    },
+    ...(Object.keys(kernelStubs).length > 0 ? { kernel: kernelStubs } : {}),
+  };
+
+  const wasmModule = await WebAssembly.compile(artifact.binary as BufferSource);
+  const instance = await WebAssembly.instantiate(wasmModule, hostImports as WebAssembly.Imports);
+  exp = instance.exports as unknown as BridgeExports;
+
+  artifact.symbols.forEach((name, idx) => {
+    symRefByName.set(name, exp.$static_sym(idx));
+  });
+
+  function jsToWasm(v: unknown): WasmVal {
+    if (v === null || v === undefined) return exp.$get_nil();
+    if (typeof v === 'boolean') return exp.$get_bool(v ? 1 : 0);
+    if (typeof v === 'number') return exp.$make_float(v);
+    if (typeof v === 'string') return exp.$make_str(v);
+    return v;
+  }
+
+  return {
+    exports: exp,
+    runMain() {
+      stdout.length = 0;
+      const t0 = performance.now();
+      try {
+        const res = exp.main();
+        const durationMs = performance.now() - t0;
+        return {
+          ok: true,
+          valueText: formatValue(res),
+          valueType: describeType(res),
+          stdout: [...stdout],
+          durationMs,
+        };
+      } catch (e) {
+        const durationMs = performance.now() - t0;
+        const { msg } = extractCaughtWasmErr(e);
+        return {
+          ok: false,
+          valueText: '',
+          valueType: 'Error',
+          stdout: [...stdout],
+          durationMs,
+          error: msg,
+        };
+      }
+    },
+    callExport(fnName: string, ...args: WasmVal[]) {
+      const fn = exp[`fn:${fnName}`] ?? exp[fnName];
+      if (typeof fn !== 'function') {
+        throw new Error(`Exported WasmGC function '${fnName}' not found`);
+      }
+      return (fn as (...a: WasmVal[]) => WasmVal)(...args);
+    },
+    formatValue,
+    describeType,
+    jsToWasm,
+    getStdout: () => [...stdout],
+    clearStdout: () => { stdout.length = 0; },
+  };
+}

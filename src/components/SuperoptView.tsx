@@ -1,0 +1,613 @@
+import { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileCode2,
+  Play,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
+import { compileKLambdaToWasmGC } from '../compiler/pipeline';
+import {
+  type CegisAttemptRecord,
+  runCegisSuperopt,
+  SUPEROPT_PRESETS,
+  type SuperoptSessionResult,
+} from '../compiler/superopt/cegis';
+import { extractSuperoptTargets } from '../compiler/superopt/wasmAsm';
+
+interface SuperoptViewProps {
+  workbenchSource: string;
+  workbenchLabel: string;
+}
+
+export function SuperoptView({ workbenchSource, workbenchLabel }: SuperoptViewProps) {
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(SUPEROPT_PRESETS[0].id);
+  const [selectedTargetFn, setSelectedTargetFn] = useState<string>('');
+  const [isRunning, setIsRunning] = useState(false);
+  const [progressText, setProgressText] = useState<string>('');
+  const [liveAttempts, setLiveAttempts] = useState<CegisAttemptRecord[]>([]);
+  const [session, setSession] = useState<SuperoptSessionResult | null>(null);
+  const [fatalError, setFatalError] = useState<string | null>(null);
+  const [rightTab, setRightTab] = useState<'cegis' | 'proof' | 'lean4'>('cegis');
+  const [showSource, setShowSource] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const activeProgram = useMemo(() => {
+    if (selectedPresetId === '__workbench__') {
+      return {
+        title: `Workbench — ${workbenchLabel}`,
+        description: 'Current KLambda source loaded in the Compiler Workbench.',
+        source: workbenchSource,
+      };
+    }
+    const found = SUPEROPT_PRESETS.find((p) => p.id === selectedPresetId) ?? SUPEROPT_PRESETS[0];
+    return {
+      title: found.title,
+      description: found.description,
+      source: found.source,
+    };
+  }, [selectedPresetId, workbenchSource, workbenchLabel]);
+
+  const compiledBaseline = useMemo(() => {
+    const res = compileKLambdaToWasmGC(activeProgram.source, { optLevel: 'O2' });
+    const targets = res.ok && res.l7Module ? extractSuperoptTargets(res.l7Module) : [];
+    return { res, targets };
+  }, [activeProgram.source]);
+
+  const activeTarget = useMemo(() => {
+    if (compiledBaseline.targets.length === 0) return null;
+    return (
+      compiledBaseline.targets.find((t) => t.name === selectedTargetFn) ??
+      compiledBaseline.targets[0]
+    );
+  }, [compiledBaseline.targets, selectedTargetFn]);
+
+  function handleSelectProgram(id: string) {
+    setSelectedPresetId(id);
+    setSelectedTargetFn('');
+    setSession(null);
+    setLiveAttempts([]);
+    setFatalError(null);
+    setProgressText('');
+  }
+
+  async function handleRunSuperopt() {
+    if (!activeTarget) return;
+    setIsRunning(true);
+    setSession(null);
+    setLiveAttempts([]);
+    setFatalError(null);
+    setProgressText('Initializing CEGIS loop...');
+
+    try {
+      const result = await runCegisSuperopt({
+        programName: activeProgram.title,
+        klambdaSource: activeProgram.source,
+        targetFnName: activeTarget.name,
+        maxAttempts: 3,
+        onProgress: (status, attemptsSoFar) => {
+          setProgressText(status);
+          setLiveAttempts(attemptsSoFar);
+        },
+      });
+      setSession(result);
+      setLiveAttempts(result.attempts);
+      if (!result.ok && result.error) {
+        setFatalError(result.error);
+      }
+    } catch (e) {
+      setFatalError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIsRunning(false);
+      setProgressText('');
+    }
+  }
+
+  function handleCopy(key: string, text: string) {
+    navigator.clipboard?.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1400);
+  }
+
+  function handleDownloadWasm() {
+    const art = session?.winningArtifact;
+    if (!art || !activeTarget) return;
+    const copy = new Uint8Array(art.binary.length);
+    copy.set(art.binary);
+    const blob = new Blob([copy.buffer], { type: 'application/wasm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeTarget.name.replace(/[^a-z0-9]+/gi, '-')}-superopt.wasm`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function handleDownloadLean() {
+    const lean = activeAttempt?.lean4Theorem;
+    if (!lean || !activeTarget) return;
+    const blob = new Blob([lean], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeTarget.name.replace(/[^a-z0-9]+/gi, '-')}-equiv.lean`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const attemptsToShow = session ? session.attempts : liveAttempts;
+  const activeAttempt =
+    session?.winningAttempt ??
+    (attemptsToShow.length > 0 ? attemptsToShow[attemptsToShow.length - 1] : null);
+
+  return (
+    <div className="max-w-[1440px] mx-auto px-6 py-6 space-y-5">
+      {/* Header & Controls */}
+      <div className="flex flex-wrap items-end justify-between gap-6 border-b border-slate-200 pb-5">
+        <div className="space-y-1.5 max-w-2xl">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <span>Direct WebAssembly 3.0 superoptimization</span>
+            <span aria-hidden="true">·</span>
+            <span>CEGIS verification loop (up to 3 rounds)</span>
+            <span aria-hidden="true">·</span>
+            <span>Native binary patching + Lean 4 certificate</span>
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            Verified Wasm Superoptimizer
+          </h1>
+          <p className="text-sm text-slate-600">
+            Rewrites hot <code className="font-mono">O2</code>-compiled WebAssembly functions directly for a single
+            program, then gates every rewrite through <code className="font-mono">WebAssembly.validate()</code>,
+            31-bit overflow boundary checks, and differential execution before benchmarking live speedups.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {session?.winningArtifact && (
+            <>
+              <button
+                type="button"
+                onClick={handleDownloadLean}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <FileCode2 className="w-3.5 h-3.5" />
+                Export .lean
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadWasm}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export .wasm
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={handleRunSuperopt}
+            disabled={isRunning || !activeTarget}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {isRunning ? 'Running CEGIS Loop...' : 'Run Verified Superopt'}
+          </button>
+        </div>
+      </div>
+
+      {/* Contextual Target Selector Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <label htmlFor="superopt-program" className="text-xs font-medium text-slate-600">
+            Program
+          </label>
+          <select
+            id="superopt-program"
+            value={selectedPresetId}
+            onChange={(e) => handleSelectProgram(e.target.value)}
+            disabled={isRunning}
+            className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+          >
+            {SUPEROPT_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title}
+              </option>
+            ))}
+            <option value="__workbench__">Current Workbench ({workbenchLabel})</option>
+          </select>
+
+          {compiledBaseline.targets.length > 0 && activeTarget && (
+            <>
+              <label htmlFor="superopt-fn" className="text-xs font-medium text-slate-600 pl-2">
+                Target Wasm Function
+              </label>
+              <select
+                id="superopt-fn"
+                value={activeTarget.name}
+                onChange={(e) => {
+                  setSelectedTargetFn(e.target.value);
+                  setSession(null);
+                  setLiveAttempts([]);
+                }}
+                disabled={isRunning}
+                className="px-3 py-1.5 text-xs font-mono font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              >
+                {compiledBaseline.targets.map((t) => (
+                  <option key={t.name} value={t.name}>
+                    {t.watName} ({t.params.map((p) => p.type).join(', ')}) → {t.resultType} [{t.originalOpCount} ops]
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowSource((v) => !v)}
+            className="text-xs font-medium text-slate-600 hover:text-slate-900 pl-1"
+          >
+            {showSource ? 'Hide KLambda Source' : 'View KLambda Source'}
+          </button>
+        </div>
+
+        {/* Unboxed Verified Speedup Strip */}
+        {session?.verified && session.benchmark && session.winningAttempt?.verification && (
+          <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+              <ShieldCheck className="w-4 h-4" />
+              Verified ({session.winningAttempt.verification.passedCases} checks)
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="text-slate-600 font-mono">
+              O2: {session.benchmark.o2BestMs < 0.01 ? `${(session.benchmark.o2BestMs * 1000).toFixed(2)} µs` : `${session.benchmark.o2BestMs.toFixed(3)} ms`}
+            </span>
+            <span aria-hidden="true" className="text-slate-300">→</span>
+            <span className="text-blue-700 font-mono font-semibold">
+              Superopt: {session.benchmark.superoptBestMs < 0.01 ? `${(session.benchmark.superoptBestMs * 1000).toFixed(2)} µs` : `${session.benchmark.superoptBestMs.toFixed(3)} ms`}
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="font-mono font-bold text-emerald-700">
+              {session.benchmark.speedup >= 10
+                ? `${session.benchmark.speedup.toFixed(0)}× faster`
+                : `${session.benchmark.speedup.toFixed(2)}× faster`}
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="text-slate-500 font-mono">
+              {session.benchmark.o2Ops} → {session.benchmark.superoptOps} ops
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="text-slate-500 font-mono">
+              result = {session.benchmark.resultValue}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {showSource && (
+        <pre className="p-3.5 bg-white border border-slate-200 rounded-lg font-mono text-xs text-slate-800 overflow-x-auto">
+          {activeProgram.source}
+        </pre>
+      )}
+
+      {/* Status / Error Banner */}
+      {isRunning && progressText && (
+        <div className="px-4 py-3 bg-blue-50/70 border border-blue-200 rounded-lg text-xs text-blue-900 flex items-center justify-between gap-4">
+          <span className="font-medium">{progressText}</span>
+          <span className="font-mono text-blue-700 tabular-nums">
+            {liveAttempts.length} attempt{liveAttempts.length === 1 ? '' : 's'} evaluated
+          </span>
+        </div>
+      )}
+
+      {!activeTarget && (
+        <div className="px-4 py-4 bg-white border border-slate-200 rounded-lg text-xs text-slate-600">
+          This program has no unboxed <code className="font-mono">i32</code>-worker functions to superoptimize directly.
+          Select one of the benchmark kernels above or write a recursive numeric <code className="font-mono">defun</code> in the Compiler Workbench.
+        </div>
+      )}
+
+      {fatalError && (
+        <div className="px-4 py-3 bg-red-50/70 border border-red-200 rounded-lg text-xs text-red-800 flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+          <div className="space-y-1">
+            <div className="font-semibold">Superoptimization Stopped</div>
+            <div className="font-mono whitespace-pre-wrap">{fatalError}</div>
+          </div>
+        </div>
+      )}
+
+      {session && !session.verified && !fatalError && (
+        <div className="px-4 py-3 bg-amber-50/70 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+          <div>
+            <span className="font-semibold">All candidate rewrites rejected by verifier.</span>{' '}
+            The original <code className="font-mono">O2</code> binary was preserved unchanged — inspect the caught counterexamples on the right.
+          </div>
+        </div>
+      )}
+
+      {/* Main 2-Column Superopt Workspace */}
+      {activeTarget && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* LEFT (7 cols): Side-by-Side Wasm Bytecode Diff */}
+          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-900">Direct WebAssembly Bytecode Diff</span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span className="font-mono text-slate-500">{activeTarget.watName}</span>
+              </div>
+              {activeAttempt && (
+                <span className="font-medium text-blue-700">{activeAttempt.strategy}</span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200">
+              {/* Original O2 WAT */}
+              <div className="flex flex-col min-w-0">
+                <div className="px-3.5 py-2 border-b border-slate-100 bg-slate-50/40 flex items-center justify-between text-[11px] font-mono text-slate-500">
+                  <span>Original O2 ({activeTarget.originalOpCount} ops)</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('orig', activeTarget.originalWat)}
+                    className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900"
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedKey === 'orig' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="p-3.5 h-[480px] overflow-auto font-mono text-[11.5px] leading-relaxed text-slate-700 code-scroll">
+                  {activeTarget.originalWat}
+                </pre>
+              </div>
+
+              {/* Superoptimized Wasm */}
+              <div className="flex flex-col min-w-0">
+                <div className="px-3.5 py-2 border-b border-slate-100 bg-blue-50/30 flex items-center justify-between text-[11px] font-mono">
+                  <span className={session?.verified ? 'text-emerald-700 font-semibold' : 'text-blue-700'}>
+                    {session?.verified
+                      ? `Verified Superopt (${activeAttempt?.opCount ?? 0} ops)`
+                      : activeAttempt
+                        ? `Candidate #${activeAttempt.attempt} (${activeAttempt.status})`
+                        : 'Awaiting Gemini Proposal'}
+                  </span>
+                  {activeAttempt?.rewrittenWat && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('opt', activeAttempt.rewrittenWat!)}
+                      className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900"
+                    >
+                      <Copy className="w-3 h-3" />
+                      {copiedKey === 'opt' ? 'Copied' : 'Copy'}
+                    </button>
+                  )}
+                </div>
+                {activeAttempt?.rewrittenWat ? (
+                  <pre className="p-3.5 h-[480px] overflow-auto font-mono text-[11.5px] leading-relaxed text-slate-900 code-scroll">
+                    {activeAttempt.rewrittenWat}
+                  </pre>
+                ) : activeAttempt?.instructions?.length ? (
+                  <pre className="p-3.5 h-[480px] overflow-auto font-mono text-[11.5px] leading-relaxed text-red-700 code-scroll">
+                    {activeAttempt.instructions.join('\n')}
+                  </pre>
+                ) : (
+                  <div className="p-6 h-[480px] flex flex-col justify-center text-xs text-slate-500 space-y-2">
+                    <p className="font-medium text-slate-700">
+                      Click <span className="text-blue-700">Run Verified Superopt</span> to optimize{' '}
+                      <code className="font-mono">{activeTarget.watName}</code> beyond <code className="font-mono">O2</code>.
+                    </p>
+                    <p className="leading-relaxed">
+                      Gemini inspects this specific Wasm function, proposes an idiosyncratic bytecode rewrite plus
+                      formal proof obligations, splices it into the real WasmGC binary, and loops through CEGIS
+                      counterexample repair until every validation, boundary, and 31-bit overflow check passes.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* RIGHT (5 cols): CEGIS Verification Trace, Proof Obligations & Lean 4 Certificate */}
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col">
+            <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-900">Equivalence Verifier &amp; Proof</span>
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
+                {([
+                  ['cegis', 'CEGIS Trace'],
+                  ['proof', 'Proof Obligations'],
+                  ['lean4', 'Lean 4'],
+                ] as const).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setRightTab(id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                      rightTab === id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="h-[513px] overflow-y-auto code-scroll p-4 text-xs space-y-4">
+              {rightTab === 'cegis' && (
+                <>
+                  {attemptsToShow.length === 0 ? (
+                    <div className="space-y-3 text-slate-600">
+                      <p className="font-medium text-slate-800">3-Layer Verification Gate</p>
+                      <div className="space-y-2.5 leading-relaxed">
+                        <div>
+                          <span className="font-semibold text-slate-900">1. Binary Assembly &amp; Validation:</span>{' '}
+                          Assembles proposed flat Wasm instructions directly to raw bytes, splices into the{' '}
+                          <code className="font-mono">L7</code> module, and verifies with native{' '}
+                          <code className="font-mono">WebAssembly.validate()</code>.
+                        </div>
+                        <div>
+                          <span className="font-semibold text-slate-900">2. Boundary &amp; 31-Bit Overflow Oracle:</span>{' '}
+                          Seeds adversarial inputs from WAT constants, negative edge cases, and{' '}
+                          <code className="font-mono">[-2^30, 2^30 - 1]</code> overflow boundaries to catch silent{' '}
+                          <code className="font-mono">ref.i31</code> truncation bugs.
+                        </div>
+                        <div>
+                          <span className="font-semibold text-slate-900">3. Counterexample-Guided Repair (CEGIS):</span>{' '}
+                          Any rejected rewrite feeds the exact failing input and expected vs. actual result back to
+                          Gemini for automatic repair (up to 3 rounds).
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {attemptsToShow.map((att) => (
+                        <div
+                          key={att.attempt}
+                          className={`p-3 rounded-lg border space-y-2 ${
+                            att.status === 'passed'
+                              ? 'border-emerald-200 bg-emerald-50/40'
+                              : 'border-red-200 bg-red-50/40'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                              {att.status === 'passed' ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                              ) : (
+                                <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+                              )}
+                              <span>
+                                Round #{att.attempt}: {att.strategy}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                              {(att.llmMs / 1000).toFixed(1)}s
+                            </span>
+                          </div>
+
+                          <p className="text-slate-600 leading-relaxed">{att.explanation}</p>
+
+                          {att.status === 'rejected' && (
+                            <div className="p-2.5 bg-white/80 border border-red-200 rounded font-mono text-[11px] text-red-700 space-y-1">
+                              <div className="font-semibold">{att.failureStage}</div>
+                              <div className="whitespace-pre-wrap">{att.failureDetail}</div>
+                            </div>
+                          )}
+
+                          {att.status === 'passed' && att.verification && (
+                            <div className="space-y-2 pt-1">
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-emerald-800">
+                                <span>WebAssembly.validate(): PASS</span>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {att.verification.passedCases}/{att.verification.totalCasesTested} differential cases PASS
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>{att.verification.durationMs.toFixed(1)} ms verify</span>
+                              </div>
+
+                              <div className="bg-white border border-slate-200 rounded overflow-hidden">
+                                <table className="w-full text-left border-collapse font-mono text-[11px]">
+                                  <thead>
+                                    <tr className="border-b border-slate-100 bg-slate-50 text-slate-500">
+                                      <th className="py-1.5 px-2.5">Category</th>
+                                      <th className="py-1.5 px-2.5">Inputs</th>
+                                      <th className="py-1.5 px-2.5">O2 = Superopt</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {att.verification.sampleCases.slice(0, 8).map((sc, i) => (
+                                      <tr key={i}>
+                                        <td className="py-1 px-2.5 text-slate-500">{sc.category}</td>
+                                        <td className="py-1 px-2.5 text-slate-700">
+                                          {sc.inputs.length > 0 ? `(${sc.inputs.join(', ')})` : 'main()'}
+                                        </td>
+                                        <td className="py-1 px-2.5 text-emerald-700 truncate max-w-[140px]">
+                                          {sc.optOutcome}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {rightTab === 'proof' && (
+                activeAttempt?.proofObligations ? (
+                  <div className="space-y-4">
+                    <div className="space-y-1">
+                      <div className="font-semibold text-slate-900">Equivalence Domain</div>
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded font-mono text-slate-800">
+                        {activeAttempt.proofObligations.domain}
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="font-semibold text-slate-900">Loop / Relational Invariant</div>
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded font-mono text-slate-800 whitespace-pre-wrap">
+                        {activeAttempt.proofObligations.invariant}
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="font-semibold text-slate-900">31-Bit Overflow Preservation</div>
+                      <p className="text-slate-600 leading-relaxed">
+                        {activeAttempt.proofObligations.overflowPreservation}
+                      </p>
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-slate-900">Equational Proof Steps</div>
+                      <ol className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
+                        {activeAttempt.proofObligations.steps.map((s, idx) => (
+                          <li key={idx}>{s}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-slate-500">
+                    Run the superoptimizer to inspect structured formal proof obligations.
+                  </div>
+                )
+              )}
+
+              {rightTab === 'lean4' && (
+                activeAttempt?.lean4Theorem ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-900">Lean 4 Equivalence Certificate</span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('lean4', activeAttempt.lean4Theorem)}
+                        className="inline-flex items-center gap-1 text-xs text-slate-600 hover:text-slate-900"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        {copiedKey === 'lean4' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <pre className="p-3 bg-slate-50 border border-slate-200 rounded-md font-mono text-[11.5px] leading-relaxed text-slate-800 overflow-x-auto whitespace-pre-wrap">
+                      {activeAttempt.lean4Theorem}
+                    </pre>
+                  </div>
+                ) : (
+                  <div className="text-slate-500">
+                    Run the superoptimizer to generate the Lean 4 small-step Wasm equivalence theorem.
+                  </div>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

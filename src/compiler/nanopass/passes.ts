@@ -1,0 +1,1727 @@
+/**
+ * Nanopass Compiler Passes (L0 -> L1 -> L2 -> L3 -> L4 -> L5 -> L6)
+ *
+ * Supports CompileOptLevel ('O0' baseline vs 'O2' profile-guided WasmGC optimizations):
+ * - O2 Pass 3: Native inline TryInline (for Wasm 3.0 try_table + throw, zero thunk/handler closures)
+ * - O2 Pass 6: Unboxed boolean branch fusion (IfTest), EqFast ref.eq specialization,
+ *              constant folding, dead let elimination, and sound i32 worker eligibility analysis.
+ */
+
+import {
+  KL_PRIMITIVES,
+  type CompileOptLevel,
+  type I32WorkerSpec,
+  type L0_Expr,
+  type L0_Program,
+  type L1_Expr,
+  type L1_Program,
+  type L2_Expr,
+  type L2_Program,
+  type L3_Expr,
+  type L3_Function,
+  type L3_Program,
+  type L4_Expr,
+  type L4_Function,
+  type L4_Program,
+  type L5_AExpr,
+  type L5_Atom,
+  type L5_CExpr,
+  type L5_Function,
+  type L5_Program,
+  type L6_AExpr,
+  type L6_Atom,
+  type L6_CExpr,
+  type L6_Function,
+  type L6_Program,
+  type L6_Test,
+} from './ast';
+import type { LanguageSpec, Nanopass, PassMetrics } from './framework';
+
+function escStr(s: string): string {
+  return JSON.stringify(s);
+}
+
+// ============================================================================
+// Pretty Printers & Node Counters for L0..L6
+// ============================================================================
+
+export function ppL0Expr(e: L0_Expr): string {
+  switch (e.tag) {
+    case 'Num': return String(e.value);
+    case 'Str': return escStr(e.value);
+    case 'Bool': return e.value ? 'true' : 'false';
+    case 'Nil': return '()';
+    case 'Sym': return e.name;
+    case 'If': return `(if ${ppL0Expr(e.test)} ${ppL0Expr(e.conseq)} ${ppL0Expr(e.alt)})`;
+    case 'Cond': return `(cond ${e.clauses.map((c) => `(${ppL0Expr(c.test)} ${ppL0Expr(c.body)})`).join(' ')})`;
+    case 'And': return `(and ${ppL0Expr(e.left)} ${ppL0Expr(e.right)})`;
+    case 'Or': return `(or ${ppL0Expr(e.left)} ${ppL0Expr(e.right)})`;
+    case 'Do': return `(do ${ppL0Expr(e.first)} ${ppL0Expr(e.second)})`;
+    case 'Let': return `(let ${e.name} ${ppL0Expr(e.init)} ${ppL0Expr(e.body)})`;
+    case 'Lambda': return `(lambda ${e.param} ${ppL0Expr(e.body)})`;
+    case 'Freeze': return `(freeze ${ppL0Expr(e.body)})`;
+    case 'TrapError': return `(trap-error ${ppL0Expr(e.body)} ${ppL0Expr(e.handler)})`;
+    case 'App': return `(${[ppL0Expr(e.fn), ...e.args.map(ppL0Expr)].join(' ')})`;
+  }
+}
+
+export function ppL0Program(p: L0_Program): string {
+  const parts = p.defuns.map(
+    (d) => `(defun ${d.name} (${d.params.join(' ')})\n  ${ppL0Expr(d.body)})`
+  );
+  for (const t of p.topExprs) parts.push(ppL0Expr(t));
+  return parts.join('\n\n');
+}
+
+function countL0(e: L0_Expr): number {
+  switch (e.tag) {
+    case 'Num': case 'Str': case 'Bool': case 'Nil': case 'Sym': return 1;
+    case 'If': return 1 + countL0(e.test) + countL0(e.conseq) + countL0(e.alt);
+    case 'Cond': return 1 + e.clauses.reduce((a, c) => a + countL0(c.test) + countL0(c.body), 0);
+    case 'And': case 'Or': return 1 + countL0(e.left) + countL0(e.right);
+    case 'Do': return 1 + countL0(e.first) + countL0(e.second);
+    case 'Let': return 1 + countL0(e.init) + countL0(e.body);
+    case 'Lambda': case 'Freeze': return 1 + countL0(e.body);
+    case 'TrapError': return 1 + countL0(e.body) + countL0(e.handler);
+    case 'App': return 1 + countL0(e.fn) + e.args.reduce((a, x) => a + countL0(x), 0);
+  }
+}
+
+export function measureL0(p: L0_Program): PassMetrics {
+  const nodeCount =
+    p.defuns.reduce((a, d) => a + 1 + countL0(d.body), 0) +
+    p.topExprs.reduce((a, e) => a + countL0(e), 0);
+  return { nodeCount, fnCount: p.defuns.length, tailCalls: 0, closures: 0, eqFastOps: 0 };
+}
+
+// --- L1 ---
+function ppL1Expr(e: L1_Expr): string {
+  switch (e.tag) {
+    case 'Num': return String(e.value);
+    case 'Str': return escStr(e.value);
+    case 'Bool': return e.value ? 'true' : 'false';
+    case 'Nil': return '()';
+    case 'Sym': return e.name;
+    case 'If': return `(if ${ppL1Expr(e.test)} ${ppL1Expr(e.conseq)} ${ppL1Expr(e.alt)})`;
+    case 'Let': return `(let ${e.name} ${ppL1Expr(e.init)} ${ppL1Expr(e.body)})`;
+    case 'Lambda': return `(lambda ${e.param} ${ppL1Expr(e.body)})`;
+    case 'TrapError': return `(trap-error ${ppL1Expr(e.body)} ${ppL1Expr(e.handler)})`;
+    case 'App': return `(${[ppL1Expr(e.fn), ...e.args.map(ppL1Expr)].join(' ')})`;
+  }
+}
+
+function ppL1Program(p: L1_Program): string {
+  const parts = p.defuns.map(
+    (d) => `(defun ${d.name} (${d.params.join(' ')})\n  ${ppL1Expr(d.body)})`
+  );
+  for (const t of p.topExprs) parts.push(ppL1Expr(t));
+  return parts.join('\n\n');
+}
+
+function countL1(e: L1_Expr): { nodes: number; lambdas: number } {
+  switch (e.tag) {
+    case 'Num': case 'Str': case 'Bool': case 'Nil': case 'Sym': return { nodes: 1, lambdas: 0 };
+    case 'If': {
+      const a = countL1(e.test), b = countL1(e.conseq), c = countL1(e.alt);
+      return { nodes: 1 + a.nodes + b.nodes + c.nodes, lambdas: a.lambdas + b.lambdas + c.lambdas };
+    }
+    case 'Let': {
+      const a = countL1(e.init), b = countL1(e.body);
+      return { nodes: 1 + a.nodes + b.nodes, lambdas: a.lambdas + b.lambdas };
+    }
+    case 'Lambda': {
+      const a = countL1(e.body);
+      return { nodes: 1 + a.nodes, lambdas: 1 + a.lambdas };
+    }
+    case 'TrapError': {
+      const a = countL1(e.body), b = countL1(e.handler);
+      return { nodes: 1 + a.nodes + b.nodes, lambdas: a.lambdas + b.lambdas };
+    }
+    case 'App': {
+      const f = countL1(e.fn);
+      let nodes = 1 + f.nodes;
+      let lambdas = f.lambdas;
+      for (const arg of e.args) {
+        const r = countL1(arg);
+        nodes += r.nodes;
+        lambdas += r.lambdas;
+      }
+      return { nodes, lambdas };
+    }
+  }
+}
+
+// --- L2 ---
+function ppL2Expr(e: L2_Expr): string {
+  switch (e.tag) {
+    case 'Num': return String(e.value);
+    case 'Str': return escStr(e.value);
+    case 'Bool': return e.value ? 'true' : 'false';
+    case 'Nil': return '()';
+    case 'SymLit': return `'${e.name}`;
+    case 'VarRef': return e.name;
+    case 'FnRef': return `(fn-ref ${e.name}/${e.arity})`;
+    case 'If': return `(if ${ppL2Expr(e.test)} ${ppL2Expr(e.conseq)} ${ppL2Expr(e.alt)})`;
+    case 'Let': return `(let ${e.name} ${ppL2Expr(e.init)} ${ppL2Expr(e.body)})`;
+    case 'Lambda': return `(lambda ${e.param} ${ppL2Expr(e.body)})`;
+    case 'TrapError': return `(trap-error ${ppL2Expr(e.body)} ${ppL2Expr(e.handler)})`;
+    case 'PrimCall': return `(prim:${e.prim}${e.args.length ? ' ' + e.args.map(ppL2Expr).join(' ') : ''})`;
+    case 'DirectCall': return `(call:${e.fn}${e.args.length ? ' ' + e.args.map(ppL2Expr).join(' ') : ''})`;
+    case 'DynCall': return `(dyn-call ${ppL2Expr(e.callee)}${e.args.length ? ' ' + e.args.map(ppL2Expr).join(' ') : ''})`;
+  }
+}
+
+function ppL2Program(p: L2_Program): string {
+  const parts: string[] = [];
+  const exts = Object.entries(p.externalFns);
+  if (exts.length > 0) {
+    parts.push(`; External kernel refs: ${exts.map(([k, a]) => `${k}/${a}`).join(', ')}`);
+  }
+  for (const d of p.defuns) {
+    parts.push(`(defun ${d.name} (${d.params.join(' ')})\n  ${ppL2Expr(d.body)})`);
+  }
+  for (const t of p.topExprs) parts.push(ppL2Expr(t));
+  return parts.join('\n\n');
+}
+
+// --- L3 ---
+function ppL3Expr(e: L3_Expr): string {
+  switch (e.tag) {
+    case 'Num': return String(e.value);
+    case 'Str': return escStr(e.value);
+    case 'Bool': return e.value ? 'true' : 'false';
+    case 'Nil': return '()';
+    case 'SymLit': return `'${e.name}`;
+    case 'VarRef': return e.name;
+    case 'EnvRef': return `(env-ref ${e.index} ; ${e.origName})`;
+    case 'MakeClosure': return `(make-closure ${e.fnId} [${e.captures.map(ppL3Expr).join(' ')}])`;
+    case 'If': return `(if ${ppL3Expr(e.test)} ${ppL3Expr(e.conseq)} ${ppL3Expr(e.alt)})`;
+    case 'Let': return `(let ${e.name} ${ppL3Expr(e.init)} ${ppL3Expr(e.body)})`;
+    case 'TrapCall': return `(trap-call ${ppL3Expr(e.thunk)} ${ppL3Expr(e.handler)})`;
+    case 'TryInline':
+      return e.errVar !== null && e.handlerBody
+        ? `(try-table ${ppL3Expr(e.body)} (catch ${e.errVar} ${ppL3Expr(e.handlerBody)}))`
+        : `(try-table ${ppL3Expr(e.body)} (catch-apply ${e.handlerExpr ? ppL3Expr(e.handlerExpr) : ''}))`;
+    case 'PrimCall': return `(prim:${e.prim}${e.args.length ? ' ' + e.args.map(ppL3Expr).join(' ') : ''})`;
+    case 'DirectCall': return `(call:${e.fn}${e.args.length ? ' ' + e.args.map(ppL3Expr).join(' ') : ''})`;
+    case 'ClosureCall': return `(apply1 ${ppL3Expr(e.callee)} ${ppL3Expr(e.arg)})`;
+  }
+}
+
+function ppL3Program(p: L3_Program): string {
+  return p.functions
+    .map((f) => {
+      const ps = f.hasEnv ? ['$env', ...f.params] : f.params;
+      return `(fn [${f.kind}] ${f.name} (${ps.join(' ')})\n  ${ppL3Expr(f.body)})`;
+    })
+    .join('\n\n');
+}
+
+// --- L4 ---
+function ppL4Expr(e: L4_Expr): string {
+  switch (e.tag) {
+    case 'Num': return String(e.value);
+    case 'Str': return escStr(e.value);
+    case 'Bool': return e.value ? 'true' : 'false';
+    case 'Nil': return '()';
+    case 'SymLit': return `'${e.name}`;
+    case 'VarRef': return e.name;
+    case 'EnvRef': return `(env-ref ${e.index})`;
+    case 'MakeClosure': return `(make-closure ${e.fnId} [${e.captures.map(ppL4Expr).join(' ')}])`;
+    case 'If': return `(if ${ppL4Expr(e.test)} ${ppL4Expr(e.conseq)} ${ppL4Expr(e.alt)})`;
+    case 'Let': return `(let ${e.name} ${ppL4Expr(e.init)} ${ppL4Expr(e.body)})`;
+    case 'TrapCall': return `(trap-call ${ppL4Expr(e.thunk)} ${ppL4Expr(e.handler)})`;
+    case 'TryInline':
+      return e.errVar !== null && e.handlerBody
+        ? `(try-table ${ppL4Expr(e.body)} (catch ${e.errVar} ${ppL4Expr(e.handlerBody)}))`
+        : `(try-table ${ppL4Expr(e.body)} (catch-apply ${e.handlerExpr ? ppL4Expr(e.handlerExpr) : ''}))`;
+    case 'PrimCall': return `(prim:${e.prim}${e.args.length ? ' ' + e.args.map(ppL4Expr).join(' ') : ''})`;
+    case 'DirectCall': return `(${e.tail ? 'tail-call' : 'call'}:${e.fn}${e.args.length ? ' ' + e.args.map(ppL4Expr).join(' ') : ''})`;
+    case 'ClosureCall': return `(${e.tail ? 'tail-apply1' : 'apply1'} ${ppL4Expr(e.callee)} ${ppL4Expr(e.arg)})`;
+  }
+}
+
+function ppL4Program(p: L4_Program): string {
+  return p.functions
+    .map((f) => {
+      const ps = f.hasEnv ? ['$env', ...f.params] : f.params;
+      return `(fn [${f.kind}] ${f.name} (${ps.join(' ')})\n  ${ppL4Expr(f.body)})`;
+    })
+    .join('\n\n');
+}
+
+// --- L5 & L6 ---
+function ppAtom(a: L5_Atom): string {
+  switch (a.tag) {
+    case 'Num': return String(a.value);
+    case 'Str': return escStr(a.value);
+    case 'Bool': return a.value ? 'true' : 'false';
+    case 'Nil': return '()';
+    case 'SymLit': return `'${a.name}`;
+    case 'VarRef': return a.name;
+    case 'EnvRef': return `(env-ref ${a.index})`;
+  }
+}
+
+function ppL5CExpr(c: L5_CExpr, indent: string): string {
+  switch (c.tag) {
+    case 'Atom': return ppAtom(c.atom);
+    case 'MakeClosure': return `(make-closure ${c.fnId} [${c.captures.map(ppAtom).join(' ')}])`;
+    case 'TrapCall': return `(trap-call ${ppAtom(c.thunk)} ${ppAtom(c.handler)})`;
+    case 'TryInline':
+      return c.errVar !== null && c.handlerBody
+        ? `(try-table\n${indent}  ${ppL5AExpr(c.body, indent + '  ')}\n${indent}  (catch ${c.errVar} ${ppL5AExpr(c.handlerBody, indent + '  ')}))`
+        : `(try-table\n${indent}  ${ppL5AExpr(c.body, indent + '  ')}\n${indent}  (catch-apply ${c.handlerExpr ? ppAtom(c.handlerExpr) : ''}))`;
+    case 'PrimCall': return `(prim:${c.prim}${c.args.length ? ' ' + c.args.map(ppAtom).join(' ') : ''})`;
+    case 'DirectCall': return `(${c.tail ? 'tail-call' : 'call'}:${c.fn}${c.args.length ? ' ' + c.args.map(ppAtom).join(' ') : ''})`;
+    case 'ClosureCall': return `(${c.tail ? 'tail-apply1' : 'apply1'} ${ppAtom(c.callee)} ${ppAtom(c.arg)})`;
+    case 'If':
+      return `(if ${ppAtom(c.test)}\n${indent}  ${ppL5AExpr(c.conseq, indent + '  ')}\n${indent}  ${ppL5AExpr(c.alt, indent + '  ')})`;
+  }
+}
+
+function ppL5AExpr(a: L5_AExpr, indent: string): string {
+  if (a.tag === 'Halt') return ppL5CExpr(a.expr, indent);
+  return `(let ${a.name} ${ppL5CExpr(a.init, indent + '  ')}\n${indent}${ppL5AExpr(a.body, indent)})`;
+}
+
+function ppL5Program(p: L5_Program): string {
+  return p.functions
+    .map((f) => {
+      const ps = f.hasEnv ? ['$env', ...f.params] : f.params;
+      return `(fn [${f.kind}] ${f.name} (${ps.join(' ')})\n  ${ppL5AExpr(f.body, '  ')})`;
+    })
+    .join('\n\n');
+}
+
+function ppL6Test(t: L6_Test): string {
+  if (t.kind === 'Atom') return ppAtom(t.atom);
+  if (t.kind === 'EqFast') return `(ref.eq:i32[${t.reason}] ${ppAtom(t.left)} ${ppAtom(t.right)})`;
+  return `(prim:i32:${t.prim}${t.args.length ? ' ' + t.args.map(ppAtom).join(' ') : ''})`;
+}
+
+function ppL6CExpr(c: L6_CExpr, indent: string): string {
+  switch (c.tag) {
+    case 'Atom': return ppAtom(c.atom);
+    case 'MakeClosure': return `(make-closure ${c.fnId} [${c.captures.map(ppAtom).join(' ')}])`;
+    case 'TrapCall': return `(trap-call ${ppAtom(c.thunk)} ${ppAtom(c.handler)})`;
+    case 'TryInline':
+      return c.errVar !== null && c.handlerBody
+        ? `(try-table\n${indent}  ${ppL6AExpr(c.body, indent + '  ')}\n${indent}  (catch ${c.errVar} ${ppL6AExpr(c.handlerBody, indent + '  ')}))`
+        : `(try-table\n${indent}  ${ppL6AExpr(c.body, indent + '  ')}\n${indent}  (catch-apply ${c.handlerExpr ? ppAtom(c.handlerExpr) : ''}))`;
+    case 'EqFast': return `(ref.eq[${c.reason}] ${ppAtom(c.left)} ${ppAtom(c.right)})`;
+    case 'PrimCall': return `(prim:${c.prim}${c.args.length ? ' ' + c.args.map(ppAtom).join(' ') : ''})`;
+    case 'DirectCall': return `(${c.tail ? 'return_call' : 'call'}:${c.fn}${c.args.length ? ' ' + c.args.map(ppAtom).join(' ') : ''})`;
+    case 'ClosureCall': return `(${c.tail ? 'return_call_ref' : 'call_ref'} ${ppAtom(c.callee)} ${ppAtom(c.arg)})`;
+    case 'If':
+      return `(if ${ppL6Test(c.test)}\n${indent}  ${ppL6AExpr(c.conseq, indent + '  ')}\n${indent}  ${ppL6AExpr(c.alt, indent + '  ')})`;
+  }
+}
+
+function ppL6AExpr(a: L6_AExpr, indent: string): string {
+  if (a.tag === 'Halt') return ppL6CExpr(a.expr, indent);
+  return `(let ${a.name} ${ppL6CExpr(a.init, indent + '  ')}\n${indent}${ppL6AExpr(a.body, indent)})`;
+}
+
+function ppL6Program(p: L6_Program): string {
+  const workers = Object.values(p.i32Workers);
+  const workerLine =
+    workers.length > 0
+      ? `; Unboxed i32 workers: ${workers.map((w) => `${w.fnName}$i32(${w.paramNames.map(() => 'i32').join(', ')}) -> ${w.returnKind}`).join(', ')}\n`
+      : '';
+  const header =
+    `; Level: ${p.optLevel} | ${p.optStats.branchesFused} unboxed branches fused · ${p.optStats.eqSpecialized} ref.eq · ${p.optStats.inlineTryTables} native try_table · ${p.optStats.i32WorkersGenerated} i32 workers · ${p.optStats.constFolded} folded · ${p.optStats.deadLetsEliminated} dead lets\n` +
+    workerLine +
+    '\n';
+  return (
+    header +
+    p.functions
+      .map((f) => {
+        const ps = f.hasEnv ? ['$env', ...f.params] : f.params;
+        return `(fn [${f.kind}] ${f.name} (${ps.join(' ')})\n  ${ppL6AExpr(f.body, '  ')})`;
+      })
+      .join('\n\n')
+  );
+}
+
+// ============================================================================
+// PASS 1: desugar-control-and-forms (L0: KL-Src -> L1: KL-Core)
+// ============================================================================
+
+const L1_SPEC: LanguageSpec<L1_Program> = {
+  id: 'L1',
+  name: 'KL-Core',
+  summary: 'Eliminates cond, and, or, do, and freeze into minimal core if/let/lambda forms.',
+  grammar: [
+    'Expr ::= Num | Str | Bool | Nil | Sym',
+    '       | (if Expr Expr Expr)',
+    '       | (let Var Expr Expr)',
+    '       | (lambda Var Expr)',
+    '       | (trap-error Expr Expr)',
+    '       | (Expr Expr*)',
+  ],
+  removedForms: ['cond', 'and', 'or', 'do', 'freeze'],
+  addedForms: [],
+  verify(ir) {
+    const forbidden = new Set(['Cond', 'And', 'Or', 'Do', 'Freeze']);
+    const check = (e: L1_Expr) => {
+      if (forbidden.has((e as { tag: string }).tag)) {
+        throw new Error(`L1 invariant violated: forbidden node ${(e as { tag: string }).tag}`);
+      }
+      if (e.tag === 'If') { check(e.test); check(e.conseq); check(e.alt); }
+      else if (e.tag === 'Let') { check(e.init); check(e.body); }
+      else if (e.tag === 'Lambda') { check(e.body); }
+      else if (e.tag === 'TrapError') { check(e.body); check(e.handler); }
+      else if (e.tag === 'App') { check(e.fn); e.args.forEach(check); }
+    };
+    ir.defuns.forEach((d) => check(d.body));
+    ir.topExprs.forEach(check);
+  },
+};
+
+export const pass1DesugarControl: Nanopass<L0_Program, L1_Program> = {
+  id: 'desugar-control',
+  index: 1,
+  name: 'Desugar Control & Forms',
+  summary: 'Lowers cond, and, or, do, and freeze into core if, let, and 1-arg lambda thunks per Shen 43.7 porting spec.',
+  sourceLang: 'L0: KL-Src',
+  targetLang: L1_SPEC,
+  transform(prog) {
+    let tmpCounter = 0;
+    const fresh = (prefix: string) => `${prefix}_${++tmpCounter}`;
+
+    function desugar(e: L0_Expr): L1_Expr {
+      switch (e.tag) {
+        case 'Num': return { tag: 'Num', value: e.value };
+        case 'Str': return { tag: 'Str', value: e.value };
+        case 'Bool': return { tag: 'Bool', value: e.value };
+        case 'Nil': return { tag: 'Nil' };
+        case 'Sym': return { tag: 'Sym', name: e.name };
+        case 'If':
+          return { tag: 'If', test: desugar(e.test), conseq: desugar(e.conseq), alt: desugar(e.alt) };
+        case 'And':
+          return { tag: 'If', test: desugar(e.left), conseq: desugar(e.right), alt: { tag: 'Bool', value: false } };
+        case 'Or':
+          return { tag: 'If', test: desugar(e.left), conseq: { tag: 'Bool', value: true }, alt: desugar(e.right) };
+        case 'Do':
+          return { tag: 'Let', name: fresh('_do'), init: desugar(e.first), body: desugar(e.second) };
+        case 'Cond': {
+          let acc: L1_Expr = {
+            tag: 'App',
+            fn: { tag: 'Sym', name: 'simple-error' },
+            args: [{ tag: 'Str', value: 'condition failure' }],
+          };
+          for (let i = e.clauses.length - 1; i >= 0; i--) {
+            const c = e.clauses[i];
+            if (c.test.tag === 'Bool' && c.test.value === true && i === e.clauses.length - 1) {
+              acc = desugar(c.body);
+            } else {
+              acc = { tag: 'If', test: desugar(c.test), conseq: desugar(c.body), alt: acc };
+            }
+          }
+          return acc;
+        }
+        case 'Let':
+          return { tag: 'Let', name: e.name, init: desugar(e.init), body: desugar(e.body) };
+        case 'Lambda':
+          return { tag: 'Lambda', param: e.param, body: desugar(e.body) };
+        case 'Freeze':
+          return { tag: 'Lambda', param: fresh('_freeze'), body: desugar(e.body) };
+        case 'TrapError':
+          return { tag: 'TrapError', body: desugar(e.body), handler: desugar(e.handler) };
+        case 'App':
+          return { tag: 'App', fn: desugar(e.fn), args: e.args.map(desugar) };
+      }
+    }
+
+    return {
+      lang: 'L1: KL-Core',
+      defuns: prog.defuns.map((d) => ({
+        tag: 'Defun',
+        name: d.name,
+        params: [...d.params],
+        body: desugar(d.body),
+      })),
+      topExprs: prog.topExprs.map(desugar),
+    };
+  },
+  prettyPrint: ppL1Program,
+  measure(p) {
+    let nodes = 0, lambdas = 0;
+    for (const d of p.defuns) {
+      const r = countL1(d.body);
+      nodes += 1 + r.nodes;
+      lambdas += r.lambdas;
+    }
+    for (const e of p.topExprs) {
+      const r = countL1(e);
+      nodes += r.nodes;
+      lambdas += r.lambdas;
+    }
+    return { nodeCount: nodes, fnCount: p.defuns.length, tailCalls: 0, closures: lambdas, eqFastOps: 0 };
+  },
+};
+
+// ============================================================================
+// PASS 2: alpha-rename-and-resolve (L1: KL-Core -> L2: KL-Alpha)
+// ============================================================================
+
+const L2_SPEC: LanguageSpec<L2_Program> = {
+  id: 'L2',
+  name: 'KL-Alpha',
+  summary: 'Resolves Shen dual-namespace (innocent symbols vs lexicals vs primitives vs defuns) and alpha-renames all bindings.',
+  grammar: [
+    'Expr ::= Num | Str | Bool | Nil | SymLit | VarRef | FnRef',
+    '       | (prim:op Expr*) | (call:defun Expr*) | (dyn-call Expr Expr*)',
+    '       | (if Expr Expr Expr) | (let UniqueVar Expr Expr)',
+    '       | (lambda UniqueVar Expr) | (trap-error Expr Expr)',
+  ],
+  removedForms: ['Sym (ambiguous)', 'App (ambiguous)'],
+  addedForms: ['SymLit', 'VarRef', 'FnRef', 'PrimCall', 'DirectCall', 'DynCall'],
+  verify(ir) {
+    const check = (e: L2_Expr, scope: Set<string>) => {
+      switch (e.tag) {
+        case 'VarRef':
+          if (!scope.has(e.name)) {
+            throw new Error(`L2 invariant violated: unbound lexical VarRef ${e.name}`);
+          }
+          break;
+        case 'If': check(e.test, scope); check(e.conseq, scope); check(e.alt, scope); break;
+        case 'Let': {
+          check(e.init, scope);
+          const next = new Set(scope);
+          next.add(e.name);
+          check(e.body, next);
+          break;
+        }
+        case 'Lambda': {
+          const next = new Set(scope);
+          next.add(e.param);
+          check(e.body, next);
+          break;
+        }
+        case 'TrapError': check(e.body, scope); check(e.handler, scope); break;
+        case 'PrimCall': case 'DirectCall': e.args.forEach((a) => check(a, scope)); break;
+        case 'DynCall': check(e.callee, scope); e.args.forEach((a) => check(a, scope)); break;
+      }
+    };
+    for (const d of ir.defuns) {
+      check(d.body, new Set(d.params));
+    }
+    for (const t of ir.topExprs) check(t, new Set());
+  },
+};
+
+export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
+  id: 'alpha-resolve',
+  index: 2,
+  name: 'Alpha-Rename & Dual-Namespace Resolve',
+  summary: 'Uniquely renames all lexical bindings and splits raw symbols/applications into innocent SymLit, VarRef, PrimCall, DirectCall, and DynCall.',
+  sourceLang: 'L1: KL-Core',
+  targetLang: L2_SPEC,
+  transform(prog) {
+    let uid = 0;
+    const rename = (base: string) => `${base}$${++uid}`;
+
+    const defunArity = new Map<string, number>();
+    for (const d of prog.defuns) {
+      defunArity.set(d.name, d.params.length);
+    }
+
+    const externalFns: Record<string, number> = {};
+
+    function resolve(e: L1_Expr, env: Map<string, string>): L2_Expr {
+      switch (e.tag) {
+        case 'Num': return { tag: 'Num', value: e.value };
+        case 'Str': return { tag: 'Str', value: e.value };
+        case 'Bool': return { tag: 'Bool', value: e.value };
+        case 'Nil': return { tag: 'Nil' };
+        case 'Sym': {
+          const bound = env.get(e.name);
+          if (bound !== undefined) {
+            return { tag: 'VarRef', name: bound };
+          }
+          return { tag: 'SymLit', name: e.name };
+        }
+        case 'If':
+          return {
+            tag: 'If',
+            test: resolve(e.test, env),
+            conseq: resolve(e.conseq, env),
+            alt: resolve(e.alt, env),
+          };
+        case 'Let': {
+          const init = resolve(e.init, env);
+          const fresh = rename(e.name);
+          const next = new Map(env);
+          next.set(e.name, fresh);
+          return { tag: 'Let', name: fresh, init, body: resolve(e.body, next) };
+        }
+        case 'Lambda': {
+          const fresh = rename(e.param);
+          const next = new Map(env);
+          next.set(e.param, fresh);
+          return { tag: 'Lambda', param: fresh, body: resolve(e.body, next) };
+        }
+        case 'TrapError':
+          return { tag: 'TrapError', body: resolve(e.body, env), handler: resolve(e.handler, env) };
+        case 'App': {
+          const resolvedArgs = e.args.map((a) => resolve(a, env));
+          if (e.fn.tag === 'Sym') {
+            const symName = e.fn.name;
+            const boundVar = env.get(symName);
+            if (boundVar !== undefined) {
+              return { tag: 'DynCall', callee: { tag: 'VarRef', name: boundVar }, args: resolvedArgs };
+            }
+            const prim = KL_PRIMITIVES[symName];
+            if (prim && resolvedArgs.length === prim.arity) {
+              return { tag: 'PrimCall', prim: symName, args: resolvedArgs };
+            }
+            if (prim && resolvedArgs.length < prim.arity) {
+              const missing = prim.arity - resolvedArgs.length;
+              const extraParams = Array.from({ length: missing }, (_, i) => rename(`_p${i}`));
+              let body: L2_Expr = {
+                tag: 'PrimCall',
+                prim: symName,
+                args: [...resolvedArgs, ...extraParams.map((p): L2_Expr => ({ tag: 'VarRef', name: p }))],
+              };
+              for (let i = extraParams.length - 1; i >= 0; i--) {
+                body = { tag: 'Lambda', param: extraParams[i], body };
+              }
+              return body;
+            }
+            const arity = defunArity.get(symName);
+            if (arity !== undefined) {
+              if (resolvedArgs.length === arity) {
+                return { tag: 'DirectCall', fn: symName, args: resolvedArgs };
+              }
+              if (resolvedArgs.length < arity) {
+                const missing = arity - resolvedArgs.length;
+                const extraParams = Array.from({ length: missing }, (_, i) => rename(`_p${i}`));
+                let body: L2_Expr = {
+                  tag: 'DirectCall',
+                  fn: symName,
+                  args: [...resolvedArgs, ...extraParams.map((p): L2_Expr => ({ tag: 'VarRef', name: p }))],
+                };
+                for (let i = extraParams.length - 1; i >= 0; i--) {
+                  body = { tag: 'Lambda', param: extraParams[i], body };
+                }
+                return body;
+              }
+              let acc: L2_Expr = {
+                tag: 'DirectCall',
+                fn: symName,
+                args: resolvedArgs.slice(0, arity),
+              };
+              for (let i = arity; i < resolvedArgs.length; i++) {
+                acc = { tag: 'DynCall', callee: acc, args: [resolvedArgs[i]] };
+              }
+              return acc;
+            }
+            if (!(symName in externalFns)) {
+              externalFns[symName] = resolvedArgs.length;
+            }
+            return { tag: 'DirectCall', fn: symName, args: resolvedArgs };
+          }
+          return { tag: 'DynCall', callee: resolve(e.fn, env), args: resolvedArgs };
+        }
+      }
+    }
+
+    const defuns = prog.defuns.map((d) => {
+      const env = new Map<string, string>();
+      const params = d.params.map((p) => {
+        const fresh = rename(p);
+        env.set(p, fresh);
+        return fresh;
+      });
+      return {
+        tag: 'Defun' as const,
+        name: d.name,
+        params,
+        body: resolve(d.body, env),
+      };
+    });
+
+    const topExprs = prog.topExprs.map((e) => resolve(e, new Map()));
+
+    return {
+      lang: 'L2: KL-Alpha',
+      defuns,
+      topExprs,
+      externalFns,
+    };
+  },
+  prettyPrint: ppL2Program,
+  measure(p) {
+    let nodes = 0, closures = 0;
+    const walk = (e: L2_Expr) => {
+      nodes++;
+      if (e.tag === 'Lambda') { closures++; walk(e.body); }
+      else if (e.tag === 'If') { walk(e.test); walk(e.conseq); walk(e.alt); }
+      else if (e.tag === 'Let') { walk(e.init); walk(e.body); }
+      else if (e.tag === 'TrapError') { walk(e.body); walk(e.handler); }
+      else if (e.tag === 'PrimCall' || e.tag === 'DirectCall') { e.args.forEach(walk); }
+      else if (e.tag === 'DynCall') { walk(e.callee); e.args.forEach(walk); }
+    };
+    p.defuns.forEach((d) => { nodes++; walk(d.body); });
+    p.topExprs.forEach(walk);
+    return { nodeCount: nodes, fnCount: p.defuns.length, tailCalls: 0, closures, eqFastOps: 0 };
+  },
+};
+
+// ============================================================================
+// PASS 3: closure-convert-and-lift (L2: KL-Alpha -> L3: KL-Closed)
+// ============================================================================
+
+const L3_SPEC: LanguageSpec<L3_Program> = {
+  id: 'L3',
+  name: 'KL-Closed',
+  summary: 'Computes free variables, creates flat closure environments ($Env), and lifts all lambdas to top-level functions (keeping trap-error inline for native try_table in O2).',
+  grammar: [
+    'Fn   ::= (fn [kind] Name ($env? Param*) Expr)',
+    'Expr ::= Num | Str | Bool | Nil | SymLit | VarRef | (env-ref idx)',
+    '       | (make-closure FnId [Expr*]) | (apply1 Expr Expr)',
+    '       | (try-table Expr (catch ErrVar Expr)) | (trap-call Thunk Handler)',
+    '       | (prim:op Expr*) | (call:fn Expr*) | (if Expr Expr Expr) | (let Var Expr Expr)',
+  ],
+  removedForms: ['Lambda (nested)', 'DynCall (multi-arg)'],
+  addedForms: ['MakeClosure', 'EnvRef', 'ClosureCall (apply1)', 'TryInline (O2 try_table)', 'Lifted Top-Level Fns'],
+  verify(ir) {
+    const fnNames = new Set(ir.functions.map((f) => f.name));
+    const check = (e: L3_Expr, hasEnv: boolean) => {
+      const t = (e as { tag: string }).tag;
+      if (t === 'Lambda' || t === 'TrapError' || t === 'DynCall') {
+        throw new Error(`L3 invariant violated: forbidden form ${t}`);
+      }
+      if (e.tag === 'EnvRef' && !hasEnv) {
+        throw new Error(`L3 invariant violated: EnvRef used inside non-closure function`);
+      }
+      if (e.tag === 'MakeClosure') {
+        if (!fnNames.has(e.fnId)) {
+          throw new Error(`L3 invariant violated: MakeClosure references missing fn ${e.fnId}`);
+        }
+        e.captures.forEach((c) => check(c, hasEnv));
+      } else if (e.tag === 'If') {
+        check(e.test, hasEnv); check(e.conseq, hasEnv); check(e.alt, hasEnv);
+      } else if (e.tag === 'Let') {
+        check(e.init, hasEnv); check(e.body, hasEnv);
+      } else if (e.tag === 'TrapCall') {
+        check(e.thunk, hasEnv); check(e.handler, hasEnv);
+      } else if (e.tag === 'TryInline') {
+        check(e.body, hasEnv);
+        if (e.handlerBody) check(e.handlerBody, hasEnv);
+        if (e.handlerExpr) check(e.handlerExpr, hasEnv);
+      } else if (e.tag === 'PrimCall' || e.tag === 'DirectCall') {
+        e.args.forEach((a) => check(a, hasEnv));
+      } else if (e.tag === 'ClosureCall') {
+        check(e.callee, hasEnv); check(e.arg, hasEnv);
+      }
+    };
+    for (const f of ir.functions) check(f.body, f.hasEnv);
+  },
+};
+
+function freeVarsL2(e: L2_Expr, bound: Set<string>, out: Set<string>): void {
+  switch (e.tag) {
+    case 'VarRef':
+      if (!bound.has(e.name)) out.add(e.name);
+      return;
+    case 'If':
+      freeVarsL2(e.test, bound, out);
+      freeVarsL2(e.conseq, bound, out);
+      freeVarsL2(e.alt, bound, out);
+      return;
+    case 'Let': {
+      freeVarsL2(e.init, bound, out);
+      const next = new Set(bound);
+      next.add(e.name);
+      freeVarsL2(e.body, next, out);
+      return;
+    }
+    case 'Lambda': {
+      const next = new Set(bound);
+      next.add(e.param);
+      freeVarsL2(e.body, next, out);
+      return;
+    }
+    case 'TrapError':
+      freeVarsL2(e.body, bound, out);
+      freeVarsL2(e.handler, bound, out);
+      return;
+    case 'PrimCall':
+    case 'DirectCall':
+      e.args.forEach((a) => freeVarsL2(a, bound, out));
+      return;
+    case 'DynCall':
+      freeVarsL2(e.callee, bound, out);
+      e.args.forEach((a) => freeVarsL2(a, bound, out));
+      return;
+  }
+}
+
+export function makePass3ClosureConvert(optLevel: CompileOptLevel): Nanopass<L2_Program, L3_Program> {
+  return {
+    id: 'closure-convert',
+    index: 3,
+    name: 'Closure Conversion & Lambda Lifting',
+    summary:
+      optLevel === 'O2'
+        ? 'Flattens lambda captures into WasmGC $Env arrays and keeps trap-error inline (zero thunk/handler closures) for native Wasm 3.0 try_table.'
+        : 'Flattens captured environments into WasmGC $Env arrays and hoists all lambdas and trap-error thunks to top-level functions.',
+    sourceLang: 'L2: KL-Alpha',
+    targetLang: L3_SPEC,
+    transform(prog) {
+      const lifted: L3_Function[] = [];
+      let lamCounter = 0;
+
+      function convert(e: L2_Expr, envMap: Map<string, number>): L3_Expr {
+        const lookupVar = (name: string): L3_Expr => {
+          const idx = envMap.get(name);
+          if (idx !== undefined) {
+            return { tag: 'EnvRef', index: idx, origName: name };
+          }
+          return { tag: 'VarRef', name };
+        };
+
+        switch (e.tag) {
+          case 'Num': return { tag: 'Num', value: e.value };
+          case 'Str': return { tag: 'Str', value: e.value };
+          case 'Bool': return { tag: 'Bool', value: e.value };
+          case 'Nil': return { tag: 'Nil' };
+          case 'SymLit': return { tag: 'SymLit', name: e.name };
+          case 'VarRef': return lookupVar(e.name);
+          case 'FnRef': return { tag: 'SymLit', name: e.name };
+          case 'If':
+            return {
+              tag: 'If',
+              test: convert(e.test, envMap),
+              conseq: convert(e.conseq, envMap),
+              alt: convert(e.alt, envMap),
+            };
+          case 'Let':
+            return {
+              tag: 'Let',
+              name: e.name,
+              init: convert(e.init, envMap),
+              body: convert(e.body, envMap),
+            };
+          case 'Lambda': {
+            const fvs = new Set<string>();
+            freeVarsL2(e.body, new Set([e.param]), fvs);
+            const fvList = Array.from(fvs);
+            const childEnvMap = new Map<string, number>();
+            fvList.forEach((v, i) => childEnvMap.set(v, i));
+
+            const fnId = `$lam_${++lamCounter}`;
+            const body = convert(e.body, childEnvMap);
+            lifted.push({
+              tag: 'Fn',
+              name: fnId,
+              kind: 'lambda',
+              hasEnv: true,
+              params: [e.param],
+              body,
+            });
+            return {
+              tag: 'MakeClosure',
+              fnId,
+              captures: fvList.map(lookupVar),
+            };
+          }
+          case 'TrapError': {
+            if (optLevel === 'O2') {
+              // Native Wasm 3.0 try_table! Keep body inline — ZERO thunk allocation & ZERO JS call!
+              const body = convert(e.body, envMap);
+              if (e.handler.tag === 'Lambda') {
+                // Inline the handler lambda directly as catch(errVar) -> handlerBody (ZERO handler closure!)
+                return {
+                  tag: 'TryInline',
+                  body,
+                  errVar: e.handler.param,
+                  handlerBody: convert(e.handler.body, envMap),
+                };
+              }
+              return {
+                tag: 'TryInline',
+                body,
+                errVar: null,
+                handlerExpr: convert(e.handler, envMap),
+              };
+            }
+            // O0 baseline: lift protected body into thunk closure across JS host.trap_call
+            const fvs = new Set<string>();
+            freeVarsL2(e.body, new Set(), fvs);
+            const fvList = Array.from(fvs);
+            const childEnvMap = new Map<string, number>();
+            fvList.forEach((v, i) => childEnvMap.set(v, i));
+
+            const thunkId = `$try_${++lamCounter}`;
+            const thunkBody = convert(e.body, childEnvMap);
+            lifted.push({
+              tag: 'Fn',
+              name: thunkId,
+              kind: 'thunk',
+              hasEnv: true,
+              params: ['_ignored'],
+              body: thunkBody,
+            });
+            const thunkClos: L3_Expr = {
+              tag: 'MakeClosure',
+              fnId: thunkId,
+              captures: fvList.map(lookupVar),
+            };
+            return {
+              tag: 'TrapCall',
+              thunk: thunkClos,
+              handler: convert(e.handler, envMap),
+            };
+          }
+          case 'PrimCall':
+            return { tag: 'PrimCall', prim: e.prim, args: e.args.map((a) => convert(a, envMap)) };
+          case 'DirectCall':
+            return { tag: 'DirectCall', fn: e.fn, args: e.args.map((a) => convert(a, envMap)) };
+          case 'DynCall': {
+            let acc = convert(e.callee, envMap);
+            if (e.args.length === 0) {
+              return { tag: 'ClosureCall', callee: acc, arg: { tag: 'Nil' } };
+            }
+            for (const a of e.args) {
+              acc = { tag: 'ClosureCall', callee: acc, arg: convert(a, envMap) };
+            }
+            return acc;
+          }
+        }
+      }
+
+      const defunFns: L3_Function[] = prog.defuns.map((d) => ({
+        tag: 'Fn',
+        name: d.name,
+        kind: 'defun',
+        hasEnv: false,
+        params: [...d.params],
+        body: convert(d.body, new Map()),
+      }));
+
+      let entryBody: L3_Expr = { tag: 'Nil' };
+      if (prog.topExprs.length > 0) {
+        entryBody = convert(prog.topExprs[prog.topExprs.length - 1], new Map());
+        for (let i = prog.topExprs.length - 2; i >= 0; i--) {
+          entryBody = {
+            tag: 'Let',
+            name: `_top_${i}`,
+            init: convert(prog.topExprs[i], new Map()),
+            body: entryBody,
+          };
+        }
+      }
+
+      const entryFn: L3_Function = {
+        tag: 'Fn',
+        name: '$main',
+        kind: 'entry',
+        hasEnv: false,
+        params: [],
+        body: entryBody,
+      };
+
+      return {
+        lang: 'L3: KL-Closed',
+        functions: [...defunFns, ...lifted, entryFn],
+        externalFns: { ...prog.externalFns },
+      };
+    },
+    prettyPrint: ppL3Program,
+    measure(p) {
+      let nodes = 0, closures = 0;
+      const walk = (e: L3_Expr) => {
+        nodes++;
+        if (e.tag === 'MakeClosure') { closures++; e.captures.forEach(walk); }
+        else if (e.tag === 'If') { walk(e.test); walk(e.conseq); walk(e.alt); }
+        else if (e.tag === 'Let') { walk(e.init); walk(e.body); }
+        else if (e.tag === 'TrapCall') { walk(e.thunk); walk(e.handler); }
+        else if (e.tag === 'TryInline') {
+          walk(e.body);
+          if (e.handlerBody) walk(e.handlerBody);
+          if (e.handlerExpr) walk(e.handlerExpr);
+        }
+        else if (e.tag === 'PrimCall' || e.tag === 'DirectCall') { e.args.forEach(walk); }
+        else if (e.tag === 'ClosureCall') { walk(e.callee); walk(e.arg); }
+      };
+      p.functions.forEach((f) => { nodes++; walk(f.body); });
+      return { nodeCount: nodes, fnCount: p.functions.length, tailCalls: 0, closures, eqFastOps: 0 };
+    },
+  };
+}
+
+export const pass3ClosureConvert = makePass3ClosureConvert('O2');
+
+// ============================================================================
+// PASS 4: mark-tail-positions (L3: KL-Closed -> L4: KL-Tail)
+// ============================================================================
+
+const L4_SPEC: LanguageSpec<L4_Program> = {
+  id: 'L4',
+  name: 'KL-Tail',
+  summary: 'Annotates every DirectCall and ClosureCall in tail position for native Wasm return_call / return_call_ref emission.',
+  grammar: [
+    'Expr ::= ... | (tail-call:fn Expr*) | (call:fn Expr*)',
+    '       | (tail-apply1 Expr Expr) | (apply1 Expr Expr)',
+  ],
+  removedForms: [],
+  addedForms: ['tail-call (return_call)', 'tail-apply1 (return_call_ref)'],
+  verify(ir) {
+    const check = (e: L4_Expr, allowTail: boolean) => {
+      if ((e.tag === 'DirectCall' || e.tag === 'ClosureCall') && e.tail && !allowTail) {
+        throw new Error(`L4 invariant violated: tail call in non-tail position`);
+      }
+      if (e.tag === 'If') {
+        check(e.test, false);
+        check(e.conseq, allowTail);
+        check(e.alt, allowTail);
+      } else if (e.tag === 'Let') {
+        check(e.init, false);
+        check(e.body, allowTail);
+      } else if (e.tag === 'MakeClosure') {
+        e.captures.forEach((c) => check(c, false));
+      } else if (e.tag === 'TrapCall') {
+        check(e.thunk, false);
+        check(e.handler, false);
+      } else if (e.tag === 'TryInline') {
+        // Inside try_table body, calls must NOT be tail calls so exceptions are caught
+        check(e.body, false);
+        if (e.handlerBody) check(e.handlerBody, allowTail);
+        if (e.handlerExpr) check(e.handlerExpr, false);
+      } else if (e.tag === 'PrimCall' || e.tag === 'DirectCall') {
+        e.args.forEach((a) => check(a, false));
+      } else if (e.tag === 'ClosureCall') {
+        check(e.callee, false);
+        check(e.arg, false);
+      }
+    };
+    ir.functions.forEach((f) => check(f.body, true));
+  },
+};
+
+export const pass4MarkTails: Nanopass<L3_Program, L4_Program> = {
+  id: 'mark-tails',
+  index: 4,
+  name: 'Tail-Position Analysis',
+  summary: 'Identifies direct and closure calls in tail position (respecting try_table handler boundaries) for native return_call / return_call_ref.',
+  sourceLang: 'L3: KL-Closed',
+  targetLang: L4_SPEC,
+  transform(prog) {
+    const definedFns = new Set(prog.functions.map((f) => f.name));
+
+    function mark(e: L3_Expr, inTail: boolean): L4_Expr {
+      switch (e.tag) {
+        case 'Num': return { tag: 'Num', value: e.value };
+        case 'Str': return { tag: 'Str', value: e.value };
+        case 'Bool': return { tag: 'Bool', value: e.value };
+        case 'Nil': return { tag: 'Nil' };
+        case 'SymLit': return { tag: 'SymLit', name: e.name };
+        case 'VarRef': return { tag: 'VarRef', name: e.name };
+        case 'EnvRef': return { tag: 'EnvRef', index: e.index, origName: e.origName };
+        case 'MakeClosure':
+          return { tag: 'MakeClosure', fnId: e.fnId, captures: e.captures.map((c) => mark(c, false)) };
+        case 'If':
+          return {
+            tag: 'If',
+            test: mark(e.test, false),
+            conseq: mark(e.conseq, inTail),
+            alt: mark(e.alt, inTail),
+          };
+        case 'Let':
+          return {
+            tag: 'Let',
+            name: e.name,
+            init: mark(e.init, false),
+            body: mark(e.body, inTail),
+          };
+        case 'TrapCall':
+          return {
+            tag: 'TrapCall',
+            thunk: mark(e.thunk, false),
+            handler: mark(e.handler, false),
+          };
+        case 'TryInline':
+          return {
+            tag: 'TryInline',
+            body: mark(e.body, false), // MUST remain inside try_table frame
+            errVar: e.errVar,
+            handlerBody: e.handlerBody ? mark(e.handlerBody, inTail) : undefined,
+            handlerExpr: e.handlerExpr ? mark(e.handlerExpr, false) : undefined,
+          };
+        case 'PrimCall':
+          return { tag: 'PrimCall', prim: e.prim, args: e.args.map((a) => mark(a, false)) };
+        case 'DirectCall':
+          return {
+            tag: 'DirectCall',
+            fn: e.fn,
+            args: e.args.map((a) => mark(a, false)),
+            tail: inTail && (definedFns.has(e.fn) || e.fn in prog.externalFns),
+          };
+        case 'ClosureCall':
+          return {
+            tag: 'ClosureCall',
+            callee: mark(e.callee, false),
+            arg: mark(e.arg, false),
+            tail: inTail,
+          };
+      }
+    }
+
+    const functions: L4_Function[] = prog.functions.map((f) => ({
+      ...f,
+      body: mark(f.body, true),
+    }));
+
+    return {
+      lang: 'L4: KL-Tail',
+      functions,
+      externalFns: { ...prog.externalFns },
+    };
+  },
+  prettyPrint: ppL4Program,
+  measure(p) {
+    let nodes = 0, tailCalls = 0, closures = 0;
+    const walk = (e: L4_Expr) => {
+      nodes++;
+      if (e.tag === 'MakeClosure') { closures++; e.captures.forEach(walk); }
+      else if (e.tag === 'If') { walk(e.test); walk(e.conseq); walk(e.alt); }
+      else if (e.tag === 'Let') { walk(e.init); walk(e.body); }
+      else if (e.tag === 'TrapCall') { walk(e.thunk); walk(e.handler); }
+      else if (e.tag === 'TryInline') {
+        walk(e.body);
+        if (e.handlerBody) walk(e.handlerBody);
+        if (e.handlerExpr) walk(e.handlerExpr);
+      }
+      else if (e.tag === 'PrimCall') { e.args.forEach(walk); }
+      else if (e.tag === 'DirectCall') { if (e.tail) tailCalls++; e.args.forEach(walk); }
+      else if (e.tag === 'ClosureCall') { if (e.tail) tailCalls++; walk(e.callee); walk(e.arg); }
+    };
+    p.functions.forEach((f) => { nodes++; walk(f.body); });
+    return { nodeCount: nodes, fnCount: p.functions.length, tailCalls, closures, eqFastOps: 0 };
+  },
+};
+
+// ============================================================================
+// PASS 5: anf-normalize (L4: KL-Tail -> L5: KL-ANF)
+// ============================================================================
+
+const L5_SPEC: LanguageSpec<L5_Program> = {
+  id: 'L5',
+  name: 'KL-ANF',
+  summary: 'Administrative Normal Form: hoists every compound sub-expression into explicit left-to-right let-bindings so all call/branch operands are atomic.',
+  grammar: [
+    'Atom  ::= Num | Str | Bool | Nil | SymLit | VarRef | (env-ref idx)',
+    'CExpr ::= Atom | (prim:op Atom*) | (call:fn Atom*) | (tail-call:fn Atom*)',
+    '        | (apply1 Atom Atom) | (tail-apply1 Atom Atom)',
+    '        | (make-closure FnId [Atom*]) | (try-table AExpr (catch Var AExpr))',
+    '        | (if Atom AExpr AExpr)',
+    'AExpr ::= CExpr | (let Var CExpr AExpr)',
+  ],
+  removedForms: ['Nested compound operands'],
+  addedForms: ['Strict Atom / CExpr / AExpr stratification'],
+  verify(ir) {
+    const atomTags = new Set(['Num', 'Str', 'Bool', 'Nil', 'SymLit', 'VarRef', 'EnvRef']);
+    const checkAtom = (a: L5_Atom) => {
+      if (!atomTags.has(a.tag)) {
+        throw new Error(`L5 invariant violated: non-atomic operand ${a.tag}`);
+      }
+    };
+    const checkC = (c: L5_CExpr) => {
+      switch (c.tag) {
+        case 'Atom': checkAtom(c.atom); break;
+        case 'MakeClosure': c.captures.forEach(checkAtom); break;
+        case 'TrapCall': checkAtom(c.thunk); checkAtom(c.handler); break;
+        case 'TryInline':
+          checkA(c.body);
+          if (c.handlerBody) checkA(c.handlerBody);
+          if (c.handlerExpr) checkAtom(c.handlerExpr);
+          break;
+        case 'PrimCall': case 'DirectCall': c.args.forEach(checkAtom); break;
+        case 'ClosureCall': checkAtom(c.callee); checkAtom(c.arg); break;
+        case 'If': checkAtom(c.test); checkA(c.conseq); checkA(c.alt); break;
+      }
+    };
+    const checkA = (a: L5_AExpr) => {
+      if (a.tag === 'Halt') checkC(a.expr);
+      else { checkC(a.init); checkA(a.body); }
+    };
+    ir.functions.forEach((f) => checkA(f.body));
+  },
+};
+
+export const pass5AnfNormalize: Nanopass<L4_Program, L5_Program> = {
+  id: 'anf-normalize',
+  index: 5,
+  name: 'ANF Normalization',
+  summary: 'Normalizes nested expressions into strict Administrative Normal Form (Atom/CExpr/AExpr) preserving KLambda left-to-right evaluation order.',
+  sourceLang: 'L4: KL-Tail',
+  targetLang: L5_SPEC,
+  transform(prog) {
+    let tmp = 0;
+    const fresh = () => `$t${++tmp}`;
+
+    function isAtom(e: L4_Expr): e is L5_Atom {
+      return (
+        e.tag === 'Num' ||
+        e.tag === 'Str' ||
+        e.tag === 'Bool' ||
+        e.tag === 'Nil' ||
+        e.tag === 'SymLit' ||
+        e.tag === 'VarRef' ||
+        e.tag === 'EnvRef'
+      );
+    }
+
+    function normList(exprs: L4_Expr[], k: (atoms: L5_Atom[]) => L5_AExpr): L5_AExpr {
+      const acc: L5_Atom[] = [];
+      function step(i: number): L5_AExpr {
+        if (i >= exprs.length) return k(acc);
+        return normAtom(exprs[i], (a) => {
+          acc.push(a);
+          return step(i + 1);
+        });
+      }
+      return step(0);
+    }
+
+    function normAtom(e: L4_Expr, k: (a: L5_Atom) => L5_AExpr): L5_AExpr {
+      if (isAtom(e)) return k(e);
+      return normExpr(e, (c) => {
+        if (c.tag === 'Atom') return k(c.atom);
+        const name = fresh();
+        return { tag: 'Let', name, init: c, body: k({ tag: 'VarRef', name }) };
+      });
+    }
+
+    function normExpr(e: L4_Expr, k: (c: L5_CExpr) => L5_AExpr): L5_AExpr {
+      if (isAtom(e)) {
+        return k({ tag: 'Atom', atom: e });
+      }
+      switch (e.tag) {
+        case 'Let':
+          return normExpr(e.init, (initC) => ({
+            tag: 'Let',
+            name: e.name,
+            init: initC,
+            body: normExpr(e.body, k),
+          }));
+        case 'If':
+          return normAtom(e.test, (testAtom) => {
+            const conseq = normExpr(e.conseq, (c) => ({ tag: 'Halt', expr: c }));
+            const alt = normExpr(e.alt, (c) => ({ tag: 'Halt', expr: c }));
+            return k({ tag: 'If', test: testAtom, conseq, alt });
+          });
+        case 'MakeClosure':
+          return normList(e.captures, (atoms) =>
+            k({ tag: 'MakeClosure', fnId: e.fnId, captures: atoms })
+          );
+        case 'TrapCall':
+          return normAtom(e.thunk, (thunk) =>
+            normAtom(e.handler, (handler) => k({ tag: 'TrapCall', thunk, handler }))
+          );
+        case 'TryInline': {
+          const bodyA = normExpr(e.body, (c) => ({ tag: 'Halt', expr: c }));
+          if (e.errVar !== null && e.handlerBody) {
+            const handlerA = normExpr(e.handlerBody, (c) => ({ tag: 'Halt', expr: c }));
+            return k({ tag: 'TryInline', body: bodyA, errVar: e.errVar, handlerBody: handlerA });
+          }
+          if (e.handlerExpr) {
+            return normAtom(e.handlerExpr, (hAtom) =>
+              k({ tag: 'TryInline', body: bodyA, errVar: null, handlerExpr: hAtom })
+            );
+          }
+          return k({ tag: 'TryInline', body: bodyA, errVar: null });
+        }
+        case 'PrimCall':
+          return normList(e.args, (atoms) => k({ tag: 'PrimCall', prim: e.prim, args: atoms }));
+        case 'DirectCall':
+          return normList(e.args, (atoms) =>
+            k({ tag: 'DirectCall', fn: e.fn, args: atoms, tail: e.tail })
+          );
+        case 'ClosureCall':
+          return normAtom(e.callee, (callee) =>
+            normAtom(e.arg, (arg) => k({ tag: 'ClosureCall', callee, arg, tail: e.tail }))
+          );
+      }
+    }
+
+    const functions: L5_Function[] = prog.functions.map((f) => ({
+      ...f,
+      body: normExpr(f.body, (c) => ({ tag: 'Halt', expr: c })),
+    }));
+
+    return {
+      lang: 'L5: KL-ANF',
+      functions,
+      externalFns: { ...prog.externalFns },
+    };
+  },
+  prettyPrint: ppL5Program,
+  measure(p) {
+    let nodes = 0, tailCalls = 0, closures = 0;
+    const walkC = (c: L5_CExpr) => {
+      nodes++;
+      if (c.tag === 'MakeClosure') closures++;
+      else if (c.tag === 'DirectCall' && c.tail) tailCalls++;
+      else if (c.tag === 'ClosureCall' && c.tail) tailCalls++;
+      else if (c.tag === 'If') { walkA(c.conseq); walkA(c.alt); }
+      else if (c.tag === 'TryInline') { walkA(c.body); if (c.handlerBody) walkA(c.handlerBody); }
+    };
+    const walkA = (a: L5_AExpr) => {
+      nodes++;
+      if (a.tag === 'Halt') walkC(a.expr);
+      else { walkC(a.init); walkA(a.body); }
+    };
+    p.functions.forEach((f) => { nodes++; walkA(f.body); });
+    return { nodeCount: nodes, fnCount: p.functions.length, tailCalls, closures, eqFastOps: 0 };
+  },
+};
+
+// ============================================================================
+// PASS 6: optimize-peephole (L5: KL-ANF -> L6: KL-Opt)
+// ============================================================================
+
+const FUSABLE_BOOL_PRIMS = new Set([
+  '<', '>', '<=', '>=', '=', 'cons?', 'absvector?', 'string?', 'symbol?', 'number?', 'empty?',
+]);
+
+const L6_SPEC: LanguageSpec<L6_Program> = {
+  id: 'L6',
+  name: 'KL-Opt',
+  summary: 'Fuses boolean tests into unboxed i32 if-branches, specializes ref.eq, folds constants, and identifies unboxed i32 worker functions.',
+  grammar: [
+    'Test  ::= Atom | (ref.eq:i32 Atom Atom) | (prim:i32:cmp|pred Atom*)',
+    'CExpr ::= ... | (if Test AExpr AExpr) | (ref.eq[nil|bool|sym|i31] Atom Atom)',
+    '        | (try-table AExpr (catch Var AExpr)) | (return_call:fn Atom*)',
+  ],
+  removedForms: ['Boxed bool temps in if-tests', 'Dead pure lets', 'Constant prim calls'],
+  addedForms: ['Unboxed IfTest (i32)', 'EqFast (ref.eq)', 'Sound i32 Worker Specs'],
+  verify(ir) {
+    const checkC = (c: L6_CExpr) => {
+      if (c.tag === 'If') { checkA(c.conseq); checkA(c.alt); }
+      else if (c.tag === 'TryInline') { checkA(c.body); if (c.handlerBody) checkA(c.handlerBody); }
+    };
+    const checkA = (a: L6_AExpr) => {
+      if (a.tag === 'Halt') checkC(a.expr);
+      else { checkC(a.init); checkA(a.body); }
+    };
+    ir.functions.forEach((f) => checkA(f.body));
+  },
+};
+
+function isSmallInt(v: number): boolean {
+  return Number.isInteger(v) && v >= -1073741824 && v <= 1073741823;
+}
+
+function atomEqKind(a: L6_Atom): 'nil' | 'bool' | 'sym' | 'i31' | null {
+  if (a.tag === 'Nil') return 'nil';
+  if (a.tag === 'Bool') return 'bool';
+  if (a.tag === 'SymLit') return 'sym';
+  if (a.tag === 'Num' && isSmallInt(a.value)) return 'i31';
+  return null;
+}
+
+function isPureCExpr(c: L6_CExpr): boolean {
+  if (c.tag === 'Atom' || c.tag === 'EqFast' || c.tag === 'MakeClosure') return true;
+  if (c.tag === 'PrimCall') return Boolean(KL_PRIMITIVES[c.prim]?.pure);
+  return false;
+}
+
+function usesVarInTest(t: L6_Test, name: string): boolean {
+  const inAtom = (at: L6_Atom) => at.tag === 'VarRef' && at.name === name;
+  if (t.kind === 'Atom') return inAtom(t.atom);
+  if (t.kind === 'EqFast') return inAtom(t.left) || inAtom(t.right);
+  return t.args.some(inAtom);
+}
+
+function usesVarInAExpr(a: L6_AExpr, name: string): boolean {
+  const inAtom = (at: L6_Atom) => at.tag === 'VarRef' && at.name === name;
+  const inC = (c: L6_CExpr): boolean => {
+    switch (c.tag) {
+      case 'Atom': return inAtom(c.atom);
+      case 'MakeClosure': return c.captures.some(inAtom);
+      case 'TrapCall': return inAtom(c.thunk) || inAtom(c.handler);
+      case 'TryInline':
+        return (
+          usesVarInAExpr(c.body, name) ||
+          (c.handlerBody !== undefined && c.errVar !== name && usesVarInAExpr(c.handlerBody, name)) ||
+          (c.handlerExpr !== undefined && inAtom(c.handlerExpr))
+        );
+      case 'EqFast': return inAtom(c.left) || inAtom(c.right);
+      case 'PrimCall': case 'DirectCall': return c.args.some(inAtom);
+      case 'ClosureCall': return inAtom(c.callee) || inAtom(c.arg);
+      case 'If': return usesVarInTest(c.test, name) || usesVarInAExpr(c.conseq, name) || usesVarInAExpr(c.alt, name);
+    }
+  };
+  if (a.tag === 'Halt') return inC(a.expr);
+  return inC(a.init) || (a.name !== name && usesVarInAExpr(a.body, name));
+}
+
+// ============================================================================
+// Sound Unboxed i32 Worker Eligibility Analysis (Fixed-Point over Defuns)
+// ============================================================================
+
+function analyzeI32Workers(functions: L6_Function[]): Record<string, I32WorkerSpec> {
+  const defuns = functions.filter((f) => f.kind === 'defun' && !f.hasEnv && f.params.length > 0);
+  const fnMap = new Map<string, L6_Function>();
+  for (const f of defuns) fnMap.set(f.name, f);
+
+  // 3-state lattice ('unknown' -> 'i32' | 'eqref') so mutually-recursive
+  // eqref-returning functions (e.g. even? / odd?) converge cleanly without premature rejection.
+  const candidates = new Map<string, 'unknown' | 'i32' | 'eqref'>();
+  for (const f of defuns) candidates.set(f.name, 'unknown');
+
+  const INT_OPS = new Set(['+', '-']);
+  const INT_CMPS = new Set(['<', '>', '<=', '>=', '=']);
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [fnName, currentRet] of Array.from(candidates.entries())) {
+      const f = fnMap.get(fnName)!;
+      const i32Vars = new Set<string>(f.params);
+      let ok = true;
+      let sawEqrefReturn = false;
+      let sawI32Return = false;
+      let sawSelfOrPeerCall = false;
+
+      const isI32Atom = (a: L6_Atom): boolean =>
+        (a.tag === 'Num' && isSmallInt(a.value)) || (a.tag === 'VarRef' && i32Vars.has(a.name));
+
+      const isBoxableReturnAtom = (a: L6_Atom): boolean =>
+        a.tag === 'Bool' || a.tag === 'Nil' || a.tag === 'SymLit';
+
+      const checkTest = (t: L6_Test): boolean => {
+        if (t.kind === 'EqFast') {
+          return isI32Atom(t.left) && isI32Atom(t.right);
+        }
+        if (t.kind === 'PrimTest') {
+          return INT_CMPS.has(t.prim) && t.args.length === 2 && isI32Atom(t.args[0]) && isI32Atom(t.args[1]);
+        }
+        return false;
+      };
+
+      // Check a nested expression that MUST produce an i32 (e.g. inside TryInline body/handler)
+      const checkPureI32A = (a: L6_AExpr): boolean => {
+        if (a.tag === 'Let') {
+          const c = a.init;
+          if (c.tag === 'PrimCall' && INT_OPS.has(c.prim) && c.args.length === 2 && isI32Atom(c.args[0]) && isI32Atom(c.args[1])) {
+            i32Vars.add(a.name);
+            return checkPureI32A(a.body);
+          }
+          if (c.tag === 'Atom' && isI32Atom(c.atom)) {
+            i32Vars.add(a.name);
+            return checkPureI32A(a.body);
+          }
+          if (c.tag === 'DirectCall' && candidates.has(c.fn) && c.args.every(isI32Atom) && candidates.get(c.fn) !== 'eqref') {
+            sawSelfOrPeerCall = true;
+            i32Vars.add(a.name);
+            return checkPureI32A(a.body);
+          }
+          return false;
+        }
+        const c = a.expr;
+        if (c.tag === 'Atom') return isI32Atom(c.atom);
+        if (c.tag === 'PrimCall' && INT_OPS.has(c.prim) && c.args.length === 2 && isI32Atom(c.args[0]) && isI32Atom(c.args[1])) {
+          return true;
+        }
+        if (c.tag === 'DirectCall' && candidates.has(c.fn) && c.args.every(isI32Atom) && candidates.get(c.fn) !== 'eqref') {
+          sawSelfOrPeerCall = true;
+          return true;
+        }
+        if (c.tag === 'If') {
+          return checkTest(c.test) && checkPureI32A(c.conseq) && checkPureI32A(c.alt);
+        }
+        if (c.tag === 'TryInline' && c.errVar !== null && c.handlerBody) {
+          return checkPureI32A(c.body) && checkPureI32A(c.handlerBody);
+        }
+        return false;
+      };
+
+      const checkA = (a: L6_AExpr, inReturnPos: boolean): void => {
+        if (!ok) return;
+        if (a.tag === 'Let') {
+          const c = a.init;
+          if (c.tag === 'PrimCall' && INT_OPS.has(c.prim) && c.args.length === 2 && isI32Atom(c.args[0]) && isI32Atom(c.args[1])) {
+            i32Vars.add(a.name);
+            checkA(a.body, inReturnPos);
+            return;
+          }
+          if (c.tag === 'DirectCall' && candidates.has(c.fn) && c.args.every(isI32Atom)) {
+            sawSelfOrPeerCall = true;
+            if (candidates.get(c.fn) !== 'eqref') {
+              i32Vars.add(a.name);
+              checkA(a.body, inReturnPos);
+              return;
+            }
+          }
+          if (c.tag === 'Atom' && isI32Atom(c.atom)) {
+            i32Vars.add(a.name);
+            checkA(a.body, inReturnPos);
+            return;
+          }
+          if (c.tag === 'TryInline' && c.errVar !== null && c.handlerBody) {
+            if (checkPureI32A(c.body) && checkPureI32A(c.handlerBody)) {
+              i32Vars.add(a.name);
+              checkA(a.body, inReturnPos);
+              return;
+            }
+          }
+          ok = false;
+          return;
+        }
+        // Halt
+        const c = a.expr;
+        if (c.tag === 'If') {
+          if (!checkTest(c.test)) { ok = false; return; }
+          checkA(c.conseq, inReturnPos);
+          checkA(c.alt, inReturnPos);
+          return;
+        }
+        if (c.tag === 'Atom') {
+          if (isI32Atom(c.atom)) { sawI32Return = true; return; }
+          if (isBoxableReturnAtom(c.atom)) { sawEqrefReturn = true; return; }
+          ok = false;
+          return;
+        }
+        if (c.tag === 'PrimCall' && INT_OPS.has(c.prim) && c.args.length === 2 && isI32Atom(c.args[0]) && isI32Atom(c.args[1])) {
+          sawI32Return = true;
+          return;
+        }
+        if (c.tag === 'TryInline' && c.errVar !== null && c.handlerBody) {
+          if (checkPureI32A(c.body) && checkPureI32A(c.handlerBody)) {
+            sawI32Return = true;
+            return;
+          }
+          ok = false;
+          return;
+        }
+        if (c.tag === 'DirectCall' && candidates.has(c.fn) && c.args.every(isI32Atom)) {
+          sawSelfOrPeerCall = true;
+          const peerRet = candidates.get(c.fn)!;
+          if (peerRet === 'i32') sawI32Return = true;
+          else if (peerRet === 'eqref') sawEqrefReturn = true;
+          return;
+        }
+        ok = false;
+      };
+
+      checkA(f.body, true);
+
+      // Only specialize recursive / mutually-recursive numeric functions (where unboxing pays off hugely!)
+      if (!ok || !sawSelfOrPeerCall || (sawI32Return && sawEqrefReturn)) {
+        candidates.delete(fnName);
+        changed = true;
+      } else {
+        const inferredRet: 'unknown' | 'i32' | 'eqref' = sawEqrefReturn
+          ? 'eqref'
+          : sawI32Return
+            ? 'i32'
+            : 'unknown';
+        if (inferredRet !== currentRet) {
+          candidates.set(fnName, inferredRet);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  const workers: Record<string, I32WorkerSpec> = {};
+  for (const [fnName, returnKind] of candidates.entries()) {
+    if (returnKind === 'unknown') continue;
+    const f = fnMap.get(fnName)!;
+    workers[fnName] = { fnName, paramNames: [...f.params], returnKind };
+  }
+  return workers;
+}
+
+export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Program, L6_Program> {
+  return {
+    id: 'peephole-opt',
+    index: 6,
+    name: 'Peephole Optimization & Branch Fusion',
+    summary:
+      optLevel === 'O2'
+        ? 'Fuses boolean tests into unboxed i32 branches, specializes ref.eq, folds constants, and identifies sound unboxed i32 worker functions.'
+        : 'Baseline O0 mode: specializes static ref.eq and folds constant arithmetic without branch fusion or i32 worker unboxing.',
+    sourceLang: 'L5: KL-ANF',
+    targetLang: L6_SPEC,
+    transform(prog) {
+      let constFolded = 0;
+      let eqSpecialized = 0;
+      let branchesFused = 0;
+      let inlineTryTables = 0;
+      let deadLetsEliminated = 0;
+
+      function optC(c: L5_CExpr): L6_CExpr {
+        switch (c.tag) {
+          case 'Atom':
+          case 'MakeClosure':
+          case 'TrapCall':
+          case 'DirectCall':
+          case 'ClosureCall':
+            return c;
+          case 'TryInline':
+            inlineTryTables++;
+            return {
+              tag: 'TryInline',
+              body: optA(c.body),
+              errVar: c.errVar,
+              handlerBody: c.handlerBody ? optA(c.handlerBody) : undefined,
+              handlerExpr: c.handlerExpr,
+            };
+          case 'If':
+            if (c.test.tag === 'Bool') {
+              constFolded++;
+              const chosen = c.test.value ? c.conseq : c.alt;
+              if (chosen.tag === 'Halt') return optC(chosen.expr);
+            }
+            return {
+              tag: 'If',
+              test: { kind: 'Atom', atom: c.test },
+              conseq: optA(c.conseq),
+              alt: optA(c.alt),
+            };
+          case 'PrimCall': {
+            if (c.args.length === 2 && c.args[0].tag === 'Num' && c.args[1].tag === 'Num') {
+              const x = c.args[0].value;
+              const y = c.args[1].value;
+              if (c.prim === '+') { constFolded++; return { tag: 'Atom', atom: { tag: 'Num', value: x + y } }; }
+              if (c.prim === '-') { constFolded++; return { tag: 'Atom', atom: { tag: 'Num', value: x - y } }; }
+              if (c.prim === '*') { constFolded++; return { tag: 'Atom', atom: { tag: 'Num', value: x * y } }; }
+              if (c.prim === '/' && y !== 0) { constFolded++; return { tag: 'Atom', atom: { tag: 'Num', value: x / y } }; }
+              if (c.prim === '<') { constFolded++; return { tag: 'Atom', atom: { tag: 'Bool', value: x < y } }; }
+              if (c.prim === '>') { constFolded++; return { tag: 'Atom', atom: { tag: 'Bool', value: x > y } }; }
+              if (c.prim === '<=') { constFolded++; return { tag: 'Atom', atom: { tag: 'Bool', value: x <= y } }; }
+              if (c.prim === '>=') { constFolded++; return { tag: 'Atom', atom: { tag: 'Bool', value: x >= y } }; }
+              if (c.prim === '=') { constFolded++; return { tag: 'Atom', atom: { tag: 'Bool', value: x === y } }; }
+            }
+            if (c.prim === '=' && c.args.length === 2) {
+              const k0 = atomEqKind(c.args[0]);
+              const k1 = atomEqKind(c.args[1]);
+              const reason = k0 ?? k1;
+              if (reason) {
+                eqSpecialized++;
+                return { tag: 'EqFast', left: c.args[0], right: c.args[1], reason };
+              }
+            }
+            if (c.prim === 'empty?' && c.args.length === 1) {
+              eqSpecialized++;
+              return { tag: 'EqFast', left: c.args[0], right: { tag: 'Nil' }, reason: 'nil' };
+            }
+            return c;
+          }
+        }
+      }
+
+      function optA(a: L5_AExpr): L6_AExpr {
+        if (a.tag === 'Halt') {
+          return { tag: 'Halt', expr: optC(a.expr) };
+        }
+        const init = optC(a.init);
+        const body = optA(a.body);
+
+        // O2 Optimization: Fuse unboxed boolean test directly into If!
+        // Pattern: (let t <EqFast | BoolPrimCall> (Halt (If (Atom t) conseq alt)))
+        //   where t is NOT used inside conseq or alt!
+        if (
+          optLevel === 'O2' &&
+          body.tag === 'Halt' &&
+          body.expr.tag === 'If' &&
+          body.expr.test.kind === 'Atom' &&
+          body.expr.test.atom.tag === 'VarRef' &&
+          body.expr.test.atom.name === a.name &&
+          !usesVarInAExpr(body.expr.conseq, a.name) &&
+          !usesVarInAExpr(body.expr.alt, a.name)
+        ) {
+          if (init.tag === 'EqFast') {
+            branchesFused++;
+            return {
+              tag: 'Halt',
+              expr: {
+                tag: 'If',
+                test: { kind: 'EqFast', left: init.left, right: init.right, reason: init.reason },
+                conseq: body.expr.conseq,
+                alt: body.expr.alt,
+              },
+            };
+          }
+          if (init.tag === 'PrimCall' && FUSABLE_BOOL_PRIMS.has(init.prim)) {
+            branchesFused++;
+            return {
+              tag: 'Halt',
+              expr: {
+                tag: 'If',
+                test: { kind: 'PrimTest', prim: init.prim, args: init.args },
+                conseq: body.expr.conseq,
+                alt: body.expr.alt,
+              },
+            };
+          }
+        }
+
+        // Dead pure let elimination
+        if (isPureCExpr(init) && !usesVarInAExpr(body, a.name)) {
+          deadLetsEliminated++;
+          return body;
+        }
+        return { tag: 'Let', name: a.name, init, body };
+      }
+
+      const functions: L6_Function[] = prog.functions.map((f) => ({
+        ...f,
+        body: optA(f.body),
+      }));
+
+      const i32Workers = optLevel === 'O2' ? analyzeI32Workers(functions) : {};
+
+      return {
+        lang: 'L6: KL-Opt',
+        optLevel,
+        functions,
+        externalFns: { ...prog.externalFns },
+        i32Workers,
+        optStats: {
+          constFolded,
+          eqSpecialized,
+          branchesFused,
+          inlineTryTables,
+          i32WorkersGenerated: Object.keys(i32Workers).length,
+          deadLetsEliminated,
+        },
+      };
+    },
+    prettyPrint: ppL6Program,
+    measure(p) {
+      let nodes = 0, tailCalls = 0, closures = 0, eqFastOps = 0;
+      const walkC = (c: L6_CExpr) => {
+        nodes++;
+        if (c.tag === 'MakeClosure') closures++;
+        else if (c.tag === 'EqFast') eqFastOps++;
+        else if (c.tag === 'DirectCall' && c.tail) tailCalls++;
+        else if (c.tag === 'ClosureCall' && c.tail) tailCalls++;
+        else if (c.tag === 'If') {
+          if (c.test.kind === 'EqFast') eqFastOps++;
+          walkA(c.conseq); walkA(c.alt);
+        }
+        else if (c.tag === 'TryInline') {
+          walkA(c.body);
+          if (c.handlerBody) walkA(c.handlerBody);
+        }
+      };
+      const walkA = (a: L6_AExpr) => {
+        nodes++;
+        if (a.tag === 'Halt') walkC(a.expr);
+        else { walkC(a.init); walkA(a.body); }
+      };
+      p.functions.forEach((f) => { nodes++; walkA(f.body); });
+      return { nodeCount: nodes, fnCount: p.functions.length, tailCalls, closures, eqFastOps };
+    },
+  };
+}
+
+export const pass6PeepholeOpt = makePass6PeepholeOpt('O2');

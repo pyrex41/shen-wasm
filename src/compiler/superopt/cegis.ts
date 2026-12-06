@@ -1,0 +1,389 @@
+/**
+ * Counterexample-Guided Inductive Synthesis (CEGIS) Superoptimization Loop
+ *
+ * Orchestrates:
+ *   1. Server-side Gemini proposal of an idiosyncratic Wasm rewrite + Lean 4 proof obligations
+ *   2. Direct Wasm binary assembly, L7 module patching, and WebAssembly.validate()
+ *   3. Multi-layer differential & overflow-boundary equivalence verification
+ *   4. Automatic counterexample feedback to Gemini for up to 3 repair rounds
+ *   5. Live warmed-up native WasmGC benchmarking (O2 Baseline vs Verified Superopt)
+ */
+
+import { compileKLambdaToWasmGC } from '../pipeline';
+import type { L8_WasmGCArtifact } from '../wasmgc/lower';
+import { instantiateWasmGC } from '../wasmgc/runtime';
+import { verifyWasmEquivalence, type VerificationReport } from './verifier';
+import {
+  extractSuperoptTargets,
+  type ExtraLocalSpec,
+  patchL7WithRewrittenFunction,
+  type TargetFuncDescriptor,
+} from './wasmAsm';
+
+export interface SuperoptPreset {
+  id: string;
+  title: string;
+  description: string;
+  callsPerRun: number;
+  source: string;
+}
+
+export const SUPEROPT_PRESETS: SuperoptPreset[] = [
+  {
+    id: 'fib-24',
+    title: 'fib (24) — Recursive Fibonacci',
+    description: '150,049 O2 recursive i32 worker calls. Ideal for iterative accumulator or loop-unrolled Wasm rewrite.',
+    callsPerRun: 150049,
+    source: `(defun fib (N)
+  (if (< N 2)
+      N
+      (+ (fib (- N 1)) (fib (- N 2)))))
+(fib 24)`,
+  },
+  {
+    id: 'even-odd-2m',
+    title: 'even?/odd? — 2M Mutual Tail Calls',
+    description: '2,000,000 mutual tail calls in O2. Can collapse to O(1) bitvector parity with negative guard.',
+    callsPerRun: 2000000,
+    source: `(defun even? (N) (if (= N 0) true (odd? (- N 1))))
+(defun odd? (N) (if (= N 0) false (even? (- N 1))))
+(even? 2000000)`,
+  },
+  {
+    id: 'trap-loop-25k',
+    title: 'trap-error — 25K Native try_table Frames',
+    description: '25,000 try_table iterations adding 1. Dead try_table elimination + closed-form overflow-checked sum.',
+    callsPerRun: 25000,
+    source: `(defun trap-loop (N Acc)
+  (if (= N 0)
+      Acc
+      (trap-loop (- N 1)
+                 (trap-error (+ Acc 1) (lambda E 0)))))
+(trap-loop 25000 0)`,
+  },
+  {
+    id: 'sum-to-1m',
+    title: 'sum-to (45000) — Linear Accumulator Loop',
+    description: '45,000-iteration self-TCO i32 loop summing 1..N (sum = 1,012,522,500, right near 2^30 - 1!).',
+    callsPerRun: 45000,
+    source: `(defun sum-to (N Acc)
+  (if (< N 1)
+      Acc
+      (sum-to (- N 1) (+ Acc N))))
+(sum-to 45000 0)`,
+  },
+  {
+    id: 'tribonacci-22',
+    title: 'tribonacci (22) — Triply Recursive Kernel',
+    description: 'Triply recursive integer recurrence (~160K calls) with 31-bit overflow edge cases.',
+    callsPerRun: 160000,
+    source: `(defun trib (N)
+  (if (< N 2)
+      0
+      (if (= N 2)
+          1
+          (+ (trib (- N 1)) (+ (trib (- N 2)) (trib (- N 3)))))))
+(trib 22)`,
+  },
+];
+
+export interface ProofObligations {
+  domain: string;
+  invariant: string;
+  overflowPreservation: string;
+  steps: string[];
+}
+
+export interface SuperoptProposal {
+  strategy: string;
+  explanation: string;
+  extraLocals: ExtraLocalSpec[];
+  instructions: string[];
+  proofObligations: ProofObligations;
+  lean4Theorem: string;
+}
+
+export interface CegisAttemptRecord {
+  attempt: number;
+  status: 'passed' | 'rejected';
+  strategy: string;
+  explanation: string;
+  instructions: string[];
+  extraLocals: ExtraLocalSpec[];
+  rewrittenWat?: string;
+  opCount?: number;
+  failureStage?: string;
+  failureDetail?: string;
+  verification?: VerificationReport;
+  proofObligations: ProofObligations;
+  lean4Theorem: string;
+  llmMs: number;
+}
+
+export interface LiveSpeedupBenchmark {
+  o2BestMs: number;
+  superoptBestMs: number;
+  speedup: number;
+  o2Bytes: number;
+  superoptBytes: number;
+  o2Ops: number;
+  superoptOps: number;
+  resultValue: string;
+}
+
+export interface SuperoptSessionResult {
+  ok: boolean;
+  verified: boolean;
+  model?: string;
+  target: TargetFuncDescriptor;
+  attempts: CegisAttemptRecord[];
+  winningAttempt?: CegisAttemptRecord;
+  winningArtifact?: L8_WasmGCArtifact;
+  benchmark?: LiveSpeedupBenchmark;
+  error?: string;
+}
+
+export async function benchmarkArtifacts(
+  o2Artifact: L8_WasmGCArtifact,
+  superoptArtifact: L8_WasmGCArtifact,
+  o2Ops: number,
+  superoptOps: number
+): Promise<LiveSpeedupBenchmark> {
+  const o2Inst = await instantiateWasmGC(o2Artifact);
+  const optInst = await instantiateWasmGC(superoptArtifact);
+
+  // Warmup
+  for (let i = 0; i < 3; i++) {
+    o2Inst.runMain();
+    optInst.runMain();
+  }
+
+  // Adaptive batching so sub-microsecond O(1) superoptimized functions measure accurately!
+  const probe = optInst.runMain();
+  const optBatch = probe.durationMs < 0.05 ? 2000 : probe.durationMs < 0.5 ? 200 : 1;
+
+  const probeO2 = o2Inst.runMain();
+  const o2Batch = probeO2.durationMs < 0.05 ? 2000 : probeO2.durationMs < 0.5 ? 50 : 1;
+
+  let o2BestMs = Infinity;
+  let lastVal = '';
+  for (let r = 0; r < 5; r++) {
+    const t0 = performance.now();
+    for (let b = 0; b < o2Batch; b++) {
+      const res = o2Inst.runMain();
+      lastVal = res.valueText;
+    }
+    const perRun = (performance.now() - t0) / o2Batch;
+    if (perRun < o2BestMs) o2BestMs = perRun;
+  }
+
+  let optBestMs = Infinity;
+  for (let r = 0; r < 5; r++) {
+    const t0 = performance.now();
+    for (let b = 0; b < optBatch; b++) {
+      optInst.runMain();
+    }
+    const perRun = (performance.now() - t0) / optBatch;
+    if (perRun < optBestMs) optBestMs = perRun;
+  }
+
+  return {
+    o2BestMs,
+    superoptBestMs: optBestMs,
+    speedup: optBestMs > 0 ? o2BestMs / optBestMs : 1,
+    o2Bytes: o2Artifact.binary.length,
+    superoptBytes: superoptArtifact.binary.length,
+    o2Ops,
+    superoptOps,
+    resultValue: lastVal,
+  };
+}
+
+export async function runCegisSuperopt(params: {
+  programName: string;
+  klambdaSource: string;
+  targetFnName?: string;
+  maxAttempts?: number;
+  apiBaseUrl?: string;
+  onProgress?: (statusText: string, attemptsSoFar: CegisAttemptRecord[]) => void;
+}): Promise<SuperoptSessionResult> {
+  const {
+    programName,
+    klambdaSource,
+    targetFnName,
+    maxAttempts = 3,
+    apiBaseUrl = '',
+    onProgress,
+  } = params;
+
+  const compiled = compileKLambdaToWasmGC(klambdaSource, { optLevel: 'O2' });
+  if (!compiled.ok || !compiled.artifact || !compiled.l7Module) {
+    throw new Error(`O2 compilation failed: ${compiled.error ?? 'unknown error'}`);
+  }
+
+  const targets = extractSuperoptTargets(compiled.l7Module);
+  if (targets.length === 0) {
+    throw new Error(
+      'No unboxed i32-worker hot paths found in this program. Try a numeric or recursive KLambda program (e.g. fib, even?/odd?, trap-loop, sum-to).'
+    );
+  }
+
+  const target = (targetFnName ? targets.find((t) => t.name === targetFnName) : undefined) ?? targets[0];
+  const attempts: CegisAttemptRecord[] = [];
+  let modelUsed = 'gemini-4-hydrogen';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    onProgress?.(
+      attempt === 1
+        ? `Round 1/${maxAttempts}: Requesting Wasm rewrite & formal proof from Gemini...`
+        : `Round ${attempt}/${maxAttempts}: Sending verifier counterexample back to Gemini (CEGIS repair)...`,
+      [...attempts]
+    );
+
+    const tLlm = performance.now();
+    const res = await fetch(`${apiBaseUrl}/api/superopt/propose`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        programName,
+        klambdaSource,
+        targetFn: target,
+        previousAttempts: attempts.map((a) => ({
+          attempt: a.attempt,
+          strategy: a.strategy,
+          instructions: a.instructions,
+          failureStage: a.failureStage ?? 'Verification',
+          failureDetail: a.failureDetail ?? 'Unknown failure',
+        })),
+      }),
+    });
+
+    const payload = (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as {
+      ok: boolean;
+      model?: string;
+      proposal?: SuperoptProposal;
+      error?: string;
+    };
+    const llmMs = performance.now() - tLlm;
+
+    if (!res.ok || !payload.ok || !payload.proposal) {
+      return {
+        ok: false,
+        verified: false,
+        target,
+        attempts,
+        error: payload.error ?? `Superopt API request failed with HTTP ${res.status}`,
+      };
+    }
+
+    if (payload.model) modelUsed = payload.model;
+    const prop = payload.proposal;
+
+    onProgress?.(`Round ${attempt}/${maxAttempts}: Assembling Wasm binary & running WebAssembly.validate()...`, [
+      ...attempts,
+    ]);
+
+    const patched = patchL7WithRewrittenFunction(
+      compiled.l7Module,
+      target.name,
+      prop.extraLocals ?? [],
+      prop.instructions ?? []
+    );
+
+    if (!patched.ok || !patched.artifact || !patched.rewrittenWat) {
+      attempts.push({
+        attempt,
+        status: 'rejected',
+        strategy: prop.strategy,
+        explanation: prop.explanation,
+        instructions: prop.instructions ?? [],
+        extraLocals: prop.extraLocals ?? [],
+        failureStage: patched.stage === 'validate' ? 'Layer 1: WebAssembly.validate()' : 'Layer 1: Wasm Assembler',
+        failureDetail: patched.error ?? 'Failed to assemble or validate Wasm bytecode.',
+        proofObligations: prop.proofObligations,
+        lean4Theorem: prop.lean4Theorem,
+        llmMs,
+      });
+      continue;
+    }
+
+    onProgress?.(
+      `Round ${attempt}/${maxAttempts}: Running formal boundary, overflow & differential equivalence oracle...`,
+      [...attempts]
+    );
+
+    const verification = await verifyWasmEquivalence(
+      compiled.artifact,
+      patched.artifact,
+      target,
+      patched.rewrittenWat
+    );
+
+    if (!verification.verified) {
+      attempts.push({
+        attempt,
+        status: 'rejected',
+        strategy: prop.strategy,
+        explanation: prop.explanation,
+        instructions: prop.instructions ?? [],
+        extraLocals: prop.extraLocals ?? [],
+        rewrittenWat: patched.rewrittenWat,
+        opCount: patched.opCount,
+        failureStage: `Layer 3: ${verification.counterexample?.stage ?? 'Equivalence Oracle'}`,
+        failureDetail: verification.counterexample?.detail ?? 'Equivalence mismatch detected.',
+        verification,
+        proofObligations: prop.proofObligations,
+        lean4Theorem: prop.lean4Theorem,
+        llmMs,
+      });
+      continue;
+    }
+
+    const winner: CegisAttemptRecord = {
+      attempt,
+      status: 'passed',
+      strategy: prop.strategy,
+      explanation: prop.explanation,
+      instructions: prop.instructions ?? [],
+      extraLocals: prop.extraLocals ?? [],
+      rewrittenWat: patched.rewrittenWat,
+      opCount: patched.opCount,
+      verification,
+      proofObligations: prop.proofObligations,
+      lean4Theorem: prop.lean4Theorem,
+      llmMs,
+    };
+    attempts.push(winner);
+
+    onProgress?.(`Verified (${verification.passedCases} checks passed)! Benchmarking O2 vs Superopt live...`, [
+      ...attempts,
+    ]);
+
+    const benchmark = await benchmarkArtifacts(
+      compiled.artifact,
+      patched.artifact,
+      target.originalOpCount,
+      patched.opCount ?? prop.instructions.length
+    );
+
+    return {
+      ok: true,
+      verified: true,
+      model: modelUsed,
+      target,
+      attempts,
+      winningAttempt: winner,
+      winningArtifact: patched.artifact,
+      benchmark,
+    };
+  }
+
+  return {
+    ok: true,
+    verified: false,
+    model: modelUsed,
+    target,
+    attempts,
+    error: `All ${maxAttempts} CEGIS attempts were rejected by the equivalence verifier — original O2 binary preserved safely.`,
+  };
+}
