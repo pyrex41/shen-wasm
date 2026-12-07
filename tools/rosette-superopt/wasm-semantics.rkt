@@ -614,11 +614,31 @@
 
     [else (ctl-exn 'unsupported 1)]))
 
+(define (seq-has-loop? instrs)
+  (ormap (lambda (ins)
+           (cond
+             [(ins-loop? ins) #t]
+             [(ins-block? ins) (seq-has-loop? (ins-block-body ins))]
+             [(ins-if? ins)
+              (or (seq-has-loop? (ins-if-then-body ins))
+                  (seq-has-loop? (ins-if-else-body ins)))]
+             [else #f]))
+         instrs))
+
+(define (symbolic-local-val ty)
+  (cond
+    [(eq? ty 'i32) (define-symbolic* v (bitvector 32)) v]
+    [(eq? ty 'i64) (define-symbolic* v (bitvector 64)) v]
+    [else (default-local-val ty)]))
+
 (define (eval-wasm-func-1step fn env-fns args)
   (define n-params (length (wasm-func-params fn)))
+  (define has-loop? (seq-has-loop? (wasm-func-body fn)))
   (define init-extra
     (for/list ([l (in-list (wasm-func-locals fn))])
-      (default-local-val (cdr l))))
+      (if has-loop?
+          (symbolic-local-val (cdr l))
+          (default-local-val (cdr l)))))
   (define init-locals (append args init-extra))
   (define arity (if (eq? (wasm-func-result-type fn) 'void) 0 1))
   (define res (eval-seq-1step (wasm-func-body fn) '() init-locals env-fns (list arity) n-params #t #f))

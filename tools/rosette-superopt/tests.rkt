@@ -534,7 +534,57 @@ WAT
       (define res (verify-wasm-equivalence-smt even-orig even-opt #:env-fns env #:bound-lo -2 #:bound-hi 2 #:fuel 4))
       (check-false (hash-ref res 'verified))
       (check-equal? (hash-ref res 'status) "unknown")
-      (check-equal? (hash-ref res 'proofKind) "fuel-exceeded"))))
+      (check-equal? (hash-ref res 'proofKind) "fuel-exceeded"))
+
+    (test-case "Soundness: deceptive loop-carried extra local ($seen) is refused total proof"
+      (define deceptive-loop-local-wat #<<WAT
+(func $sum_to_seen_i32 (param $N i32) (param $Acc i32) (result i32)
+  (local $seen i32)
+  (local $ov i32)
+  loop $self (result i32)
+    local.get $seen
+    i32.const 1
+    i32.eq
+    if
+      i32.const 999
+      return
+    end
+    local.get $N
+    i32.const 1
+    i32.lt_s
+    if (result i32)
+      local.get $Acc
+    else
+      i32.const 1
+      local.set $seen
+      local.get $Acc
+      local.get $N
+      i32.add
+      local.tee $ov
+      i32.const 1
+      i32.shl
+      i32.const 1
+      i32.shr_s
+      local.get $ov
+      i32.ne
+      if
+        throw $i31_overflow
+      end
+      local.get $ov
+      local.set $Acc
+      local.get $N
+      i32.const 1
+      i32.sub
+      local.set $N
+      br 1
+    end
+  end
+)
+WAT
+      )
+      (define bad-loop (parse-wat-function deceptive-loop-local-wat))
+      (define env (hash (wasm-func-name bad-loop) bad-loop))
+      (check-false (detect-inductive-spec bad-loop env)))))
 
 (define failures (run-tests rosette-superopt-tests))
 (when (> failures 0)
