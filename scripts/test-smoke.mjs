@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import { compileKLambdaToWasmGC } from '../src/compiler/pipeline.ts';
 import { instantiateWasmGC } from '../src/compiler/wasmgc/runtime.ts';
 import { bootShen43WasmGC } from '../src/compiler/shenBoot.ts';
+import { parseWatFunctionForSmallStep, runSmallStepWasm } from '../src/compiler/superopt/smallStep.ts';
 import { CODE_PRESETS } from '../src/data/presets.ts';
 
 async function main() {
@@ -111,6 +112,74 @@ async function main() {
     '(map (/. X (* X X)) [1 2 3 4 5])',
     '[1 4 9 16 25]'
   );
+
+  // 4. Layer 2 Small-Step Wasm try_table catch & cross-frame unwind regression
+  console.log('\n[4/4] Verifying Layer 2 small-step Wasm try_table catch clauses & unwind...');
+  const throwerFn = parseWatFunctionForSmallStep(`(func $thrower (param $x i32) (result i32)
+    local.get $x
+    i32.const 0
+    i32.lt_s
+    if
+      throw $i31_overflow
+    end
+    local.get $x
+    i32.const 10
+    i32.add
+  )`);
+  const catcherFn = parseWatFunctionForSmallStep(`(func $catcher (param $x i32) (result i32)
+    block $on_ov
+      try_table (result i32) (catch $i31_overflow $on_ov)
+        local.get $x
+        call $thrower
+      end
+      return
+    end
+    i32.const -999
+  )`);
+  const shenErrCatcherFn = parseWatFunctionForSmallStep(`(func $shen_catch (param $x i32) (result i32)
+    block $handler (result eqref)
+      try_table (result i32) (catch $shen_err 0)
+        local.get $x
+        i32.eqz
+        if
+          global.get $g_nil
+          throw $shen_err
+        end
+        local.get $x
+      end
+      return
+    end
+    drop
+    i32.const 42
+  )`);
+  assert.ok(throwerFn && catcherFn && shenErrCatcherFn, 'Failed to parse try_table test functions');
+  const prog = {
+    funcs: new Map([
+      [throwerFn.watName, throwerFn],
+      [catcherFn.watName, catcherFn],
+      [shenErrCatcherFn.watName, shenErrCatcherFn],
+    ]),
+  };
+  const memoCache = new Map();
+  // Normal path
+  const okRes = runSmallStepWasm(prog, '$catcher', [5], { memoize: true, memoCache });
+  assert.deepEqual(okRes.status, 'ok');
+  assert.equal(okRes.value.v, 15);
+  // Caught cross-frame $i31_overflow (first call + memoized second call!)
+  const caught1 = runSmallStepWasm(prog, '$catcher', [-1], { memoize: true, memoCache });
+  assert.equal(caught1.status, 'ok');
+  assert.equal(caught1.value.v, -999);
+  const uncaughtDirect = runSmallStepWasm(prog, '$thrower', [-1], { memoize: true, memoCache });
+  assert.equal(uncaughtDirect.status, 'overflow');
+  // Now $thrower(-1) is cached as 'overflow' — calling $catcher(-1) must STILL catch it!
+  const caught2 = runSmallStepWasm(prog, '$catcher', [-1], { memoize: true, memoCache });
+  assert.equal(caught2.status, 'ok');
+  assert.equal(caught2.value.v, -999);
+  // Caught $shen_err with eqref payload + numeric depth 0
+  const caughtShenErr = runSmallStepWasm(prog, '$shen_catch', [0]);
+  assert.equal(caughtShenErr.status, 'ok');
+  assert.equal(caughtShenErr.value.v, 42);
+  console.log('  PASS Layer 2 try_table catch, cross-frame unwind & memoized overflow catch');
 
   console.log(`\nALL PHASE 1 SMOKE & SOUNDNESS TESTS PASSED in ${(performance.now() - tStart).toFixed(0)}ms!`);
 }

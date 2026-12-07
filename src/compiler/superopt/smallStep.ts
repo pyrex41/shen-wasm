@@ -24,6 +24,12 @@ export type SmallStepOutcome =
   | { status: 'trap'; reason: string; steps: number }
   | { status: 'out_of_fuel'; steps: number };
 
+interface TryTableCatch {
+  kind: 'catch' | 'catch_ref' | 'catch_all' | 'catch_all_ref';
+  tag?: string;
+  depth: number;
+}
+
 interface ParsedInstr {
   op: string;
   arg?: string;
@@ -31,6 +37,7 @@ interface ParsedInstr {
   argBigInt?: bigint;
   label?: string;
   arity?: number; // block/loop/if/try_table result arity (0 or 1)
+  catches?: TryTableCatch[]; // for 'try_table'
   elsePc?: number; // for 'if'
   endPc?: number;  // for 'block' | 'loop' | 'if' | 'try_table'
   startPc?: number; // for 'end' or 'loop'
@@ -197,12 +204,44 @@ export function parseWatFunctionForSmallStep(fullWat: string): ParsedSmallStepFu
     const op = sp === -1 ? line : line.slice(0, sp);
     const rest = sp === -1 ? '' : line.slice(sp + 1).trim();
 
+    const resolveLabelDepth = (target: string): number | null => {
+      if (/^\d+$/.test(target)) return Number(target);
+      for (let k = cfStack.length - 1; k >= 0; k--) {
+        if (cfStack[k].label === target) {
+          return cfStack.length - 1 - k;
+        }
+      }
+      return null;
+    };
+
     if (op === 'block' || op === 'loop' || op === 'if' || op === 'try_table') {
       const lblMatch = rest.match(/^(\$[^\s()]+)/);
       const label = lblMatch ? lblMatch[1] : undefined;
       const arity = /\(\s*result\s+(?:i32|i64|eqref)\s*\)/.test(rest) ? 1 : 0;
+      let catches: TryTableCatch[] | undefined;
+      if (op === 'try_table') {
+        // Wasm 3.0: catch target depths resolve against the ENCLOSING cfStack (before pushing try_table)
+        catches = [];
+        const catchRe = /\(\s*(catch_all_ref|catch_all|catch_ref|catch)\s+([^()]+)\)/g;
+        let cm: RegExpExecArray | null;
+        while ((cm = catchRe.exec(rest)) !== null) {
+          const kind = cm[1] as TryTableCatch['kind'];
+          const toks = cm[2].trim().split(/\s+/);
+          if (kind === 'catch_all' || kind === 'catch_all_ref') {
+            if (toks.length !== 1) return null;
+            const depth = resolveLabelDepth(toks[0]);
+            if (depth === null) return null;
+            catches.push({ kind, depth });
+          } else {
+            if (toks.length !== 2) return null;
+            const depth = resolveLabelDepth(toks[1]);
+            if (depth === null) return null;
+            catches.push({ kind, tag: toks[0], depth });
+          }
+        }
+      }
       const startPc = instrs.length;
-      instrs.push({ op, label, arity, startPc });
+      instrs.push({ op, label, arity, catches, startPc });
       cfStack.push({ op, startPc, label });
       continue;
     }
@@ -272,7 +311,7 @@ export function parseWatFunctionForSmallStep(fullWat: string): ParsedSmallStepFu
       continue;
     }
 
-    if (op === 'global.get' || op === 'call' || op === 'return_call' || op === 'throw') {
+    if (op === 'global.get' || op === 'global.set' || op === 'call' || op === 'return_call' || op === 'throw') {
       instrs.push({ op, arg: rest });
       continue;
     }
@@ -347,6 +386,16 @@ interface LabelEntry {
   stackHeight: number;
   targetPc: number; // jump pc on branch (startPc + 1 for loop, endPc + 1 for block/if/try_table)
   endPc: number;
+  catches?: TryTableCatch[];
+}
+
+function programHasSideEffects(program: SmallStepProgram): boolean {
+  for (const fn of program.funcs.values()) {
+    for (const ins of fn.instrs) {
+      if (ins.op === 'global.set') return true;
+    }
+  }
+  return false;
 }
 
 interface CallFrame {
@@ -392,8 +441,8 @@ export function runSmallStepWasm(
   options?: { maxSteps?: number; memoize?: boolean; memoCache?: Map<string, SmallStepOutcome> }
 ): SmallStepOutcome {
   const maxSteps = options?.maxSteps ?? 40_000;
-  const memoize = options?.memoize ?? false;
-  const memoCache = options?.memoCache ?? (memoize ? new Map<string, SmallStepOutcome>() : undefined);
+  const memoize = Boolean(options?.memoize) && !programHasSideEffects(program);
+  const memoCache = memoize ? (options?.memoCache ?? new Map<string, SmallStepOutcome>()) : undefined;
 
   const entryFn = program.funcs.get(entryWatName);
   if (!entryFn) {
@@ -442,6 +491,49 @@ export function runSmallStepWasm(
       frame.labels.length = targetIdx;
       frame.pc = lbl.targetPc;
     }
+  };
+
+  /**
+   * Unwind callStack & labels to the innermost enclosing `try_table` matching `tag`.
+   * Returns `null` if caught (control transferred to catch target), or a terminal
+   * `SmallStepOutcome` if the exception escapes the entire call stack uncaught.
+   */
+  const dispatchThrow = (tag: string, payload?: WasmSmallVal): SmallStepOutcome | null => {
+    for (let fi = callStack.length - 1; fi >= 0; fi--) {
+      const f = callStack[fi];
+      for (let li = f.labels.length - 1; li >= 0; li--) {
+        const lbl = f.labels[li];
+        if (lbl.kind !== 'try_table' || !lbl.catches || lbl.catches.length === 0) continue;
+        for (const c of lbl.catches) {
+          const matches =
+            c.kind === 'catch_all' ||
+            c.kind === 'catch_all_ref' ||
+            c.tag === tag;
+          if (!matches) continue;
+
+          // Unwind to this frame and pop try_table + any inner labels
+          callStack.length = fi + 1;
+          f.labels.length = li;
+          f.stack.length = lbl.stackHeight;
+          if ((c.kind === 'catch' || c.kind === 'catch_ref') && payload !== undefined) {
+            f.stack.push(payload);
+          }
+          doBranch(f, c.depth);
+          return null;
+        }
+      }
+    }
+
+    // Uncaught exception escapes top-level call
+    if (tag === '$i31_overflow') {
+      if (memoCache) {
+        for (const f of callStack) {
+          if (f.memoKey) memoCache.set(f.memoKey, { status: 'overflow', steps: 1 });
+        }
+      }
+      return { status: 'overflow', steps };
+    }
+    return { status: 'trap', reason: `throw ${tag}`, steps };
   };
 
   try {
@@ -521,6 +613,7 @@ export function runSmallStepWasm(
             stackHeight: st.length,
             targetPc: ins.endPc! + 1,
             endPc: ins.endPc!,
+            catches: ins.catches,
           });
           frame.pc++;
           break;
@@ -601,9 +694,9 @@ export function runSmallStepWasm(
           if (memoCache && memoCache.has(cKey)) {
             const cached = memoCache.get(cKey)!;
             if (cached.status === 'overflow') {
-              // Propagate overflow upward and memoize caller frames too
-              if (memoCache && frame.memoKey) memoCache.set(frame.memoKey, { status: 'overflow', steps: 1 });
-              return { status: 'overflow', steps };
+              const uncaught = dispatchThrow('$i31_overflow');
+              if (uncaught) return uncaught;
+              break;
             }
             if (cached.status === 'ok') {
               if (ins.op === 'return_call') {
@@ -632,15 +725,12 @@ export function runSmallStepWasm(
         }
 
         case 'throw': {
-          if (ins.arg === '$i31_overflow') {
-            if (memoCache) {
-              for (const f of callStack) {
-                if (f.memoKey) memoCache.set(f.memoKey, { status: 'overflow', steps: 1 });
-              }
-            }
-            return { status: 'overflow', steps };
-          }
-          return { status: 'trap', reason: `throw ${ins.arg}`, steps };
+          const tag = ins.arg!;
+          // `$shen_err` carries 1 eqref payload; `$i31_overflow` carries 0 params
+          const payload = tag === '$shen_err' ? (st.pop() ?? { kind: 'eqref', v: '$shen_err' }) : undefined;
+          const uncaught = dispatchThrow(tag, payload);
+          if (uncaught) return uncaught;
+          break;
         }
 
         // i32 comparisons

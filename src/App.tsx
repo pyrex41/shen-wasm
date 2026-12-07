@@ -101,12 +101,12 @@ export default function App() {
     runCompileAndExecute(code, optLevel, deepCalls);
   }
 
-  const navItems: Array<{ id: AppTab; label: string }> = [
+  const navItems: Array<{ id: AppTab; label: string; tag?: string }> = [
     { id: 'compiler', label: 'Compiler' },
     { id: 'repl', label: 'Shen REPL' },
     { id: 'kernel', label: 'Kernel 43.7' },
     { id: 'benchmarks', label: 'Benchmarks' },
-    { id: 'superopt', label: 'Superopt' },
+    { id: 'superopt', label: 'Superopt', tag: 'Exp' },
     { id: 'architecture', label: 'Architecture' },
   ];
 
@@ -138,6 +138,11 @@ export default function App() {
                   }`}
                 >
                   {item.label}
+                  {item.tag && (
+                    <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                      {item.tag}
+                    </span>
+                  )}
                   {active && (
                     <span
                       aria-hidden="true"

@@ -1,6 +1,6 @@
 # shen-wasm
 
-A direct **KLambda and Shen 43.7 → WebAssembly 3.0 GC** compiler, self-hosted in Shen 43.7 with a byte-for-byte fixed-point bootstrap, an interactive browser workbench and live Shen 43.7 REPL, and a formally gated **Wasm Superoptimizer** backed by small-step operational semantics, native differential testing, and **Racket + Rosette (Z3 SMT)**.
+A direct **KLambda and Shen 43.7 → WebAssembly 3.0 GC** compiler, self-hosted in Shen 43.7 with a byte-for-byte fixed-point bootstrap, an interactive browser workbench and live Shen 43.7 REPL, and an **experimental** formally gated **Wasm Superoptimizer** backed by small-step operational semantics, native differential testing, and **Racket + Rosette (Z3 SMT)**.
 
 No C toolchain, no Emscripten, no custom mark-sweep collector: Shen values compile directly to WebAssembly 3.0 GC structs, arrays, and unboxed `i31ref` integers managed by the host engine's garbage collector.
 
@@ -20,9 +20,9 @@ No C toolchain, no Emscripten, no custom mark-sweep collector: Shen values compi
            ┌──────────────────────┼──────────────────────┐
            ▼                      ▼                      ▼
    Browser / Node V8      Standalone Stage-2       Wasm Superoptimizer
-   Live Shen 43.7 REPL    build/shen-stage2.wasm   Post-O2 Rewriting
-   (T*, Prolog, YACC,     (Self-compiled Shen      + 3.5-Layer Verifier
-    live redefinition)     compiler, exact SHA)    (Small-Step + Z3 SMT)
+   Live Shen 43.7 REPL    build/shen-stage2.wasm   (Experimental)
+   (T*, Prolog, YACC,     (Self-compiled Shen      Post-O2 Rewriting +
+    live redefinition)     compiler, exact SHA)    Small-Step / Z3 SMT
 ```
 
 ---
@@ -31,7 +31,7 @@ No C toolchain, no Emscripten, no custom mark-sweep collector: Shen values compi
 
 - **Full Shen 43.7 on WasmGC 3.0**: Compiles and boots all 15 official Shen 43.7 `.kl` kernel files + `init.kl`, passing Prolog unification/backtracking (`einsteins-riddle.shen`), Shen-YACC (`defcc`), the T\* sequent-calculus type checker (`(tc +)`), live kernel redefinition via mutable function cells, and 20,000+ deep non-tail recursion via Fuel + `$UNWIND` continuation spilling.
 - **Self-Hosted Fixed-Point Bootstrap**: The entire Nanopass compiler is also implemented in pure Shen 43.7 (`compiler-shen/*.shen`). Stage 1 compiles itself into Stage 2 with an identical byte-for-byte `.wasm` image (`sha256(stage1) === sha256(stage2)`).
-- **Wasm Superoptimizer & Equivalence Verifier**: Rewrites hot `O2`-compiled unboxed `i32` Wasm functions directly—either via a **Gemini CEGIS loop**, **offline Racket + Rosette (Z3 SMT) synthesis**, or **manual Wasm editing**—and gates every candidate before benchmarking live speedups.
+- **Wasm Superoptimizer & Equivalence Verifier *(Experimental)***: Rewrites hot `O2`-compiled unboxed `i32` Wasm functions directly—either via a **Gemini CEGIS loop**, **offline Racket + Rosette (Z3 SMT) synthesis**, or **manual Wasm editing**—and gates every candidate before benchmarking live speedups.
 - **Zero-Throw `trap-error` & Native Wasm 3.0 Features**: Uses `i31ref` unboxed integers with exact IEEE-754 `-0.0`/`NaN` preservation, immutable `$Cons` cells, `return_call`/`return_call_ref` proper tail calls, `try_table`/`throw` exceptions, and null-sentinel fast paths for `hd`/`tl`/`<-address`/`value`/`string->n`.
 
 ---
@@ -57,7 +57,7 @@ Open `http://localhost:3000` to access the six interactive views:
 2. **Shen 43.7 REPL** — full interactive Shen 43.7 environment compiled AOT to WasmGC with Prolog, Shen-YACC, T\* type checking, and live redefinition.
 3. **Kernel Explorer** — inspect and compile individual official Shen 43.7 `.kl` kernel files.
 4. **Benchmark Suite** — side-by-side `O0` vs. `O2` native WasmGC execution timings.
-5. **Superoptimizer** — post-`O2` per-function Wasm rewriting, formal equivalence verification, and live speedup benchmarking.
+5. **Superoptimizer *(Experimental)*** — post-`O2` per-function Wasm rewriting, formal equivalence verification, and live speedup benchmarking.
 6. **Architecture** — interactive breakdown of the Nanopass passes and WasmGC memory layout.
 
 ### Environment Variables
@@ -73,7 +73,9 @@ Copy `.env.example` to `.env` if running locally (all variables are server-side 
 
 ---
 
-## The Wasm Superoptimizer
+## The Wasm Superoptimizer *(Experimental)*
+
+> **Experimental:** The Wasm Superoptimizer is an experimental feature targeting standalone unboxed `i32`-worker hot paths. Synthesis sketches, proof coverage, and APIs are actively evolving.
 
 ### The Core Idea
 
@@ -136,7 +138,7 @@ npm run build            # Production Vite bundle build
 | [`docs/guide.md`](docs/guide.md) | Installation, Nix dev shell, environment variables, UI tabs, npm scripts, and troubleshooting |
 | [`docs/design.md`](docs/design.md) | 9-stage Nanopass IR pipeline, WasmGC 3.0 value tagging, IEEE-754 `-0.0`/`NaN`, zero-throw `trap-error`, Fuel + `$UNWIND`, and mutable function cells |
 | [`docs/bootstrap.md`](docs/bootstrap.md) | Self-hosted Shen 43.7 compiler (`compiler-shen/*.shen`), `"shen-wasm-meta"` standalone ABI, 3-stage fixed-point bootstrap, and Stage-2 certification |
-| [`docs/superopt.md`](docs/superopt.md) | Wasm Superoptimizer architecture, CEGIS loop, all UI modes & proof badges, Racket + Rosette Z3 SMT engine, CLI flags, and server API |
+| [`docs/superopt.md`](docs/superopt.md) | Experimental Wasm Superoptimizer architecture, CEGIS loop, all UI modes & proof badges, Racket + Rosette Z3 SMT engine, CLI flags, and server API |
 
 ---
 

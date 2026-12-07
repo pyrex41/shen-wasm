@@ -12,6 +12,7 @@
          bv64
          eval-wasm-func
          eval-wasm-body
+         eval-wasm-func-1step
          outcome-equal?
          i32-clz-bv
          i32-ctz-bv
@@ -434,3 +435,206 @@
       (default-local-val (cdr l))))
   (define init-locals (append args init-extra))
   (eval-wasm-body (wasm-func-body fn) init-locals (wasm-func-result-type fn) env-fns fuel))
+
+;; ============================================================================
+;; Sound 1-Step Symbolic Unfolder (for Proving `orig` Satisfies Recurrences)
+;; ============================================================================
+;; Symbolically executes EXACTLY ONE step of `fn` over arbitrary symbolic inputs:
+;;   - Returns (outcome 'ok val) / (outcome 'overflow #f) / (outcome 'trap #f)
+;;     when the step finishes without recursing or looping.
+;;   - Returns (outcome 'step-call (cons target call-args)) on a tail `return_call`
+;;     (or `call` in tail position).
+;;   - Returns (outcome 'step-loop next-param-args) on a back-edge `(br 0)` of a
+;;     single top-level loop in tail position.
+;;   - Returns (outcome 'unsupported #f) on any non-tail call, nested loop, or
+;;     loop followed by extra instructions, ensuring soundness (never falsely
+;;     certifies an arbitrary complex control-flow graph).
+
+(struct ctl-step-call (target args) #:transparent)
+(struct ctl-step-loop (next-args) #:transparent)
+
+(define (take-first-n lst n)
+  (if (= n 0)
+      '()
+      (cons (car lst) (take-first-n (cdr lst) (- n 1)))))
+
+(define (eval-seq-1step instrs stack locals env-fns label-arities n-params tail-pos? in-loop?)
+  (cond
+    [(null? instrs) (ctl-ok stack locals 1)]
+    [else
+     (define last? (null? (cdr instrs)))
+     (define ins-tail? (and tail-pos? last?))
+     (define res (eval-instr-1step (car instrs) stack locals env-fns label-arities n-params ins-tail? in-loop?))
+     (cond
+       [(ctl-ok? res)
+        (eval-seq-1step (cdr instrs) (ctl-ok-stack res) (ctl-ok-locals res) env-fns label-arities n-params tail-pos? in-loop?)]
+       [else res])]))
+
+(define (eval-instr-1step ins stack locals env-fns label-arities n-params tail-pos? in-loop?)
+  (cond
+    [(ins-const? ins)
+     (define v (if (eq? (ins-const-type ins) 'i64)
+                   (bv64 (ins-const-val ins))
+                   (bv32 (ins-const-val ins))))
+     (ctl-ok (cons v stack) locals 1)]
+
+    [(ins-local? ins)
+     (define op (ins-local-op ins))
+     (define idx (ins-local-idx ins))
+     (cond
+       [(eq? op 'get) (ctl-ok (cons (list-get-idx locals idx) stack) locals 1)]
+       [(eq? op 'set) (ctl-ok (cdr stack) (list-set-idx locals idx (car stack)) 1)]
+       [else          (ctl-ok stack (list-set-idx locals idx (car stack)) 1)])]
+
+    [(ins-global-get? ins)
+     (ctl-ok (cons (ins-global-get-name ins) stack) locals 1)]
+
+    [(ins-unop? ins)
+     (ctl-ok (cons (eval-unop (ins-unop-op ins) (car stack)) (cdr stack)) locals 1)]
+
+    [(ins-binop? ins)
+     (define b (car stack))
+     (define a (car (cdr stack)))
+     (define r (eval-binop (ins-binop-op ins) a b))
+     (if (eq? (car r) 'trap)
+         (ctl-exn 'trap 1)
+         (ctl-ok (cons (cdr r) (cdr (cdr stack))) locals 1))]
+
+    [(ins-simple? ins)
+     (define op (ins-simple-op ins))
+     (cond
+       [(eq? op 'nop) (ctl-ok stack locals 1)]
+       [(eq? op 'unreachable) (ctl-exn 'trap 1)]
+       [(eq? op 'drop) (ctl-ok (cdr stack) locals 1)]
+       [(eq? op 'select)
+        (define c (car stack))
+        (define v2 (car (cdr stack)))
+        (define v1 (car (cdr (cdr stack))))
+        (ctl-ok (cons (if (i32->bool c) v1 v2) (cdr (cdr (cdr stack)))) locals 1)]
+       [(eq? op 'return)
+        (ctl-ret (if (pair? stack) (car stack) #f) locals 1)]
+       [else (ctl-exn 'unsupported 1)])]
+
+    [(ins-throw? ins)
+     (define tag (ins-throw-tag ins))
+     (cond
+       [(eq? tag '$i31_overflow) (ctl-exn 'overflow 1)]
+       [(eq? tag '$shen_err) (ctl-exn 'shen-err 1)]
+       [else (ctl-exn 'trap 1)])]
+
+    [(ins-br? ins)
+     (define depth (ins-br-depth ins))
+     (define do-branch? (if (eq? (ins-br-op ins) 'br) #t (i32->bool (car stack))))
+     (define rem-stack (if (eq? (ins-br-op ins) 'br) stack (cdr stack)))
+     (if do-branch?
+         (let ([arity (if (< depth (length label-arities))
+                          (list-get-idx label-arities depth)
+                          1)])
+           (ctl-br depth (if (= arity 1) (car rem-stack) #f) locals 1))
+         (ctl-ok rem-stack locals 1))]
+
+    [(ins-block? ins)
+     (define rty (ins-block-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define res (eval-seq-1step (ins-block-body ins) stack locals env-fns (cons arity label-arities) n-params tail-pos? in-loop?))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) stack) stack)
+                    (ctl-br-locals res)
+                    1)
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+       [else res])]
+
+    [(ins-loop? ins)
+     ;; Only unfold a single top-level loop in tail position (no nested loops or trailing work)
+     (if (or in-loop? (not tail-pos?))
+         (ctl-exn 'unsupported 1)
+         (let ([res (eval-seq-1step (ins-loop-body ins) stack locals env-fns (cons 0 label-arities) n-params #t #t)])
+           (cond
+             [(ctl-ok? res) res]
+             [(ctl-br? res)
+              (if (= (ctl-br-depth res) 0)
+                  (ctl-step-loop (take-first-n (ctl-br-locals res) n-params))
+                  (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+             [else res])))]
+
+    [(ins-if? ins)
+     (define cond-val (car stack))
+     (define rem-stack (cdr stack))
+     (define rty (ins-if-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define next-arities (cons arity label-arities))
+     (define res
+       (if (i32->bool cond-val)
+           (eval-seq-1step (ins-if-then-body ins) rem-stack locals env-fns next-arities n-params tail-pos? in-loop?)
+           (eval-seq-1step (ins-if-else-body ins) rem-stack locals env-fns next-arities n-params tail-pos? in-loop?)))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) rem-stack) rem-stack)
+                    (ctl-br-locals res)
+                    1)
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+       [else res])]
+
+    [(ins-try-table? ins)
+     (define rty (ins-try-table-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define res (eval-seq-1step (ins-try-table-body ins) stack locals env-fns (cons arity label-arities) n-params tail-pos? in-loop?))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) stack) stack)
+                    (ctl-br-locals res)
+                    1)
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+       [(and (ctl-exn? res) (eq? (ctl-exn-kind res) 'shen-err))
+        (let find-catch ([cs (ins-try-table-catches ins)])
+          (cond
+            [(null? cs) res]
+            [(or (eq? (caar cs) '$shen_err) (eq? (caar cs) 'catch_all))
+             (ctl-br (cdar cs) '$g_nil locals 1)]
+            [else (find-catch (cdr cs))]))]
+       [else res])]
+
+    [(ins-call? ins)
+     (define target (ins-call-target ins))
+     (define callee (hash-ref env-fns target #f))
+     (cond
+       [(not callee) (ctl-exn 'unsupported 1)]
+       [(or (ins-call-tail? ins) tail-pos?)
+        (define n-cparams (length (wasm-func-params callee)))
+        (define popped (pop-n stack n-cparams))
+        (ctl-step-call target (car popped))]
+       [else (ctl-exn 'unsupported 1)])]
+
+    [else (ctl-exn 'unsupported 1)]))
+
+(define (eval-wasm-func-1step fn env-fns args)
+  (define n-params (length (wasm-func-params fn)))
+  (define init-extra
+    (for/list ([l (in-list (wasm-func-locals fn))])
+      (default-local-val (cdr l))))
+  (define init-locals (append args init-extra))
+  (define arity (if (eq? (wasm-func-result-type fn) 'void) 0 1))
+  (define res (eval-seq-1step (wasm-func-body fn) '() init-locals env-fns (list arity) n-params #t #f))
+  (cond
+    [(ctl-ok? res)
+     (outcome 'ok (if (pair? (ctl-ok-stack res)) (car (ctl-ok-stack res)) #f))]
+    [(ctl-ret? res)
+     (outcome 'ok (ctl-ret-val res))]
+    [(ctl-br? res)
+     (if (= (ctl-br-depth res) 0)
+         (outcome 'ok (ctl-br-val res))
+         (outcome 'trap #f))]
+    [(ctl-step-call? res)
+     (outcome 'step-call (cons (ctl-step-call-target res) (ctl-step-call-args res)))]
+    [(ctl-step-loop? res)
+     (outcome 'step-loop (ctl-step-loop-next-args res))]
+    [(ctl-exn? res)
+     (outcome (ctl-exn-kind res) #f)]
+    [else (outcome 'unsupported #f)]))

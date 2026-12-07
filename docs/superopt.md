@@ -1,4 +1,6 @@
-# Wasm Superoptimizer & Equivalence Verifier
+# Wasm Superoptimizer & Equivalence Verifier *(Experimental)*
+
+> **Experimental:** The Wasm Superoptimizer is an experimental subsystem targeting standalone unboxed `i32`-worker hot paths. Its synthesis sketches, formal proof coverage, and CLI/HTTP interfaces are under active development.
 
 The **Wasm Superoptimizer** (`src/compiler/superopt/` + `tools/rosette-superopt/`) optimizes individual `O2`-compiled WebAssembly functions directly at the bytecode level, gating every candidate rewrite through a multi-layer equivalence verifier before benchmarking live speedups.
 
@@ -91,9 +93,9 @@ The verifier distinguishes explicitly between what was mathematically proved by 
 
 | Badge | Meaning |
 | :--- | :--- |
-| **Z3 SMT Proved (Total over `[-2^30, 2^30 - 1]`)** | Z3 returned `unsat` over the **entire** signed 31-bit `i31ref` domain (`2^31` inputs for unary functions, `2^62` pairs for 2-arg accumulators), either directly on straight-line bitvector code or via sound inductive/closed-form verification. |
-| **Z3 SMT Verified (Bounded `[lo, hi]`)** | Z3 returned `unsat` over an explicitly reported bounded interval `[lo, hi]` (for general recursive/looping rewrites such as `fib` without a single-step inductive template), complemented by Layer 2 memoized small-step execution and Layer 3 native testing through overflow boundaries. |
-| **Differential + Small-Step Checked** | Verified by `WebAssembly.validate()`, Layer 2 small-step operational semantics, and Layer 3 native differential + overflow-boundary testing (shown when Racket/Rosette is not installed on the server). |
+| **Z3 SMT Proved (Total over `[-2^30, 2^30 - 1]`)** | Z3 returned `unsat` over the **entire** signed 31-bit `i31ref` domain (`2^31` inputs for unary functions, `2^62` pairs for 2-arg accumulators), either directly on straight-line bitvector code or by symbolically unfolding one step of `orig` in Z3 to prove it satisfies the exact recurrence over all `i31` inputs before proving `opt` against it. |
+| **Z3 SMT Verified (Bounded `[lo, hi]`)** | Z3 returned `unsat` over an explicitly reported bounded interval `[lo, hi]` with **both** `orig` and `opt` strictly terminating within fuel (if fuel is exhausted, the verifier returns `status: "unknown"`, `proofKind: "fuel-exceeded"`, never `unsat`), complemented by Layer 2 memoized small-step execution and Layer 3 native testing through overflow boundaries. |
+| **Differential + Small-Step Checked** | Verified by `WebAssembly.validate()`, Layer 2 small-step operational semantics (including `try_table` catch-clause unwinding), and Layer 3 native differential + overflow-boundary testing (shown when Racket/Rosette is not installed on the server). |
 
 ---
 

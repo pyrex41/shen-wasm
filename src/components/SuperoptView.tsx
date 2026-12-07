@@ -310,20 +310,23 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
       <div className="flex flex-wrap items-end justify-between gap-6 border-b border-slate-200 pb-5">
         <div className="space-y-1.5 max-w-2xl">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <span className="font-semibold uppercase tracking-wide text-amber-700">Experimental</span>
+            <span aria-hidden="true">·</span>
             <span>Direct WebAssembly 3.0 superoptimization</span>
             <span aria-hidden="true">·</span>
             <span>CEGIS repair loop (up to 3 rounds)</span>
             <span aria-hidden="true">·</span>
-            <span>Small-step semantics + differential oracle + Lean 4 sketch</span>
+            <span>Small-step semantics + Z3 SMT + differential oracle</span>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
             Wasm Superoptimizer &amp; Equivalence Verifier
           </h1>
           <p className="text-sm text-slate-600">
-            Rewrites hot <code className="font-mono">O2</code>-compiled WebAssembly functions directly for a single
-            program, gating every candidate through <code className="font-mono">WebAssembly.validate()</code>, a
-            fuel-bounded &amp; memoized small-step Wasm interpreter, and native differential + 31-bit overflow testing
-            before benchmarking live speedups.
+            Experimental post-<code className="font-mono">O2</code> optimizer for standalone unboxed{' '}
+            <code className="font-mono">i32</code>-worker functions. Gates every candidate through{' '}
+            <code className="font-mono">WebAssembly.validate()</code>, a fuel-bounded small-step Wasm interpreter,
+            optional Z3 SMT verification, and native differential + 31-bit overflow testing before benchmarking live
+            speedups.
           </p>
         </div>
 

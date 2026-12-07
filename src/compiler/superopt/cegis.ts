@@ -105,8 +105,8 @@ export interface SuperoptProposal {
 
 export interface SmtVerificationResult {
   verified: boolean;
-  status: 'unsat' | 'sat' | 'unavailable' | 'error';
-  proofKind: 'total' | 'bounded' | 'counterexample' | 'unavailable';
+  status: 'unsat' | 'sat' | 'unknown' | 'unavailable' | 'error';
+  proofKind: 'total' | 'bounded' | 'counterexample' | 'fuel-exceeded' | 'unavailable';
   domain?: string;
   boundLo?: number;
   boundHi?: number;
@@ -253,9 +253,19 @@ async function callSmtVerify(
     }
     return {
       verified: Boolean(data.verified),
-      status: data.status === 'unsat' ? 'unsat' : data.status === 'sat' ? 'sat' : 'error',
+      status:
+        data.status === 'unsat'
+          ? 'unsat'
+          : data.status === 'sat'
+            ? 'sat'
+            : data.status === 'unknown'
+              ? 'unknown'
+              : 'error',
       proofKind:
-        data.proofKind === 'total' || data.proofKind === 'bounded' || data.proofKind === 'counterexample'
+        data.proofKind === 'total' ||
+        data.proofKind === 'bounded' ||
+        data.proofKind === 'counterexample' ||
+        data.proofKind === 'fuel-exceeded'
           ? data.proofKind
           : 'unavailable',
       domain: typeof data.domain === 'string' ? data.domain : undefined,
@@ -768,9 +778,19 @@ export async function runRosetteSmtSuperopt(params: {
   const smtVerification: SmtVerificationResult | undefined = smtRaw
     ? {
         verified: Boolean(smtRaw.verified),
-        status: smtRaw.status === 'unsat' ? 'unsat' : smtRaw.status === 'sat' ? 'sat' : 'error',
+        status:
+          smtRaw.status === 'unsat'
+            ? 'unsat'
+            : smtRaw.status === 'sat'
+              ? 'sat'
+              : smtRaw.status === 'unknown'
+                ? 'unknown'
+                : 'error',
         proofKind:
-          smtRaw.proofKind === 'total' || smtRaw.proofKind === 'bounded' || smtRaw.proofKind === 'counterexample'
+          smtRaw.proofKind === 'total' ||
+          smtRaw.proofKind === 'bounded' ||
+          smtRaw.proofKind === 'counterexample' ||
+          smtRaw.proofKind === 'fuel-exceeded'
             ? smtRaw.proofKind
             : 'unavailable',
         domain: typeof smtRaw.domain === 'string' ? smtRaw.domain : undefined,

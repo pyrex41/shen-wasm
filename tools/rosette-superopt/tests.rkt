@@ -339,13 +339,202 @@ WAT
      (check-true (hash-ref (hash-ref syn 'verification) 'verified))
      (check-equal? (hash-ref (hash-ref syn 'verification) 'proofKind) "total"))
 
-   (test-case "Offline Rosette synthesizes iterative fib loop with honest bounded Z3 proof"
-     (define fib-orig (parse-wat-function FIB-REC-WAT))
-     (define syn (synthesize-wasm-smt fib-orig #:sketch "auto"))
-     (check-true (hash-ref syn 'ok))
-     (define ver (hash-ref syn 'verification))
-     (check-true (hash-ref ver 'verified))
-     (check-equal? (hash-ref ver 'proofKind) "bounded"))))
+    (test-case "Offline Rosette synthesizes iterative fib loop with honest bounded Z3 proof"
+      (define fib-orig (parse-wat-function FIB-REC-WAT))
+      (define syn (synthesize-wasm-smt fib-orig #:sketch "auto"))
+      (check-true (hash-ref syn 'ok))
+      (define ver (hash-ref syn 'verification))
+      (check-true (hash-ref ver 'verified))
+      (check-equal? (hash-ref ver 'proofKind) "bounded"))
+
+    (test-case "Soundness: deceptive even? (breaks at N=10) is refused total proof and caught by Z3"
+      (define deceptive-wat #<<WAT
+(func $even_3f_i32 (param $N_1 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_1
+  i32.const 10
+  i32.eq
+  if
+    global.get $g_false
+    return
+  end
+  local.get $N_1
+  i32.eqz
+  if (result eqref)
+    global.get $g_true
+  else
+    local.get $N_1
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $odd_3f_i32
+  end
+)
+(func $odd_3f_i32 (param $N_2 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_2
+  i32.eqz
+  if (result eqref)
+    global.get $g_false
+  else
+    local.get $N_2
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $even_3f_i32
+  end
+)
+WAT
+      )
+      (define fns (parse-wat-module deceptive-wat))
+      (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+      (define even-bad (car fns))
+      (check-false (detect-inductive-spec even-bad env))
+      (define even-opt (parse-wat-function EVEN-OPT-VALID-WAT))
+      (define res (verify-wasm-equivalence-smt even-bad even-opt #:env-fns env #:bound-lo 0 #:bound-hi 12 #:fuel 20))
+      (check-false (hash-ref res 'verified))
+      (check-equal? (hash-ref res 'status) "sat")
+      (check-equal? (car (hash-ref (hash-ref res 'counterexample) 'inputs)) 10))
+
+    (test-case "Soundness: deceptive mutual callee odd? (breaks at N=10) is refused total proof"
+      (define deceptive-callee-wat #<<WAT
+(func $even_3f_i32 (param $N_1 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_1
+  i32.eqz
+  if (result eqref)
+    global.get $g_true
+  else
+    local.get $N_1
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $odd_3f_i32
+  end
+)
+(func $odd_3f_i32 (param $N_2 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_2
+  i32.const 10
+  i32.eq
+  if
+    global.get $g_true
+    return
+  end
+  local.get $N_2
+  i32.eqz
+  if (result eqref)
+    global.get $g_false
+  else
+    local.get $N_2
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $even_3f_i32
+  end
+)
+WAT
+      )
+      (define fns (parse-wat-module deceptive-callee-wat))
+      (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+      (check-false (detect-inductive-spec (car fns) env)))
+
+    (test-case "Soundness: deceptive sum-to (breaks at N=10) is refused total proof"
+      (define deceptive-sum-wat #<<WAT
+(func $sum_2d_to_i32 (param $N i32) (param $Acc i32) (result i32)
+  (local $ov i32)
+  loop (result i32)
+    local.get $N
+    i32.const 10
+    i32.eq
+    if
+      i32.const 999
+      return
+    end
+    local.get $N
+    i32.const 1
+    i32.lt_s
+    if (result i32)
+      local.get $Acc
+    else
+      local.get $Acc
+      local.get $N
+      i32.add
+      local.tee $ov
+      i32.const 1
+      i32.shl
+      i32.const 1
+      i32.shr_s
+      local.get $ov
+      i32.ne
+      if
+        throw $i31_overflow
+      end
+      local.get $ov
+      local.set $Acc
+      local.get $N
+      i32.const 1
+      i32.sub
+      local.set $N
+      br 1
+    end
+  end
+)
+WAT
+      )
+      (define bad-sum (parse-wat-function deceptive-sum-wat))
+      (define env (hash (wasm-func-name bad-sum) bad-sum))
+      (check-false (detect-inductive-spec bad-sum env)))
+
+    (test-case "Soundness: bounded verification returns unknown/fuel-exceeded (never unsat) when fuel runs out"
+      (define fns (parse-wat-module EVEN-ODD-WAT))
+      (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+      (define even-orig (car fns))
+      (define even-opt (parse-wat-function EVEN-OPT-VALID-WAT))
+      (define res (verify-wasm-equivalence-smt even-orig even-opt #:env-fns env #:bound-lo -2 #:bound-hi 2 #:fuel 4))
+      (check-false (hash-ref res 'verified))
+      (check-equal? (hash-ref res 'status) "unknown")
+      (check-equal? (hash-ref res 'proofKind) "fuel-exceeded"))))
 
 (define failures (run-tests rosette-superopt-tests))
 (when (> failures 0)
