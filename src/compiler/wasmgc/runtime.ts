@@ -82,7 +82,22 @@ function getWasmExceptionCtor(): WasmExceptionConstructor | null {
   return typeof WA.Exception === 'function' ? WA.Exception : null;
 }
 
-export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<WasmGCInstance> {
+export interface HostIoAdapter {
+  open: (filePath: string, mode: 'in' | 'out') => unknown;
+  close: (handle: unknown) => void;
+  readByte: (handle: unknown) => number;
+  writeByte: (handle: unknown, byte: number) => void;
+  writeString?: (handle: unknown, text: string) => void;
+}
+
+export interface WasmGCHostOptions {
+  hostIo?: HostIoAdapter;
+}
+
+export async function instantiateWasmGC(
+  artifact: L8_WasmGCArtifact,
+  options?: WasmGCHostOptions
+): Promise<WasmGCInstance> {
   if (!artifact.valid) {
     throw new Error(`Cannot instantiate invalid WasmGC binary: ${artifact.validationError}`);
   }
@@ -215,8 +230,85 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
     const tag = exp.$tag(v);
     if (tag === 6) return exp.$get_str(v);
     if (tag === 5) return symNameById[exp.$get_sym_id(v)] ?? '';
-    if (tag >= 7) raiseShenError('str: cannot convert non-atom to string');
+    if (tag === 4 && Object.is(exp.$get_float(v), -0)) return '-0';
+    if (tag === 7 || tag === 8 || tag === 9 || tag === 10) {
+      raiseShenError('str: expected an atom');
+    }
     return formatValue(v);
+  }
+
+  const hostIo = options?.hostIo;
+  const streamTable = new Map<string, unknown>();
+  let nextStreamSeq = 1;
+
+  function resolveStreamHandle(v: WasmVal): { key: string; handle: unknown } | null {
+    if (exp.$tag(v) !== 5) return null;
+    const key = symNameById[exp.$get_sym_id(v)];
+    if (!key || !streamTable.has(key)) return null;
+    return { key, handle: streamTable.get(key) };
+  }
+
+  function handleIoOp(op: number, a: WasmVal, b: WasmVal): WasmVal {
+    if (op === 1) {
+      const text = exp.$tag(a) === 6 ? exp.$get_str(a) : formatValue(a);
+      const stream = resolveStreamHandle(b);
+      if (stream && hostIo) {
+        if (hostIo.writeString) {
+          hostIo.writeString(stream.handle, text);
+        } else {
+          for (let i = 0; i < text.length; i++) hostIo.writeByte(stream.handle, text.charCodeAt(i) & 0xff);
+        }
+      } else {
+        stdout.push(text);
+      }
+      return a;
+    }
+    if (op === 2) {
+      const code = Math.trunc(requireNum(a, 'write-byte'));
+      const stream = resolveStreamHandle(b);
+      if (stream && hostIo) {
+        hostIo.writeByte(stream.handle, code & 0xff);
+      } else {
+        stdout.push(String.fromCharCode(code));
+      }
+      return a;
+    }
+    if (op === 3) {
+      const stream = resolveStreamHandle(a);
+      if (stream && hostIo) {
+        return exp.$make_float(hostIo.readByte(stream.handle));
+      }
+      return exp.$make_float(-1);
+    }
+    if (op === 4) {
+      if (!hostIo) raiseShenError('open: file streams are not available in this host');
+      const filePath = requireStr(a, 'open');
+      const dir = getSymName(b);
+      if (dir !== 'in' && dir !== 'out') {
+        raiseShenError(`open: direction must be 'in' or 'out', got ${dir}`);
+      }
+      try {
+        const handle = hostIo.open(filePath, dir);
+        const key = `shen.stream#${nextStreamSeq++}`;
+        streamTable.set(key, handle);
+        return internSymbol(key);
+      } catch (e) {
+        raiseShenError(`open: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (op === 5) {
+      const stream = resolveStreamHandle(a);
+      if (stream && hostIo) {
+        streamTable.delete(stream.key);
+        try {
+          hostIo.close(stream.handle);
+        } catch (e) {
+          raiseShenError(`close: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      return exp.$get_nil();
+    }
+    return exp.$get_nil();
   }
 
   const evalClosures: Array<(arg: WasmVal) => WasmVal> = [];
@@ -548,14 +640,19 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           return exp.$make_float(m === 'unix' ? Date.now() / 1000 : (performance.now() - startMs) / 1000);
         }
         if (op === 'pr' || op === 'write-string') {
-          const text = exp.$tag(evalArgs[0]) === 6 ? exp.$get_str(evalArgs[0]) : formatValue(evalArgs[0]);
-          stdout.push(text);
-          return evalArgs[0];
+          return handleIoOp(1, evalArgs[0], evalArgs[1] ?? exp.$get_nil());
         }
         if (op === 'write-byte') {
-          const code = Math.trunc(requireNum(evalArgs[0], 'write-byte'));
-          stdout.push(String.fromCharCode(code));
-          return evalArgs[0];
+          return handleIoOp(2, evalArgs[0], evalArgs[1] ?? exp.$get_nil());
+        }
+        if (op === 'read-byte') {
+          return handleIoOp(3, evalArgs[0], exp.$get_nil());
+        }
+        if (op === 'open') {
+          return handleIoOp(4, evalArgs[0], evalArgs[1]);
+        }
+        if (op === 'close') {
+          return handleIoOp(5, evalArgs[0], exp.$get_nil());
         }
         raiseShenError(`eval-kl: undefined function ${op}`);
       }
@@ -635,19 +732,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (m === 'unix') return exp.$make_float(Date.now() / 1000);
         return exp.$make_float((performance.now() - startMs) / 1000);
       },
-      io_op: (op: number, a: WasmVal, _b: WasmVal) => {
-        if (op === 1) {
-          const text = exp.$tag(a) === 6 ? exp.$get_str(a) : formatValue(a);
-          stdout.push(text);
-          return a;
-        }
-        if (op === 2) {
-          const code = Math.trunc(requireNum(a, 'write-byte'));
-          stdout.push(String.fromCharCode(code));
-          return a;
-        }
-        return exp.$get_nil();
-      },
+      io_op: (op: number, a: WasmVal, b: WasmVal) => handleIoOp(op, a, b),
       eval_apply: (id: number, arg: WasmVal) => {
         const fn = evalClosures[id];
         if (!fn) raiseShenError('invalid eval-kl closure');

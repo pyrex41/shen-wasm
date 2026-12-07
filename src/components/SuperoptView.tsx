@@ -15,6 +15,8 @@ import {
   type CegisAttemptRecord,
   runCegisSuperopt,
   runManualWasmVerifyAndBenchmark,
+  runRosetteSmtSuperopt,
+  type SmtVerificationResult,
   SUPEROPT_PRESETS,
   type SuperoptSessionResult,
 } from '../compiler/superopt/cegis';
@@ -26,7 +28,39 @@ interface SuperoptViewProps {
   onUploadProgram: (filename: string, code: string) => void;
 }
 
-type ModelMode = '__default__' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite' | '__custom__' | '__skip__';
+type ModelMode =
+  | '__default__'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.1-flash-lite'
+  | '__custom__'
+  | '__rosette__'
+  | '__skip__';
+
+function formatProofBadge(smt?: SmtVerificationResult): { label: string; isTotal: boolean; isBounded: boolean } {
+  if (smt?.verified && smt.proofKind === 'total') {
+    return {
+      label: `Z3 SMT Proved (Total over ${smt.domain ?? '[-2^30, 2^30 - 1]'})`,
+      isTotal: true,
+      isBounded: false,
+    };
+  }
+  if (smt?.verified && smt.proofKind === 'bounded') {
+    const range =
+      typeof smt.boundLo === 'number' && typeof smt.boundHi === 'number'
+        ? `[${smt.boundLo}, ${smt.boundHi}]`
+        : smt.domain ?? 'bounded domain';
+    return {
+      label: `Z3 SMT Verified (Bounded ${range})`,
+      isTotal: false,
+      isBounded: true,
+    };
+  }
+  return {
+    label: 'Differential + Small-Step Checked',
+    isTotal: false,
+    isBounded: false,
+  };
+}
 
 function extractEditableBodyFromWat(originalWat: string): string {
   const lines = originalWat.split('\n');
@@ -43,6 +77,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   const [modelMode, setModelMode] = useState<ModelMode>('__default__');
   const [customModelId, setCustomModelId] = useState<string>('');
   const [serverDefaultModel, setServerDefaultModel] = useState<string>('gemini-4-hydrogen');
+  const [hasRosette, setHasRosette] = useState<boolean>(false);
   const [manualWasmBody, setManualWasmBody] = useState<string>('');
   const [isRunning, setIsRunning] = useState(false);
   const [progressText, setProgressText] = useState<string>('');
@@ -58,8 +93,10 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     let active = true;
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { model?: string } | null) => {
-        if (active && data?.model) setServerDefaultModel(data.model);
+      .then((data: { model?: string; hasRosette?: boolean } | null) => {
+        if (!active || !data) return;
+        if (data.model) setServerDefaultModel(data.model);
+        if (typeof data.hasRosette === 'boolean') setHasRosette(data.hasRosette);
       })
       .catch(() => {});
     return () => {
@@ -129,13 +166,14 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   }, [activeTarget]);
 
   const effectiveModel = useMemo(() => {
-    if (modelMode === '__skip__') return undefined;
+    if (modelMode === '__skip__' || modelMode === '__rosette__') return undefined;
     if (modelMode === '__default__') return undefined;
     if (modelMode === '__custom__') return customModelId.trim() || undefined;
     return modelMode;
   }, [modelMode, customModelId]);
 
   const isSkipAi = modelMode === '__skip__';
+  const isRosetteMode = modelMode === '__rosette__';
 
   function handleSelectProgram(id: string) {
     setSelectedPresetId(id);
@@ -153,13 +191,42 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     setLiveAttempts([]);
     setFatalError(null);
 
+    if (isRosetteMode) {
+      setProgressText('Synthesizing equivalent Wasm via Rosette + Z3 SMT...');
+      try {
+        const result = await runRosetteSmtSuperopt({
+          klambdaSource: activeProgram.source,
+          targetFnName: activeTarget.name,
+          sketch: 'auto',
+          onProgress: (status, attemptsSoFar) => {
+            setProgressText(status);
+            setLiveAttempts(attemptsSoFar);
+          },
+        });
+        setSession(result);
+        setLiveAttempts(result.attempts);
+        if (!result.ok && result.error) setFatalError(result.error);
+      } catch (e) {
+        setFatalError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setIsRunning(false);
+        setProgressText('');
+      }
+      return;
+    }
+
     if (isSkipAi) {
-      setProgressText('Assembling manual Wasm & running 3-layer verifier...');
+      setProgressText(
+        hasRosette
+          ? 'Assembling manual Wasm & running small-step + Z3 SMT + differential verifier...'
+          : 'Assembling manual Wasm & running 3-layer verifier...'
+      );
       try {
         const result = await runManualWasmVerifyAndBenchmark({
           klambdaSource: activeProgram.source,
           targetFnName: activeTarget.name,
           rawBodyText: manualWasmBody,
+          useRosetteSmt: hasRosette,
         });
         setSession(result);
         setLiveAttempts(result.attempts);
@@ -181,6 +248,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         targetFnName: activeTarget.name,
         model: effectiveModel,
         maxAttempts: 3,
+        useRosetteSmt: hasRosette,
         onProgress: (status, attemptsSoFar) => {
           setProgressText(status);
           setLiveAttempts(attemptsSoFar);
@@ -288,12 +356,16 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
           >
             <Play className="w-3.5 h-3.5" />
             {isRunning
-              ? isSkipAi
-                ? 'Verifying Wasm...'
-                : 'Running CEGIS Loop...'
-              : isSkipAi
-                ? 'Verify & Benchmark Manual Wasm'
-                : 'Run Verified Superopt'}
+              ? isRosetteMode
+                ? 'Running Rosette + Z3...'
+                : isSkipAi
+                  ? 'Verifying Wasm...'
+                  : 'Running CEGIS Loop...'
+              : isRosetteMode
+                ? 'Synthesize with Rosette + Z3'
+                : isSkipAi
+                  ? 'Verify & Benchmark Manual Wasm'
+                  : 'Run Verified Superopt'}
           </button>
         </div>
       </div>
@@ -381,6 +453,9 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
             <option value="__default__">Default ({serverDefaultModel})</option>
             <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
             <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+            <option value="__rosette__">
+              Rosette + Z3 (Offline SMT Synthesis){!hasRosette ? ' — unavailable' : ''}
+            </option>
             <option value="__custom__">Custom model ID...</option>
             <option value="__skip__">Skip AI (Manual Wasm)</option>
           </select>
@@ -407,11 +482,17 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         </div>
 
         {/* Unboxed Verified Speedup Strip */}
-        {session?.verified && session.benchmark && session.winningAttempt?.verification && (
+        {session?.verified && session.benchmark && session.winningAttempt?.verification && (() => {
+          const badge = formatProofBadge(session.winningAttempt.smtVerification);
+          return (
           <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
-            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+            <span className={`inline-flex items-center gap-1 font-semibold ${badge.isTotal ? 'text-emerald-700' : badge.isBounded ? 'text-blue-700' : 'text-emerald-700'}`}>
               <ShieldCheck className="w-4 h-4" />
-              Verified ({session.winningAttempt.verification.passedCases} checks)
+              {badge.label}
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="text-slate-600 font-mono">
+              {session.winningAttempt.verification.passedCases} checks
             </span>
             <span aria-hidden="true" className="text-slate-300">·</span>
             <span className="text-slate-600 font-mono">
@@ -436,7 +517,8 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
               result = {session.benchmark.resultValue}
             </span>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {showSource && (
@@ -681,6 +763,14 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
                             <div className="space-y-2 pt-1">
                               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-emerald-800">
                                 <span>WebAssembly.validate(): PASS</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{formatProofBadge(att.smtVerification).label}</span>
+                                {att.smtVerification?.solverMs !== undefined && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>Z3 {att.smtVerification.solverMs.toFixed(0)} ms</span>
+                                  </>
+                                )}
                                 <span aria-hidden="true">·</span>
                                 <span>
                                   {att.verification.passedCases}/{att.verification.totalCasesTested} differential cases PASS

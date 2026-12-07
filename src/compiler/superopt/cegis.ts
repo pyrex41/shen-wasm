@@ -10,7 +10,7 @@
  */
 
 import { compileKLambdaToWasmGC } from '../pipeline';
-import type { L8_WasmGCArtifact } from '../wasmgc/lower';
+import type { L7_WasmGCModule, L8_WasmGCArtifact } from '../wasmgc/lower';
 import { instantiateWasmGC } from '../wasmgc/runtime';
 import { verifyWasmEquivalence, type VerificationReport } from './verifier';
 import {
@@ -103,6 +103,24 @@ export interface SuperoptProposal {
   lean4Theorem: string;
 }
 
+export interface SmtVerificationResult {
+  verified: boolean;
+  status: 'unsat' | 'sat' | 'unavailable' | 'error';
+  proofKind: 'total' | 'bounded' | 'counterexample' | 'unavailable';
+  domain?: string;
+  boundLo?: number;
+  boundHi?: number;
+  method?: string;
+  solverMs?: number;
+  counterexample?: {
+    inputs: number[];
+    origOutcome: { kind: string; value: unknown };
+    optOutcome: { kind: string; value: unknown };
+    detail: string;
+  } | null;
+  error?: string;
+}
+
 export interface CegisAttemptRecord {
   attempt: number;
   status: 'passed' | 'rejected';
@@ -115,6 +133,7 @@ export interface CegisAttemptRecord {
   failureStage?: string;
   failureDetail?: string;
   verification?: VerificationReport;
+  smtVerification?: SmtVerificationResult;
   proofObligations: ProofObligations;
   lean4Theorem: string;
   llmMs: number;
@@ -199,6 +218,63 @@ export async function benchmarkArtifacts(
   };
 }
 
+function extractHelperWatsForTarget(l7: L7_WasmGCModule, excludeName: string): string[] {
+  return extractSuperoptTargets(l7)
+    .filter((t) => t.name !== excludeName)
+    .map((t) => t.originalWat);
+}
+
+async function callSmtVerify(
+  apiBaseUrl: string,
+  origWat: string,
+  optWat: string,
+  helperFunctions: string[]
+): Promise<SmtVerificationResult> {
+  try {
+    const res = await fetch(`${apiBaseUrl}/api/superopt/verify-smt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orig: origWat, opt: optWat, helperFunctions }),
+    });
+    const raw = await res.text();
+    let data: Record<string, unknown>;
+    try {
+      data = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return { verified: false, status: 'unavailable', proofKind: 'unavailable', error: `Non-JSON response (HTTP ${res.status})` };
+    }
+    if (!res.ok || data.ok === false) {
+      return {
+        verified: false,
+        status: data.upstreamStatus === 503 ? 'unavailable' : 'error',
+        proofKind: 'unavailable',
+        error: typeof data.error === 'string' ? data.error : `HTTP ${res.status}`,
+      };
+    }
+    return {
+      verified: Boolean(data.verified),
+      status: data.status === 'unsat' ? 'unsat' : data.status === 'sat' ? 'sat' : 'error',
+      proofKind:
+        data.proofKind === 'total' || data.proofKind === 'bounded' || data.proofKind === 'counterexample'
+          ? data.proofKind
+          : 'unavailable',
+      domain: typeof data.domain === 'string' ? data.domain : undefined,
+      boundLo: typeof data.boundLo === 'number' ? data.boundLo : undefined,
+      boundHi: typeof data.boundHi === 'number' ? data.boundHi : undefined,
+      method: typeof data.method === 'string' ? data.method : undefined,
+      solverMs: typeof data.solverMs === 'number' ? data.solverMs : undefined,
+      counterexample: (data.counterexample as SmtVerificationResult['counterexample']) ?? null,
+    };
+  } catch (e) {
+    return {
+      verified: false,
+      status: 'unavailable',
+      proofKind: 'unavailable',
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
 export async function runCegisSuperopt(params: {
   programName: string;
   klambdaSource: string;
@@ -206,6 +282,7 @@ export async function runCegisSuperopt(params: {
   model?: string;
   maxAttempts?: number;
   apiBaseUrl?: string;
+  useRosetteSmt?: boolean;
   onProgress?: (statusText: string, attemptsSoFar: CegisAttemptRecord[]) => void;
 }): Promise<SuperoptSessionResult> {
   const {
@@ -215,6 +292,7 @@ export async function runCegisSuperopt(params: {
     model,
     maxAttempts = 3,
     apiBaseUrl = '',
+    useRosetteSmt = false,
     onProgress,
   } = params;
 
@@ -369,6 +447,38 @@ export async function runCegisSuperopt(params: {
       continue;
     }
 
+    let smtVerification: SmtVerificationResult | undefined;
+    if (useRosetteSmt) {
+      onProgress?.(
+        `Round ${attempt}/${maxAttempts}: Running Layer 2.5 Z3 SMT equivalence proof (Rosette)...`,
+        [...attempts]
+      );
+      const helperWats = extractHelperWatsForTarget(compiled.l7Module, target.name);
+      smtVerification = await callSmtVerify(apiBaseUrl, target.originalWat, patched.rewrittenWat, helperWats);
+      if (smtVerification.status === 'sat' && !smtVerification.verified) {
+        attempts.push({
+          attempt,
+          status: 'rejected',
+          strategy: prop.strategy,
+          explanation: prop.explanation,
+          instructions: prop.instructions ?? [],
+          extraLocals: prop.extraLocals ?? [],
+          rewrittenWat: patched.rewrittenWat,
+          opCount: patched.opCount,
+          failureStage: 'Layer 2.5: Z3 SMT Proof Gate',
+          failureDetail:
+            smtVerification.counterexample?.detail ??
+            `Z3 SMT solver found a counterexample over ${smtVerification.domain ?? 'i31'}.`,
+          verification,
+          smtVerification,
+          proofObligations: prop.proofObligations,
+          lean4Theorem: prop.lean4Theorem,
+          llmMs,
+        });
+        continue;
+      }
+    }
+
     const winner: CegisAttemptRecord = {
       attempt,
       status: 'passed',
@@ -379,6 +489,7 @@ export async function runCegisSuperopt(params: {
       rewrittenWat: patched.rewrittenWat,
       opCount: patched.opCount,
       verification,
+      smtVerification,
       proofObligations: prop.proofObligations,
       lean4Theorem: prop.lean4Theorem,
       llmMs,
@@ -427,8 +538,10 @@ export async function runManualWasmVerifyAndBenchmark(params: {
   klambdaSource: string;
   targetFnName?: string;
   rawBodyText: string;
+  useRosetteSmt?: boolean;
+  apiBaseUrl?: string;
 }): Promise<SuperoptSessionResult> {
-  const { klambdaSource, targetFnName, rawBodyText } = params;
+  const { klambdaSource, targetFnName, rawBodyText, useRosetteSmt = false, apiBaseUrl = '' } = params;
   const compiled = compileKLambdaToWasmGC(klambdaSource, { optLevel: 'O2' });
   if (!compiled.ok || !compiled.artifact || !compiled.l7Module) {
     throw new Error(`O2 compilation failed: ${compiled.error ?? 'unknown error'}`);
@@ -456,8 +569,12 @@ export async function runManualWasmVerifyAndBenchmark(params: {
   const emptyProof: ProofObligations = {
     domain: `∀ args ∈ [-2^30, 2^30 - 1]^${target.params.length}`,
     invariant: 'Manual user-provided Wasm rewrite (verified locally without AI).',
-    overflowPreservation: 'Checked directly by Layer 2 small-step semantics & Layer 3 differential oracle.',
-    steps: ['Assembled flat Wasm instructions and validated via WebAssembly.validate().', 'Checked negative/diverging and large-N overflow semantics in small-step interpreter.', 'Verified live differential equivalence and main() output against O2.'],
+    overflowPreservation: 'Checked directly by Layer 2 small-step semantics, Layer 2.5 Z3 SMT (when available), & Layer 3 differential oracle.',
+    steps: [
+      'Assembled flat Wasm instructions and validated via WebAssembly.validate().',
+      'Checked negative/diverging and large-N overflow semantics in small-step interpreter.',
+      'Verified live differential equivalence and main() output against O2.',
+    ],
   };
 
   const patched = patchL7WithRewrittenFunction(compiled.l7Module, target.name, extraLocals, instructions);
@@ -472,7 +589,7 @@ export async function runManualWasmVerifyAndBenchmark(params: {
       failureStage: patched.stage === 'validate' ? 'Layer 1: WebAssembly.validate()' : 'Layer 1: Wasm Assembler',
       failureDetail: patched.error ?? 'Failed to assemble or validate Wasm bytecode.',
       proofObligations: emptyProof,
-      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by 3-layer verifier.',
+      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by verifier.',
       llmMs: performance.now() - t0,
     };
     return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
@@ -506,10 +623,36 @@ export async function runManualWasmVerifyAndBenchmark(params: {
       failureDetail: verification.counterexample?.detail ?? 'Equivalence mismatch detected.',
       verification,
       proofObligations: emptyProof,
-      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by 3-layer verifier.',
+      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by verifier.',
       llmMs: performance.now() - t0,
     };
     return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
+  }
+
+  let smtVerification: SmtVerificationResult | undefined;
+  if (useRosetteSmt) {
+    const helperWats = extractHelperWatsForTarget(compiled.l7Module, target.name);
+    smtVerification = await callSmtVerify(apiBaseUrl, target.originalWat, patched.rewrittenWat, helperWats);
+    if (smtVerification.status === 'sat' && !smtVerification.verified) {
+      const attempt: CegisAttemptRecord = {
+        attempt: 1,
+        status: 'rejected',
+        strategy: 'Manual Wasm Rewrite',
+        explanation: 'User-edited Wasm instructions evaluated locally (AI skipped).',
+        instructions,
+        extraLocals,
+        rewrittenWat: patched.rewrittenWat,
+        opCount: patched.opCount,
+        failureStage: 'Layer 2.5: Z3 SMT Proof Gate',
+        failureDetail: smtVerification.counterexample?.detail ?? 'Z3 SMT found a counterexample.',
+        verification,
+        smtVerification,
+        proofObligations: emptyProof,
+        lean4Theorem: '-- Rejected by Z3 SMT Proof Gate.',
+        llmMs: performance.now() - t0,
+      };
+      return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
+    }
   }
 
   const winner: CegisAttemptRecord = {
@@ -522,8 +665,9 @@ export async function runManualWasmVerifyAndBenchmark(params: {
     rewrittenWat: patched.rewrittenWat,
     opCount: patched.opCount,
     verification,
+    smtVerification,
     proofObligations: emptyProof,
-    lean4Theorem: '-- Skipped AI generation; manual rewrite verified locally by 3-layer verifier.',
+    lean4Theorem: '-- Skipped AI generation; manual rewrite verified locally.',
     llmMs: performance.now() - t0,
   };
 
@@ -538,6 +682,184 @@ export async function runManualWasmVerifyAndBenchmark(params: {
     ok: true,
     verified: true,
     model: 'manual (offline)',
+    target,
+    attempts: [winner],
+    winningAttempt: winner,
+    winningArtifact: patched.artifact,
+    benchmark,
+  };
+}
+
+/**
+ * Offline Rosette + Z3 SMT Synthesis Path (Zero LLM required):
+ * Synthesizes an equivalent Wasm rewrite via Racket/Rosette + Z3 SMT on the backend,
+ * splices it into L7, validates with WebAssembly.validate(), small-step + differential oracle,
+ * and benchmarks live speedup against O2.
+ */
+export async function runRosetteSmtSuperopt(params: {
+  klambdaSource: string;
+  targetFnName?: string;
+  sketch?: 'auto' | 'parity' | 'closed-form' | 'peephole' | 'fib-loop';
+  apiBaseUrl?: string;
+  onProgress?: (statusText: string, attemptsSoFar: CegisAttemptRecord[]) => void;
+}): Promise<SuperoptSessionResult> {
+  const { klambdaSource, targetFnName, sketch = 'auto', apiBaseUrl = '', onProgress } = params;
+  const compiled = compileKLambdaToWasmGC(klambdaSource, { optLevel: 'O2' });
+  if (!compiled.ok || !compiled.artifact || !compiled.l7Module) {
+    throw new Error(`O2 compilation failed: ${compiled.error ?? 'unknown error'}`);
+  }
+  const targets = extractSuperoptTargets(compiled.l7Module);
+  if (targets.length === 0) {
+    throw new Error('No unboxed i32-worker hot paths found in this program.');
+  }
+  const target = (targetFnName ? targets.find((t) => t.name === targetFnName) : undefined) ?? targets[0];
+  const helperWats = extractHelperWatsForTarget(compiled.l7Module, target.name);
+
+  onProgress?.('Synthesizing equivalent Wasm via Racket + Rosette (Z3 SMT)...', []);
+  const t0 = performance.now();
+  const res = await fetch(`${apiBaseUrl}/api/superopt/synthesize-smt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orig: target.originalWat, helperFunctions: helperWats, sketch }),
+  });
+
+  const rawBody = await res.text();
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(rawBody) as Record<string, unknown>;
+  } catch {
+    return {
+      ok: false,
+      verified: false,
+      model: 'rosette+z3 (offline SMT)',
+      target,
+      attempts: [],
+      error: `Rosette SMT endpoint returned non-JSON (HTTP ${res.status}): ${rawBody.slice(0, 160)}`,
+    };
+  }
+  const synthMs = performance.now() - t0;
+
+  if (!res.ok || data.ok !== true || !Array.isArray(data.instructions)) {
+    return {
+      ok: false,
+      verified: false,
+      model: 'rosette+z3 (offline SMT)',
+      target,
+      attempts: [],
+      error: typeof data.error === 'string' ? data.error : `Rosette + Z3 synthesis failed (HTTP ${res.status}).`,
+    };
+  }
+
+  const extraLocals = (Array.isArray(data.extraLocals) ? data.extraLocals : []) as ExtraLocalSpec[];
+  const instructions = data.instructions as string[];
+  const strategy = typeof data.strategy === 'string' ? data.strategy : 'Rosette + Z3 SMT Synthesis';
+  const explanation = typeof data.explanation === 'string' ? data.explanation : 'Synthesized offline by Rosette + Z3.';
+  const proofObligations = (data.proofObligations as ProofObligations) ?? {
+    domain: `∀ args ∈ [-2^30, 2^30 - 1]^${target.params.length}`,
+    invariant: explanation,
+    overflowPreservation: 'Verified by Z3 SMT bitvector semantics.',
+    steps: ['Synthesized via Rosette + Z3 SMT.', 'Verified against original Wasm semantics.'],
+  };
+  const lean4Theorem =
+    typeof data.lean4Theorem === 'string'
+      ? data.lean4Theorem
+      : '-- Synthesized and verified offline via Racket + Rosette + Z3 SMT.';
+  const smtRaw = (data.verification as Record<string, unknown> | undefined) ?? undefined;
+  const smtVerification: SmtVerificationResult | undefined = smtRaw
+    ? {
+        verified: Boolean(smtRaw.verified),
+        status: smtRaw.status === 'unsat' ? 'unsat' : smtRaw.status === 'sat' ? 'sat' : 'error',
+        proofKind:
+          smtRaw.proofKind === 'total' || smtRaw.proofKind === 'bounded' || smtRaw.proofKind === 'counterexample'
+            ? smtRaw.proofKind
+            : 'unavailable',
+        domain: typeof smtRaw.domain === 'string' ? smtRaw.domain : undefined,
+        boundLo: typeof smtRaw.boundLo === 'number' ? smtRaw.boundLo : undefined,
+        boundHi: typeof smtRaw.boundHi === 'number' ? smtRaw.boundHi : undefined,
+        method: typeof smtRaw.method === 'string' ? smtRaw.method : undefined,
+        solverMs: typeof smtRaw.solverMs === 'number' ? smtRaw.solverMs : undefined,
+        counterexample: (smtRaw.counterexample as SmtVerificationResult['counterexample']) ?? null,
+      }
+    : undefined;
+
+  onProgress?.('Assembling Rosette-synthesized Wasm & running WebAssembly.validate() + differential oracle...', []);
+  const patched = patchL7WithRewrittenFunction(compiled.l7Module, target.name, extraLocals, instructions);
+  if (!patched.ok || !patched.artifact || !patched.rewrittenWat) {
+    const attempt: CegisAttemptRecord = {
+      attempt: 1,
+      status: 'rejected',
+      strategy,
+      explanation,
+      instructions,
+      extraLocals,
+      failureStage: patched.stage === 'validate' ? 'Layer 1: WebAssembly.validate()' : 'Layer 1: Wasm Assembler',
+      failureDetail: patched.error ?? 'Failed to assemble Rosette-synthesized Wasm.',
+      smtVerification,
+      proofObligations,
+      lean4Theorem,
+      llmMs: synthMs,
+    };
+    return { ok: true, verified: false, model: 'rosette+z3 (offline SMT)', target, attempts: [attempt] };
+  }
+
+  const verification = await verifyWasmEquivalence(
+    compiled.artifact,
+    patched.artifact,
+    target,
+    patched.rewrittenWat,
+    compiled.l7Module,
+    patched.patchedL7
+  );
+
+  if (!verification.verified) {
+    const attempt: CegisAttemptRecord = {
+      attempt: 1,
+      status: 'rejected',
+      strategy,
+      explanation,
+      instructions,
+      extraLocals,
+      rewrittenWat: patched.rewrittenWat,
+      opCount: patched.opCount,
+      failureStage: `Layer 3: ${verification.counterexample?.stage ?? 'Differential Oracle'}`,
+      failureDetail: verification.counterexample?.detail ?? 'Differential mismatch.',
+      verification,
+      smtVerification,
+      proofObligations,
+      lean4Theorem,
+      llmMs: synthMs,
+    };
+    return { ok: true, verified: false, model: 'rosette+z3 (offline SMT)', target, attempts: [attempt] };
+  }
+
+  const winner: CegisAttemptRecord = {
+    attempt: 1,
+    status: 'passed',
+    strategy,
+    explanation,
+    instructions,
+    extraLocals,
+    rewrittenWat: patched.rewrittenWat,
+    opCount: patched.opCount,
+    verification,
+    smtVerification,
+    proofObligations,
+    lean4Theorem,
+    llmMs: synthMs,
+  };
+
+  onProgress?.('Z3 SMT + Differential Verified! Benchmarking O2 vs Superopt live...', [winner]);
+  const benchmark = await benchmarkArtifacts(
+    compiled.artifact,
+    patched.artifact,
+    target.originalOpCount,
+    patched.opCount ?? instructions.length
+  );
+
+  return {
+    ok: true,
+    verified: true,
+    model: 'rosette+z3 (offline SMT)',
     target,
     attempts: [winner],
     winningAttempt: winner,

@@ -9,7 +9,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:smoke": "tsx scripts/test-smoke.mjs",
+    "bootstrap:shen": "tsx scripts/bootstrap-shen.mjs",
+    "test:shen-suite": "tsx scripts/test-shen-suite.mjs",
+    "test:rosette": "racket tools/rosette-superopt/tests.rkt"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",

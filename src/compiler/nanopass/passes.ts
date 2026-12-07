@@ -1383,7 +1383,7 @@ function atomEqKind(a: L6_Atom): 'nil' | 'bool' | 'sym' | 'i31' | null {
   if (a.tag === 'Nil') return 'nil';
   if (a.tag === 'Bool') return 'bool';
   if (a.tag === 'SymLit') return 'sym';
-  if (a.tag === 'Num' && isSmallInt(a.value)) return 'i31';
+  if (a.tag === 'Num' && isSmallInt(a.value) && a.value !== 0) return 'i31';
   return null;
 }
 

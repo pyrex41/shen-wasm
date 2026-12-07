@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -10,7 +11,12 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
-const SUPEROPT_MODEL = 'gemini-4-hydrogen';
+const SUPEROPT_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+const RACKET_BIN = process.env.RACKET_BIN?.trim() || 'racket';
+const ROSETTE_CLI_PATH = path.resolve(__dirname, 'tools', 'rosette-superopt', 'cli.rkt');
+const ROSETTE_TIMEOUT_MS = 15_000;
+const ROSETTE_MAX_OUTPUT_BYTES = 256 * 1024;
+const ALLOWED_SKETCHES = new Set(['auto', 'parity', 'closed-form', 'peephole', 'fib-loop']);
 const DEPRECATED_MODELS = new Set([
   'gemini-1.5-flash',
   'gemini-1.5-pro',
@@ -205,9 +211,162 @@ function validateProposeBody(body: unknown): { ok: true; data: ProposeRequestBod
   return { ok: true, data: body as ProposeRequestBody };
 }
 
+interface RosetteExecResult {
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+  timedOut?: boolean;
+}
+
+function runRosetteCli(subcommand: 'verify' | 'synthesize', payload: Record<string, unknown>): Promise<RosetteExecResult> {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(ROSETTE_CLI_PATH)) {
+      resolve({ ok: false, error: 'Rosette superoptimizer CLI is missing on server.' });
+      return;
+    }
+
+    const child = spawn(RACKET_BIN, [ROSETTE_CLI_PATH, subcommand, '--stdin', '--json'], {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: __dirname,
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (res: RosetteExecResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+        setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 500);
+      } catch {
+        // ignore
+      }
+      finish({ ok: false, timedOut: true, error: `Rosette + Z3 ${subcommand} timed out after ${ROSETTE_TIMEOUT_MS / 1000}s.` });
+    }, ROSETTE_TIMEOUT_MS);
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (stdout.length + chunk.length <= ROSETTE_MAX_OUTPUT_BYTES) stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      if (stderr.length + chunk.length <= ROSETTE_MAX_OUTPUT_BYTES) stderr += chunk;
+    });
+    child.on('error', (err: Error) => {
+      finish({ ok: false, error: `Failed to launch Racket (${RACKET_BIN}): ${err.message}` });
+    });
+    child.on('close', (code) => {
+      if (timedOut) return;
+      const trimmed = stdout.trim();
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (code === 0 && parsed.ok !== false) {
+          finish({ ok: true, data: parsed });
+        } else {
+          finish({
+            ok: false,
+            error: typeof parsed.error === 'string' ? parsed.error : stderr.trim() || `Rosette exited with code ${code}`,
+          });
+        }
+      } catch {
+        finish({
+          ok: false,
+          error: stderr.trim() || trimmed.slice(0, 240) || `Rosette exited with code ${code}`,
+        });
+      }
+    });
+
+    try {
+      child.stdin.write(JSON.stringify(payload));
+      child.stdin.end();
+    } catch (e) {
+      finish({ ok: false, error: e instanceof Error ? e.message : 'Failed writing stdin to Rosette CLI.' });
+    }
+  });
+}
+
+function probeRosetteAvailability(): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(ROSETTE_CLI_PATH)) {
+      resolve(false);
+      return;
+    }
+    const child = spawn(RACKET_BIN, ['-e', '(require rosette) (displayln "ROSETTE_READY")'], {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let out = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      resolve(false);
+    }, 8_000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (c: string) => {
+      if (out.length < 1024) out += c;
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 && out.includes('ROSETTE_READY'));
+    });
+  });
+}
+
+function validateSmtFuncSpec(spec: unknown): boolean {
+  if (typeof spec === 'string') {
+    return spec.length > 0 && spec.length <= 40_000;
+  }
+  if (!spec || typeof spec !== 'object') return false;
+  const s = spec as Record<string, unknown>;
+  if (typeof s.wat === 'string' && s.wat.length > 0 && s.wat.length <= 40_000) return true;
+  if (typeof s.originalWat === 'string' && !Array.isArray(s.instructions)) {
+    return s.originalWat.length > 0 && s.originalWat.length <= 40_000;
+  }
+  return (
+    Array.isArray(s.params) &&
+    s.params.length <= 16 &&
+    Array.isArray(s.instructions) &&
+    s.instructions.length <= 512 &&
+    (s.resultType === 'i32' || s.resultType === 'i64' || s.resultType === 'eqref')
+  );
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
+
+  let hasRosette = false;
+  probeRosetteAvailability()
+    .then((available) => {
+      hasRosette = available;
+      console.log(`Rosette + Z3 SMT backend: ${available ? 'available' : 'unavailable'}`);
+    })
+    .catch(() => {
+      hasRosette = false;
+    });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -215,7 +374,79 @@ async function startServer() {
       ok: true,
       model: SUPEROPT_MODEL,
       hasGeminiKey: Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY'),
+      hasRosette,
     });
+  });
+
+  app.post('/api/superopt/verify-smt', async (req: Request, res: Response) => {
+    if (!hasRosette) {
+      res.status(safeApiErrorStatus(503)).json({
+        ok: false,
+        upstreamStatus: 503,
+        error: 'Racket + Rosette (Z3 SMT) backend is not available on this server.',
+      });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || !validateSmtFuncSpec(body.orig) || !validateSmtFuncSpec(body.opt)) {
+      res.status(400).json({ ok: false, error: 'Invalid verify-smt payload: orig and opt Wasm function specs are required.' });
+      return;
+    }
+    const helperFunctions = Array.isArray(body.helperFunctions)
+      ? body.helperFunctions.filter((h) => validateSmtFuncSpec(h)).slice(0, 16)
+      : [];
+    const payload: Record<string, unknown> = {
+      orig: body.orig,
+      opt: body.opt,
+      helperFunctions,
+    };
+    if (typeof body.boundLo === 'number' && Number.isInteger(body.boundLo)) payload.boundLo = body.boundLo;
+    if (typeof body.boundHi === 'number' && Number.isInteger(body.boundHi)) payload.boundHi = body.boundHi;
+
+    const out = await runRosetteCli('verify', payload);
+    if (!out.ok || !out.data) {
+      res.status(safeApiErrorStatus(out.timedOut ? 504 : 500)).json({
+        ok: false,
+        upstreamStatus: out.timedOut ? 504 : 500,
+        error: out.error ?? 'Z3 SMT verification failed.',
+      });
+      return;
+    }
+    res.json(out.data);
+  });
+
+  app.post('/api/superopt/synthesize-smt', async (req: Request, res: Response) => {
+    if (!hasRosette) {
+      res.status(safeApiErrorStatus(503)).json({
+        ok: false,
+        upstreamStatus: 503,
+        error: 'Racket + Rosette (Z3 SMT) backend is not available on this server.',
+      });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || !validateSmtFuncSpec(body.orig)) {
+      res.status(400).json({ ok: false, error: 'Invalid synthesize-smt payload: orig Wasm function spec is required.' });
+      return;
+    }
+    const sketch = typeof body.sketch === 'string' && ALLOWED_SKETCHES.has(body.sketch) ? body.sketch : 'auto';
+    const helperFunctions = Array.isArray(body.helperFunctions)
+      ? body.helperFunctions.filter((h) => validateSmtFuncSpec(h)).slice(0, 16)
+      : [];
+    const out = await runRosetteCli('synthesize', {
+      orig: body.orig,
+      helperFunctions,
+      sketch,
+    });
+    if (!out.ok || !out.data) {
+      res.status(safeApiErrorStatus(out.timedOut ? 504 : 500)).json({
+        ok: false,
+        upstreamStatus: out.timedOut ? 504 : 500,
+        error: out.error ?? 'Rosette + Z3 SMT synthesis failed.',
+      });
+      return;
+    }
+    res.json(out.data);
   });
 
   app.post('/api/superopt/propose', async (req: Request, res: Response) => {

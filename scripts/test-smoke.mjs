@@ -1,0 +1,121 @@
+/**
+ * Phase 1 Smoke & Soundness Verification Suite
+ *
+ * Verifies:
+ *   1. All 9 KLambda compiler presets compile cleanly (O0 & O2), pass WebAssembly.validate(),
+ *      and execute to matching results.
+ *   2. Full Shen 43.7 kernel boots cleanly on WasmGC 3.0.
+ *   3. Phase 1 soundness regressions:
+ *      - (symbol? (lambda X X)) -> false
+ *      - (symbol? (absvector 0)) -> false
+ *      - (trap-error (str (cons 1 2)) (/. E "caught")) -> "caught"
+ *      - (str (simple-error ...)) caught cleanly
+ *      - Fast bulk REPL printing via write-string & char-stream?
+ *   4. All 7 ShenReplView showcase expressions (factorial, Prolog, Shen-YACC, T* type checker,
+ *      live kernel redefinition, 25k-deep non-tail recursion, closures/higher-order).
+ */
+
+import assert from 'node:assert/strict';
+import { compileKLambdaToWasmGC } from '../src/compiler/pipeline.ts';
+import { instantiateWasmGC } from '../src/compiler/wasmgc/runtime.ts';
+import { bootShen43WasmGC } from '../src/compiler/shenBoot.ts';
+import { CODE_PRESETS } from '../src/data/presets.ts';
+
+async function main() {
+  console.log('=== Phase 1: Smoke & Soundness Test Suite ===');
+  const tStart = performance.now();
+
+  // 1. All 9 presets under O0 and O2
+  console.log(`\n[1/3] Compiling & executing all ${CODE_PRESETS.length} presets (O0 + O2)...`);
+  for (const preset of CODE_PRESETS) {
+    const deepCalls = Boolean(preset.recommendedDeepCalls);
+    const c0 = compileKLambdaToWasmGC(preset.source, { optLevel: 'O0', deepCalls });
+    assert.equal(c0.ok, true, `Preset ${preset.id} O0 failed: ${c0.error}`);
+    assert.equal(WebAssembly.validate(c0.artifact.binary), true, `Preset ${preset.id} O0 invalid Wasm`);
+
+    const c2 = compileKLambdaToWasmGC(preset.source, { optLevel: 'O2', deepCalls });
+    assert.equal(c2.ok, true, `Preset ${preset.id} O2 failed: ${c2.error}`);
+    assert.equal(WebAssembly.validate(c2.artifact.binary), true, `Preset ${preset.id} O2 invalid Wasm`);
+
+    const i0 = await instantiateWasmGC(c0.artifact);
+    const i2 = await instantiateWasmGC(c2.artifact);
+    const r0 = i0.runMain();
+    const r2 = i2.runMain();
+    assert.equal(r0.ok, true, `Preset ${preset.id} O0 runtime error: ${r0.error}`);
+    assert.equal(r2.ok, true, `Preset ${preset.id} O2 runtime error: ${r2.error}`);
+    assert.equal(r2.valueText, r0.valueText, `Preset ${preset.id} O0/O2 mismatch: ${r0.valueText} vs ${r2.valueText}`);
+    console.log(`  PASS ${preset.id.padEnd(22)} => ${r2.valueText.slice(0, 60)}`);
+  }
+
+  // 2. Boot full Shen 43.7 kernel & run Phase 1 soundness checks
+  console.log('\n[2/3] Booting Shen 43.7 WasmGC & verifying Phase 1 soundness + bulk printing...');
+  const repl = await bootShen43WasmGC();
+  console.log(
+    `  Booted Shen ${repl.stats.version} (${repl.stats.fileCount} files, ${repl.stats.fnCount} fns, ${repl.stats.binaryBytes} bytes) in ${repl.stats.compileMs.toFixed(0)}ms + ${repl.stats.bootMs.toFixed(0)}ms`
+  );
+
+  const expectEval = (label, code, expectedSubstring) => {
+    const res = repl.evalShen(code);
+    assert.equal(res.ok, true, `${label} failed: ${res.error}\nOutput: ${res.output}`);
+    assert.ok(
+      res.output.includes(expectedSubstring),
+      `${label}: expected output to contain ${JSON.stringify(expectedSubstring)}, got ${JSON.stringify(res.output)}`
+    );
+    console.log(`  PASS ${label}`);
+  };
+
+  expectEval('symbol? on closure is false', '(symbol? (/. X X))', 'false');
+  expectEval('symbol? on absvector is false', '(symbol? (absvector 0))', 'false');
+  expectEval('symbol? on cons is false', '(symbol? [1 2])', 'false');
+  expectEval('symbol? on real symbol is true', '(symbol? foo)', 'true');
+  expectEval('trap-error on (str (cons 1 2))', '(trap-error (str (cons 1 2)) (/. E "caught"))', '"caught"');
+  expectEval('trap-error on (str (lambda))', '(trap-error (str (/. X X)) (/. E "caught-fn"))', '"caught-fn"');
+  expectEval('char-stream? on stoutput is true', '(char-stream? (stoutput))', 'true');
+  expectEval('bulk write-string printing', '(do (write-string "bulk-ok" (stoutput)) true)', 'bulk-ok');
+
+  // 3. Showcase expressions
+  console.log('\n[3/3] Running Shen 43.7 showcase expressions...');
+  expectEval(
+    'Recursive factorial',
+    '(define fact 0 -> 1 N -> (* N (fact (- N 1)))) (fact 12)',
+    '479001600'
+  );
+  expectEval(
+    'Prolog unification',
+    '(defprolog parent tom bob <--; bob ann <--;) (defprolog grandparent X Z <-- (parent X Y) (parent Y Z);) (prolog? (grandparent tom X) (return X))',
+    'ann'
+  );
+  expectEval(
+    'Shen-YACC parser',
+    '(defcc <ab> a b := ok;) (compile (/. X (<ab> X)) [a b])',
+    'ok'
+  );
+  expectEval(
+    'T* type checker (+)',
+    '(tc +) (define double { number --> number } X -> (+ X X)) (double 21)',
+    '42 : number'
+  );
+  expectEval('T* type checker (-)', '(tc -)', 'false');
+  expectEval(
+    'Live kernel redefinition',
+    '(define sum-plus-100 [] -> 100 [X | Xs] -> (+ X (sum-plus-100 Xs))) (let Before (map (function sum) [[1 2 3] [10 20]]) (do (eval-kl [defun sum [Xs] [sum-plus-100 Xs]]) (let After (map (function sum) [[1 2 3] [10 20]]) [Before After])))',
+    '[[6 30] [106 130]]'
+  );
+  expectEval(
+    '20,000-deep non-tail append ($UNWIND)',
+    '(define mklist 0 Acc -> Acc N Acc -> (mklist (- N 1) [N | Acc])) (length (append (mklist 12000 []) (mklist 8000 [])))',
+    '20000'
+  );
+  expectEval(
+    'Higher-order map + closure',
+    '(map (/. X (* X X)) [1 2 3 4 5])',
+    '[1 4 9 16 25]'
+  );
+
+  console.log(`\nALL PHASE 1 SMOKE & SOUNDNESS TESTS PASSED in ${(performance.now() - tStart).toFixed(0)}ms!`);
+}
+
+main().catch((err) => {
+  console.error('\nSMOKE SUITE FAILED:', err);
+  process.exit(1);
+});
