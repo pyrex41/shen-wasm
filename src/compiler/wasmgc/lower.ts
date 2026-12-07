@@ -445,8 +445,14 @@ export function makePass7LowerToWasmGC(
         workerIdx.set(w.fnName, workerBase + i);
       });
 
-      // Auxiliary continuation / entry / catch functions emitted for deepCalls sit right after workerFuncs
-      const auxBase = workerBase + workerSpecs.length;
+      const f64WorkerBase = workerBase + workerSpecs.length;
+      const f64WorkerIdx = new Map<string, number>();
+      workerSpecs.forEach((w, i) => {
+        f64WorkerIdx.set(w.fnName, f64WorkerBase + i);
+      });
+
+      // Auxiliary continuation / entry / catch functions emitted for deepCalls sit right after f64WorkerFuncs
+      const auxBase = f64WorkerBase + workerSpecs.length;
       const auxFuncs: WasmFuncDef[] = [];
       let auxCounter = 0;
 
@@ -1990,7 +1996,19 @@ export function makePass7LowerToWasmGC(
               }
               emit([OP.END], '    end');
               emit([OP.RETURN], '    return');
-              emit([OP.END], '  end ;; $bail_overflow -> fall through to generic eqref path');
+              emit([OP.END], '  end ;; $bail_overflow -> dispatch to unboxed f64 worker');
+              const f64WIdx = f64WorkerIdx.get(fn.name)!;
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `    local.get ${sanitizeWatName(fn.params[pi])}`);
+                emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '    ref.cast (ref i31)');
+                emit([OP.GC_PREFIX, GC.I31_GET_S], '    i31.get_s');
+                emit([OP.F64_CONVERT_I32_S], '    f64.convert_i32_s');
+              }
+              emit([OP.CALL, ...uleb128(f64WIdx)], `    call ${sanitizeWatName(fn.name + '$f64')}`);
+              if (workerSpec.returnKind === 'i32') {
+                emit([OP.CALL, ...uleb128(RT.FROM_F64)], '    call $rt_from_f64');
+              }
+              emit([OP.RETURN], '    return');
               emit([OP.END], 'end');
             }
           },
@@ -2233,6 +2251,219 @@ export function makePass7LowerToWasmGC(
         };
       });
 
+      // Emit O2 Sound Unboxed f64 Worker Functions ($fn$f64) for i31_overflow fallback
+      const f64WorkerFuncs: WasmFuncDef[] = workerSpecs.map((spec) => {
+        const fn = fnMap.get(spec.fnName)!;
+        const localMap = new Map<string, number>();
+        const params: number[][] = [];
+        const watParams: string[] = [];
+        fn.params.forEach((p, idx) => {
+          params.push([VAL.F64]);
+          watParams.push(`(param ${sanitizeWatName(p)} f64)`);
+          localMap.set(p, idx);
+        });
+
+        const locals: Array<{ type: number[]; watType: string; name: string }> = [];
+        const allocF64 = (name: string): number => {
+          const idx = fn.params.length + locals.length;
+          locals.push({ type: [VAL.F64], watType: 'f64', name: sanitizeWatName(name) });
+          localMap.set(name, idx);
+          return idx;
+        };
+
+        const bytes: number[] = [];
+        const wat: string[] = [];
+        const emit = (b: number[], w: string) => {
+          bytes.push(...b);
+          if (w) wat.push(w);
+          totalInstrs++;
+        };
+
+        const emitF64Atom = (a: L6_Atom) => {
+          if (a.tag === 'Num') {
+            emit([OP.F64_CONST, ...encodeF64(a.value)], `f64.const ${a.value}`);
+          } else if (a.tag === 'VarRef') {
+            const idx = localMap.get(a.name)!;
+            emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
+          } else {
+            throw new Error(`Unexpected non-f64 atom ${a.tag} in f64 worker ${spec.fnName}`);
+          }
+        };
+
+        const emitBoxedAtom = (a: L6_Atom) => {
+          if (a.tag === 'Num') {
+            emit([OP.F64_CONST, ...encodeF64(a.value)], `f64.const ${a.value}`);
+            emit([OP.CALL, ...uleb128(RT.FROM_F64)], 'call $rt_from_f64');
+          } else if (a.tag === 'VarRef') {
+            const idx = localMap.get(a.name)!;
+            emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
+            emit([OP.CALL, ...uleb128(RT.FROM_F64)], 'call $rt_from_f64');
+          } else if (a.tag === 'Bool') {
+            emit([OP.GLOBAL_GET, ...uleb128(a.value ? G_TRUE : G_FALSE)], `global.get ${a.value ? '$g_true' : '$g_false'}`);
+          } else if (a.tag === 'Nil') {
+            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+          } else if (a.tag === 'Str') {
+            const strIdx = internString(a.value);
+            emit([OP.I32_CONST, ...sleb128(strIdx)], `i32.const ${strIdx} ;; "${a.value.slice(0, 20)}"`);
+            emit([OP.CALL, ...uleb128(RT.INTERN_STR)], 'call $rt_intern_str');
+          } else if (a.tag === 'Sym') {
+            const strIdx = internString(a.value);
+            emit([OP.I32_CONST, ...sleb128(strIdx)], `i32.const ${strIdx} ;; '${a.value}`);
+            emit([OP.CALL, ...uleb128(RT.INTERN_SYM)], 'call $rt_intern_sym');
+          } else {
+            throw new Error(`Unexpected atom ${a.tag} in f64 worker ${spec.fnName}`);
+          }
+        };
+
+        const retValByte = spec.returnKind === 'i32' ? VAL.F64 : VAL.EQREF;
+        const retWatStr = spec.returnKind === 'i32' ? 'f64' : 'eqref';
+        const retType = spec.returnKind === 'i32' ? [[VAL.F64]] : [EQ];
+        const retWat = spec.returnKind === 'i32' ? ['(result f64)'] : ['(result eqref)'];
+
+        let wLoopDepth = 0;
+        const hasSelfTail = spec.hasSelfTail;
+
+        const emitF64Test = (t: L6_Test) => {
+          if (t.kind === 'EqFast') {
+            emitF64Atom(t.left);
+            emitF64Atom(t.right);
+            emit([OP.F64_EQ], 'f64.eq');
+            return;
+          }
+          if (t.kind === 'PrimTest') {
+            emitF64Atom(t.args[0]);
+            emitF64Atom(t.args[1]);
+            const op =
+              t.prim === '<' ? OP.F64_LT :
+              t.prim === '>' ? OP.F64_GT :
+              t.prim === '<=' ? OP.F64_LE :
+              t.prim === '>=' ? OP.F64_GE : OP.F64_EQ;
+            const opName =
+              t.prim === '<' ? 'f64.lt' :
+              t.prim === '>' ? 'f64.gt' :
+              t.prim === '<=' ? 'f64.le' :
+              t.prim === '>=' ? 'f64.ge' : 'f64.eq';
+            emit([op], opName);
+            return;
+          }
+          throw new Error(`Unsupported test ${(t as { kind: string }).kind} in f64 worker`);
+        };
+
+        const emitWorkerA = (a: L6_AExpr, needF64: boolean) => {
+          if (a.tag === 'Halt') {
+            emitWorkerC(a.expr, needF64);
+            return;
+          }
+          const loc = allocF64(a.name);
+          emitWorkerC(a.init, true);
+          emit([OP.LOCAL_SET, ...uleb128(loc)], `local.set ${sanitizeWatName(a.name)}`);
+          emitWorkerA(a.body, needF64);
+        };
+
+        const emitWorkerC = (c: L6_CExpr, needF64: boolean) => {
+          if (c.tag === 'Atom') {
+            if (needF64) {
+              emitF64Atom(c.atom);
+            } else {
+              emitBoxedAtom(c.atom);
+            }
+            return;
+          }
+          if (c.tag === 'PrimCall') {
+            emitF64Atom(c.args[0]);
+            emitF64Atom(c.args[1]);
+            if (c.op === '+') {
+              emit([OP.F64_ADD], 'f64.add');
+            } else if (c.op === '-') {
+              emit([OP.F64_SUB], 'f64.sub');
+            } else if (c.op === '*') {
+              emit([OP.F64_MUL], 'f64.mul');
+            } else if (c.op === '=' || c.op === '<' || c.op === '>' || c.op === '<=' || c.op === '>=') {
+              const cmpOp =
+                c.op === '<' ? OP.F64_LT :
+                c.op === '>' ? OP.F64_GT :
+                c.op === '<=' ? OP.F64_LE :
+                c.op === '>=' ? OP.F64_GE : OP.F64_EQ;
+              emit([cmpOp], `f64.${c.op === '=' ? 'eq' : c.op === '<' ? 'lt' : c.op === '>' ? 'gt' : c.op === '<=' ? 'le' : 'ge'}`);
+              emit([OP.IF, VAL.EQREF], 'if (result eqref)');
+              emit([OP.GLOBAL_GET, ...uleb128(G_TRUE)], '  global.get $g_true');
+              emit([OP.ELSE], 'else');
+              emit([OP.GLOBAL_GET, ...uleb128(G_FALSE)], '  global.get $g_false');
+              emit([OP.END], 'end');
+              return;
+            }
+            if (!needF64) {
+              emit([OP.CALL, ...uleb128(RT.FROM_F64)], 'call $rt_from_f64');
+            }
+            return;
+          }
+          if (c.tag === 'DirectCall') {
+            if (c.tail && c.fn === fn.name && hasSelfTail) {
+              tailCallInstructions++;
+              const updates: number[] = [];
+              for (let i = 0; i < c.args.length; i++) {
+                const a = c.args[i];
+                if (a.tag === 'VarRef' && localMap.get(a.name) === i) continue;
+                emitF64Atom(a);
+                updates.push(i);
+              }
+              for (let k = updates.length - 1; k >= 0; k--) {
+                const pIdx = updates[k];
+                emit([OP.LOCAL_SET, ...uleb128(pIdx)], `local.set ${sanitizeWatName(fn.params[pIdx])}`);
+              }
+              emit([OP.BR, ...uleb128(wLoopDepth)], 'br $self ;; unboxed f64 self-TCO loop');
+              return;
+            }
+            for (const a of c.args) emitF64Atom(a);
+            const targetIdx = f64WorkerIdx.get(c.fn)!;
+            if (c.tail) {
+              tailCallInstructions++;
+              emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(c.fn + '$f64')}`);
+            } else {
+              emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(c.fn + '$f64')}`);
+            }
+            return;
+          }
+          if (c.tag === 'If') {
+            const branchVal = needF64 ? VAL.F64 : retValByte;
+            const branchWat = needF64 ? 'f64' : retWatStr;
+            emitF64Test(c.test);
+            emit([OP.IF, branchVal], `if (result ${branchWat})`);
+            wLoopDepth++;
+            emitWorkerA(c.conseq, needF64);
+            emit([OP.ELSE], 'else');
+            emitWorkerA(c.alt, needF64);
+            wLoopDepth--;
+            emit([OP.END], 'end');
+            return;
+          }
+          throw new Error(`Unsupported CExpr ${c.tag} in f64 worker`);
+        };
+
+        if (hasSelfTail) {
+          emit([OP.LOOP, retValByte], `loop $self (result ${retWatStr})`);
+          emitWorkerA(fn.body, spec.returnKind === 'i32');
+          emit([OP.END], 'end');
+        } else {
+          emitWorkerA(fn.body, spec.returnKind === 'i32');
+        }
+        emit([OP.END], 'end');
+
+        return {
+          name: `${fn.name}$f64`,
+          watName: sanitizeWatName(`${fn.name}$f64`),
+          kind: 'user',
+          params,
+          results: retType,
+          watParams,
+          watResults: retWat,
+          locals,
+          bodyBytes: bytes,
+          watLines: wat.filter((l) => l.length > 0),
+          referencedAsFuncref: false,
+        };
+      });
+
       return {
         lang: 'L7: WasmGC-IR',
         optLevel: prog.optLevel,
@@ -2242,7 +2473,7 @@ export function makePass7LowerToWasmGC(
         symbols,
         strings,
         imports,
-        functions: [...rtFuncs, ...userFuncs, ...workerFuncs, ...auxFuncs],
+        functions: [...rtFuncs, ...userFuncs, ...workerFuncs, ...f64WorkerFuncs, ...auxFuncs],
         externalFns: { ...prog.externalFns },
         stats: {
           structTypes: 10,
