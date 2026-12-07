@@ -619,6 +619,7 @@
            (cond
              [(ins-loop? ins) #t]
              [(ins-block? ins) (seq-has-loop? (ins-block-body ins))]
+             [(ins-try-table? ins) (seq-has-loop? (ins-try-table-body ins))]
              [(ins-if? ins)
               (or (seq-has-loop? (ins-if-then-body ins))
                   (seq-has-loop? (ins-if-else-body ins)))]
@@ -629,6 +630,9 @@
   (cond
     [(eq? ty 'i32) (define-symbolic* v (bitvector 32)) v]
     [(eq? ty 'i64) (define-symbolic* v (bitvector 64)) v]
+    [(eq? ty 'eqref)
+     (define-symbolic* b1 b2 boolean?)
+     (if b1 '$g_true (if b2 '$g_false '$g_nil))]
     [else (default-local-val ty)]))
 
 (define (eval-wasm-func-1step fn env-fns args)
