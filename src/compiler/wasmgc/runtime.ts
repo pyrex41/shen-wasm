@@ -40,6 +40,10 @@ interface BridgeExports {
   $tag: (v: WasmVal) => number;
   $static_sym: (idx: number) => WasmVal;
   $make_eval_closure: (id: number) => WasmVal;
+  $drive_enter: () => WasmVal;
+  $drive_exit: (val: WasmVal, saved: WasmVal) => WasmVal;
+  $drive_abort: (saved: WasmVal) => void;
+  $set_dyn_fn: (slot: number, dynId: number) => void;
   [key: string]: unknown;
 }
 
@@ -70,6 +74,7 @@ export interface WasmGCInstance {
   jsToWasm: (v: unknown) => WasmVal;
   getStdout: () => string[];
   clearStdout: () => void;
+  formatError: (e: unknown) => string;
 }
 
 function getWasmExceptionCtor(): WasmExceptionConstructor | null {
@@ -213,6 +218,23 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
 
   const evalClosures: Array<(arg: WasmVal) => WasmVal> = [];
   const dynamicFns = new Map<string, { params: string[]; body: WasmVal }>();
+  const dynFnById: Array<{ params: string[]; body: WasmVal }> = [];
+  const dynSlotByName = new Map<string, number>();
+  artifact.redefinableFnNames.forEach((name, slot) => {
+    dynSlotByName.set(name, slot);
+  });
+
+  function runWithDrive(fn: () => WasmVal): WasmVal {
+    if (!artifact.deepCalls) return fn();
+    const saved = exp.$drive_enter();
+    try {
+      const res = fn();
+      return exp.$drive_exit(res, saved);
+    } catch (e) {
+      exp.$drive_abort(saved);
+      throw e;
+    }
+  }
 
   function makeEvalClosure(fn: (arg: WasmVal) => WasmVal): WasmVal {
     const id = evalClosures.length;
@@ -221,7 +243,20 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
   }
 
   function applyCallable(callee: WasmVal, arg: WasmVal): WasmVal {
-    return exp.apply1(callee, arg);
+    return runWithDrive(() => exp.apply1(callee, arg));
+  }
+
+  function invokeDynamicDefun(def: { params: string[]; body: WasmVal }, args: WasmVal[]): WasmVal {
+    if (args.length < def.params.length) {
+      return makeEvalClosure((nextArg: WasmVal) => invokeDynamicDefun(def, [...args, nextArg]));
+    }
+    const nextEnv = new Map<string, WasmVal>();
+    for (let i = 0; i < def.params.length; i++) nextEnv.set(def.params[i], args[i]);
+    let res = evalKlValue(def.body, nextEnv);
+    for (let i = def.params.length; i < args.length; i++) {
+      res = applyCallable(res, args[i]);
+    }
+    return res;
   }
 
   function wasmEq(a: WasmVal, b: WasmVal): boolean {
@@ -270,7 +305,10 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
     return out;
   }
 
-  function evalKlValue(node: WasmVal, lexEnv: Map<string, WasmVal>): WasmVal {
+  function evalKlValue(initNode: WasmVal, initEnv: Map<string, WasmVal>): WasmVal {
+    let node = initNode;
+    let lexEnv = initEnv;
+    while (true) {
     const tag = exp.$tag(node);
     if (tag === 0 || tag === 1 || tag === 2 || tag === 3 || tag === 4 || tag === 6 || tag === 8 || tag === 9 || tag === 10) {
       return node;
@@ -289,7 +327,14 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (op === 'defun') {
           const fnName = getSymName(list[1]);
           const params = listToArray(list[2]).map((p) => getSymName(p));
-          dynamicFns.set(fnName, { params, body: list[3] });
+          const def = { params, body: list[3] };
+          dynamicFns.set(fnName, def);
+          const slot = dynSlotByName.get(fnName);
+          if (slot !== undefined) {
+            const dynId = dynFnById.length;
+            dynFnById.push(def);
+            exp.$set_dyn_fn(slot, dynId);
+          }
           return internSymbol(fnName);
         }
         if (op === 'lambda') {
@@ -309,16 +354,23 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         }
         if (op === 'if') {
           const cond = evalKlValue(list[1], lexEnv);
-          return exp.$tag(cond) === 1 ? evalKlValue(list[2], lexEnv) : evalKlValue(list[3], lexEnv);
+          node = exp.$tag(cond) === 1 ? list[2] : list[3];
+          continue;
         }
         if (op === 'cond') {
+          let matched = false;
           for (let i = 1; i < list.length; i++) {
             const clause = listToArray(list[i]);
             if (clause.length >= 2) {
               const test = evalKlValue(clause[0], lexEnv);
-              if (exp.$tag(test) === 1) return evalKlValue(clause[1], lexEnv);
+              if (exp.$tag(test) === 1) {
+                node = clause[1];
+                matched = true;
+                break;
+              }
             }
           }
+          if (matched) continue;
           raiseShenError('cond: no matching clause');
         }
         if (op === 'let') {
@@ -326,19 +378,26 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           const val = evalKlValue(list[2], lexEnv);
           const next = new Map(lexEnv);
           next.set(varName, val);
-          return evalKlValue(list[3], next);
+          node = list[3];
+          lexEnv = next;
+          continue;
         }
         if (op === 'do') {
           evalKlValue(list[1], lexEnv);
-          return evalKlValue(list[2], lexEnv);
+          node = list[2];
+          continue;
         }
         if (op === 'and') {
           const l = evalKlValue(list[1], lexEnv);
-          return exp.$tag(l) === 1 ? evalKlValue(list[2], lexEnv) : exp.$get_bool(0);
+          if (exp.$tag(l) !== 1) return exp.$get_bool(0);
+          node = list[2];
+          continue;
         }
         if (op === 'or') {
           const l = evalKlValue(list[1], lexEnv);
-          return exp.$tag(l) === 1 ? exp.$get_bool(1) : evalKlValue(list[2], lexEnv);
+          if (exp.$tag(l) === 1) return exp.$get_bool(1);
+          node = list[2];
+          continue;
         }
         if (op === 'trap-error') {
           try {
@@ -352,22 +411,17 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
 
         const evalArgs = list.slice(1).map((a) => evalKlValue(a, lexEnv));
 
-        // Dynamic eval-kl defuns take precedence over static fallbacks
+        // Dynamic eval-kl defuns take precedence over static fallbacks (TCO on exact arity)
         const dynFn = dynamicFns.get(op);
         if (dynFn) {
-          const invokeDyn = (args: WasmVal[]): WasmVal => {
-            if (args.length < dynFn.params.length) {
-              return makeEvalClosure((nextArg: WasmVal) => invokeDyn([...args, nextArg]));
-            }
-            const nextEnv = new Map<string, WasmVal>();
-            for (let i = 0; i < dynFn.params.length; i++) nextEnv.set(dynFn.params[i], args[i]);
-            let res = evalKlValue(dynFn.body, nextEnv);
-            for (let i = dynFn.params.length; i < args.length; i++) {
-              res = applyCallable(res, args[i]);
-            }
-            return res;
-          };
-          return invokeDyn(evalArgs);
+          if (evalArgs.length === dynFn.params.length) {
+            const callEnv = new Map<string, WasmVal>();
+            for (let i = 0; i < dynFn.params.length; i++) callEnv.set(dynFn.params[i], evalArgs[i]);
+            node = dynFn.body;
+            lexEnv = callEnv;
+            continue;
+          }
+          return invokeDynamicDefun(dynFn, evalArgs);
         }
 
         // Compiled module defuns take precedence over standalone primitives (with currying & over-application)
@@ -379,7 +433,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
             if (args.length < arity) {
               return makeEvalClosure((nextArg: WasmVal) => invokeCompiled([...args, nextArg]));
             }
-            let res = fn(...args.slice(0, arity));
+            let res = runWithDrive(() => fn(...args.slice(0, arity)));
             for (let i = arity; i < args.length; i++) {
               res = applyCallable(res, args[i]);
             }
@@ -428,26 +482,26 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (op === 'absvector?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 8 ? 1 : 0);
         if (op === 'absvector') {
           const n = Math.trunc(requireNum(evalArgs[0], 'absvector'));
-          if (n < 0) raiseShenError('absvector: size must be a non-negative integer');
+          if (!(n >= 0)) raiseShenError('absvector: size must be a non-negative integer');
           return exp.$make_vec(n);
         }
         if (op === '<-address') {
           if (exp.$tag(evalArgs[0]) !== 8) raiseShenError('<-address: expected absvector');
           const idx = Math.trunc(requireNum(evalArgs[1], '<-address'));
-          if (idx < 0 || idx >= exp.$vec_len(evalArgs[0])) raiseShenError('absvector index out of bounds');
+          if (!(idx >= 0 && idx < exp.$vec_len(evalArgs[0]))) raiseShenError('absvector index out of bounds');
           return exp.$vec_get(evalArgs[0], idx);
         }
         if (op === 'address->') {
           if (exp.$tag(evalArgs[0]) !== 8) raiseShenError('address->: expected absvector');
           const idx = Math.trunc(requireNum(evalArgs[1], 'address->'));
-          if (idx < 0 || idx >= exp.$vec_len(evalArgs[0])) raiseShenError('absvector index out of bounds');
+          if (!(idx >= 0 && idx < exp.$vec_len(evalArgs[0]))) raiseShenError('absvector index out of bounds');
           return exp.$vec_set(evalArgs[0], idx, evalArgs[2]);
         }
         if (op === 'cn') return exp.$make_str(requireStr(evalArgs[0], 'cn') + requireStr(evalArgs[1], 'cn'));
         if (op === 'pos') {
           const s = requireStr(evalArgs[0], 'pos');
           const i = Math.trunc(requireNum(evalArgs[1], 'pos'));
-          if (i < 0 || i >= s.length) raiseShenError(`pos: index ${i} out of bounds`);
+          if (!(i >= 0 && i < s.length)) raiseShenError(`pos: index ${i} out of bounds`);
           return exp.$make_str(s[i]);
         }
         if (op === 'hdstr') {
@@ -477,6 +531,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           return globals.get(k);
         }
         if (op === 'thaw') return applyCallable(evalArgs[0], exp.$get_nil());
+        if (op === 'eval-kl') return evalKlValue(evalArgs[0], new Map());
         if (op === 'simple-error') {
           const msg = exp.$tag(evalArgs[0]) === 6 ? exp.$get_str(evalArgs[0]) : formatValue(evalArgs[0]);
           raiseShenError(msg);
@@ -494,6 +549,11 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           stdout.push(text);
           return evalArgs[0];
         }
+        if (op === 'write-byte') {
+          const code = Math.trunc(requireNum(evalArgs[0], 'write-byte'));
+          stdout.push(String.fromCharCode(code));
+          return evalArgs[0];
+        }
         raiseShenError(`eval-kl: undefined function ${op}`);
       }
       let callee = evalKlValue(head, lexEnv);
@@ -503,6 +563,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
       return callee;
     }
     return node;
+    }
   }
 
   const kernelStubs: Record<string, (...args: WasmVal[]) => WasmVal> = {};
@@ -524,7 +585,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
       str_pos: (s: WasmVal, idx: WasmVal) => {
         const str = requireStr(s, 'pos');
         const i = Math.trunc(requireNum(idx, 'pos'));
-        if (i < 0 || i >= str.length) {
+        if (!(i >= 0 && i < str.length)) {
           raiseShenError(`pos: index ${i} out of bounds for string of length ${str.length}`);
         }
         return exp.$make_str(str[i]);
@@ -559,10 +620,10 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
       },
       trap_call: (thunk: WasmVal, handler: WasmVal) => {
         try {
-          return exp.apply1(thunk, exp.$get_nil());
+          return applyCallable(thunk, exp.$get_nil());
         } catch (e) {
           const { wasmErr } = extractCaughtWasmErr(e);
-          return exp.apply1(handler, wasmErr);
+          return applyCallable(handler, wasmErr);
         }
       },
       eval_kl: (expr: WasmVal) => evalKlValue(expr, new Map()),
@@ -575,6 +636,11 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (op === 1) {
           const text = exp.$tag(a) === 6 ? exp.$get_str(a) : formatValue(a);
           stdout.push(text);
+          return a;
+        }
+        if (op === 2) {
+          const code = Math.trunc(requireNum(a, 'write-byte'));
+          stdout.push(String.fromCharCode(code));
           return a;
         }
         return exp.$get_nil();
@@ -598,7 +664,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (ti !== 3 && ti !== 4) return null;
         const str = exp.$get_str(s);
         const i = Math.trunc(exp.$get_float(idx));
-        if (i < 0 || i >= str.length) return null;
+        if (!(i >= 0 && i < str.length)) return null;
         return exp.$make_str(str[i]);
       },
       str_try_tlstr: (s: WasmVal) => {
@@ -619,8 +685,16 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (ti !== 3 && ti !== 4) return null;
         const str = exp.$get_str(s);
         const i = Math.trunc(exp.$get_float(idx));
-        if (i < 0 || i >= str.length) return null;
+        if (!(i >= 0 && i < str.length)) return null;
         return exp.$make_float(str.charCodeAt(i));
+      },
+      eval_call_dyn: (dynId: number, argsVec: WasmVal) => {
+        const def = dynFnById[dynId];
+        if (!def) raiseShenError('invalid dynamic function cell');
+        const len = exp.$vec_len(argsVec);
+        const args: WasmVal[] = new Array(len);
+        for (let i = 0; i < len; i++) args[i] = exp.$vec_get(argsVec, i);
+        return invokeDynamicDefun(def, args);
       },
     },
     ...(Object.keys(kernelStubs).length > 0 ? { kernel: kernelStubs } : {}),
@@ -648,7 +722,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
       stdout.length = 0;
       const t0 = performance.now();
       try {
-        const res = exp.main();
+        const res = runWithDrive(() => exp.main());
         const durationMs = performance.now() - t0;
         return {
           ok: true,
@@ -675,12 +749,13 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
       if (typeof fn !== 'function') {
         throw new Error(`Exported WasmGC function '${fnName}' not found`);
       }
-      return (fn as (...a: WasmVal[]) => WasmVal)(...args);
+      return runWithDrive(() => (fn as (...a: WasmVal[]) => WasmVal)(...args));
     },
     formatValue,
     describeType,
     jsToWasm,
     getStdout: () => [...stdout],
     clearStdout: () => { stdout.length = 0; },
+    formatError: (e: unknown) => extractCaughtWasmErr(e).msg,
   };
 }

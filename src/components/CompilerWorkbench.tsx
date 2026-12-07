@@ -20,6 +20,8 @@ interface CompilerWorkbenchProps {
   activeLabel: string;
   optLevel: CompileOptLevel;
   onChangeOptLevel: (next: CompileOptLevel) => void;
+  deepCalls: boolean;
+  onChangeDeepCalls: (next: boolean) => void;
   onChangeSource: (next: string) => void;
   onSelectPreset: (id: string) => void;
   onUploadProgram: (filename: string, code: string) => void;
@@ -46,6 +48,8 @@ export function CompilerWorkbench({
   activeLabel,
   optLevel,
   onChangeOptLevel,
+  deepCalls,
+  onChangeDeepCalls,
   onChangeSource,
   onSelectPreset,
   onUploadProgram,
@@ -191,6 +195,19 @@ export function CompilerWorkbench({
             ))}
           </div>
 
+          <button
+            type="button"
+            onClick={() => onChangeDeepCalls(!deepCalls)}
+            title="Enable Fuel + $UNWIND lazy GC continuation spilling for unbounded non-tail recursion"
+            className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              deepCalls
+                ? 'bg-blue-50 border-blue-300 text-blue-800'
+                : 'bg-white border-slate-300 text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            Deep Calls: {deepCalls ? 'ON' : 'OFF'}
+          </button>
+
           {compilation && (
             <div className="hidden xl:flex items-center gap-2 text-xs text-slate-500 tabular-nums pl-1">
               {compilation.ok && artifact ? (
@@ -200,6 +217,12 @@ export function CompilerWorkbench({
                   <span>{artifact.stats.binaryBytes.toLocaleString()} B</span>
                   <span aria-hidden="true">·</span>
                   <span>{artifact.stats.tailCalls} tail calls</span>
+                  {artifact.stats.unwindPoints > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-blue-700 font-medium">{artifact.stats.unwindPoints} unwind</span>
+                    </>
+                  )}
                   {artifact.stats.i32Workers > 0 && (
                     <>
                       <span aria-hidden="true">·</span>

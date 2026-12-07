@@ -147,7 +147,7 @@ export function KernelExplorer({ onOpenInWorkbench }: KernelExplorerProps) {
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Layers className="w-3.5 h-3.5" />
-            {runningCombined ? 'Linking 446 defuns...' : 'Link Combined Module'}
+            {runningCombined ? `Linking ${totalDefuns} defuns...` : 'Link Combined Module'}
           </button>
           <button
             type="button"
@@ -156,7 +156,7 @@ export function KernelExplorer({ onOpenInWorkbench }: KernelExplorerProps) {
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
-            {runningAll ? 'Compiling 12 modules...' : 'Compile All 12 Files'}
+            {runningAll ? `Compiling ${SHEN_KERNEL_FILES.length} modules...` : `Compile All ${SHEN_KERNEL_FILES.length} Files`}
           </button>
         </div>
       </div>
@@ -168,7 +168,7 @@ export function KernelExplorer({ onOpenInWorkbench }: KernelExplorerProps) {
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-xs text-emerald-700 font-medium">
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Combined 12-file Shen {SHEN_KERNEL_VERSION} Kernel Module Verified by WebAssembly.validate()</span>
+                <span>Combined {SHEN_KERNEL_FILES.length}-file Shen {SHEN_KERNEL_VERSION} Kernel Module Verified by WebAssembly.validate()</span>
               </div>
               <p className="text-xs text-slate-600">
                 Single linked WasmGC binary with shared runtime helpers — compare with PR #26&apos;s 360 KB C-to-WASI output for 170 functions.

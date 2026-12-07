@@ -7,6 +7,7 @@ export interface CodePreset {
   title: string;
   category: string;
   description: string;
+  recommendedDeepCalls?: boolean;
   source: string;
 }
 
@@ -220,6 +221,39 @@ export const CODE_PRESETS: CodePreset[] = [
             (cons (bound? *unset*)
                   (cons (sum-bytes "Shen" 0 0)
                         (cons (vec-sum V 0 0) ()))))))
+`,
+  },
+  {
+    id: 'deep-nontail',
+    title: 'Deep Non-Tail Recursion (25k frames)',
+    category: 'Deep Calls',
+    recommendedDeepCalls: true,
+    description: '25,000 deep non-tail calls spilled lazily via Fuel + $UNWIND GC continuation frames without overflowing the Wasm stack.',
+    source: `; 25,000-deep non-tail recursion powered by Fuel + $UNWIND continuation spilling!
+; Unlike even?/odd?, neither sum-deep nor append is tail-recursive:
+;   sum-deep holds (+ N ...) on the continuation stack
+;   append holds (cons (hd Xs) ...) on the continuation stack
+; When fuel hits 0, frames unwind into GC $Frame closures and resume via $rt_drive.
+
+(defun sum-deep (N)
+  (if (= N 0)
+      0
+      (+ N (sum-deep (- N 1)))))
+
+(defun mklist (N Acc)
+  (if (= N 0) Acc (mklist (- N 1) (cons N Acc))))
+
+(defun append (Xs Ys)
+  (if (= () Xs)
+      Ys
+      (cons (hd Xs) (append (tl Xs) Ys))))
+
+(defun list-len (Xs Acc)
+  (if (= () Xs) Acc (list-len (tl Xs) (+ Acc 1))))
+
+(let S (sum-deep 25000)
+  (let L (append (mklist 12000 ()) (mklist 8000 ()))
+    (cons S (cons (list-len L 0) ()))))
 `,
   },
 ];

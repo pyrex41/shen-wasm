@@ -6,23 +6,25 @@ import { ArchitectureView } from './components/ArchitectureView';
 import { BenchmarkSuite } from './components/BenchmarkSuite';
 import { CompilerWorkbench } from './components/CompilerWorkbench';
 import { KernelExplorer } from './components/KernelExplorer';
+import { ShenReplView } from './components/ShenReplView';
 import { SuperoptView } from './components/SuperoptView';
 import { CODE_PRESETS } from './data/presets';
 import type { ShenKernelFile } from './data/shen43Kernel';
 
-type AppTab = 'compiler' | 'kernel' | 'benchmarks' | 'superopt' | 'architecture';
+type AppTab = 'compiler' | 'repl' | 'kernel' | 'benchmarks' | 'superopt' | 'architecture';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('compiler');
   const [source, setSource] = useState<string>(CODE_PRESETS[0].source);
   const [activeLabel, setActiveLabel] = useState<string>(CODE_PRESETS[0].title);
   const [optLevel, setOptLevel] = useState<CompileOptLevel>('O2');
+  const [deepCalls, setDeepCalls] = useState<boolean>(false);
   const [compilation, setCompilation] = useState<CompilationResult | null>(null);
   const [execution, setExecution] = useState<ExecutionResult | null>(null);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
 
-  const runCompileAndExecute = useCallback(async (codeToRun: string, level: CompileOptLevel) => {
-    const comp = compileKLambdaToWasmGC(codeToRun, { optLevel: level });
+  const runCompileAndExecute = useCallback(async (codeToRun: string, level: CompileOptLevel, enableDeepCalls: boolean) => {
+    const comp = compileKLambdaToWasmGC(codeToRun, { optLevel: level, deepCalls: enableDeepCalls });
     setCompilation(comp);
 
     if (!comp.ok || !comp.artifact) {
@@ -51,34 +53,43 @@ export default function App() {
 
   // Compile and execute the default preset on initial load
   useEffect(() => {
-    runCompileAndExecute(CODE_PRESETS[0].source, 'O2');
+    runCompileAndExecute(CODE_PRESETS[0].source, 'O2', false);
   }, [runCompileAndExecute]);
 
   function handleSelectPreset(presetId: string) {
     const preset = CODE_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
+    const nextDeep = preset.recommendedDeepCalls ? true : deepCalls;
+    if (preset.recommendedDeepCalls && !deepCalls) {
+      setDeepCalls(true);
+    }
     setSource(preset.source);
     setActiveLabel(preset.title);
-    runCompileAndExecute(preset.source, optLevel);
+    runCompileAndExecute(preset.source, optLevel, nextDeep);
   }
 
   function handleChangeOptLevel(next: CompileOptLevel) {
     setOptLevel(next);
-    runCompileAndExecute(source, next);
+    runCompileAndExecute(source, next, deepCalls);
+  }
+
+  function handleChangeDeepCalls(next: boolean) {
+    setDeepCalls(next);
+    runCompileAndExecute(source, optLevel, next);
   }
 
   function handleOpenKernelFile(file: ShenKernelFile) {
     setSource(file.source);
     setActiveLabel(`Shen 43.7 — ${file.filename}`);
     setActiveTab('compiler');
-    runCompileAndExecute(file.source, optLevel);
+    runCompileAndExecute(file.source, optLevel, deepCalls);
   }
 
   function handleLoadBenchmarkCode(title: string, code: string) {
     setSource(code);
     setActiveLabel(`Benchmark — ${title}`);
     setActiveTab('compiler');
-    runCompileAndExecute(code, optLevel);
+    runCompileAndExecute(code, optLevel, deepCalls);
   }
 
   function handleUploadProgram(filename: string, code: string, options?: { switchToCompiler?: boolean }) {
@@ -87,12 +98,13 @@ export default function App() {
     if (options?.switchToCompiler) {
       setActiveTab('compiler');
     }
-    runCompileAndExecute(code, optLevel);
+    runCompileAndExecute(code, optLevel, deepCalls);
   }
 
   const navItems: Array<{ id: AppTab; label: string }> = [
     { id: 'compiler', label: 'Compiler' },
-    { id: 'kernel', label: 'Shen 43.7 Kernel' },
+    { id: 'repl', label: 'Shen REPL' },
+    { id: 'kernel', label: 'Kernel 43.7' },
     { id: 'benchmarks', label: 'Benchmarks' },
     { id: 'superopt', label: 'Superopt' },
     { id: 'architecture', label: 'Architecture' },
@@ -143,7 +155,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setActiveTab('compiler');
-                runCompileAndExecute(source, optLevel);
+                runCompileAndExecute(source, optLevel, deepCalls);
               }}
               className="px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
             >
@@ -161,15 +173,18 @@ export default function App() {
             activeLabel={activeLabel}
             optLevel={optLevel}
             onChangeOptLevel={handleChangeOptLevel}
+            deepCalls={deepCalls}
+            onChangeDeepCalls={handleChangeDeepCalls}
             onChangeSource={setSource}
             onSelectPreset={handleSelectPreset}
             onUploadProgram={(filename, code) => handleUploadProgram(filename, code)}
-            onCompileAndRun={() => runCompileAndExecute(source, optLevel)}
+            onCompileAndRun={() => runCompileAndExecute(source, optLevel, deepCalls)}
             compilation={compilation}
             execution={execution}
             isExecuting={isExecuting}
           />
         )}
+        {activeTab === 'repl' && <ShenReplView />}
         {activeTab === 'kernel' && (
           <KernelExplorer onOpenInWorkbench={handleOpenKernelFile} />
         )}

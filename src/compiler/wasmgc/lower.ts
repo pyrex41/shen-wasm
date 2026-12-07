@@ -44,12 +44,14 @@ export const TYPE_IDX = {
   FLOAT: 2,    // (struct (field f64))
   SYM: 3,      // (struct (field i32))
   STR: 4,      // (struct (field externref))
-  CONS: 5,     // (struct (field (mut eqref)) (field (mut eqref)))
+  CONS: 5,     // (struct (field eqref) (field eqref))
   VEC: 6,      // (array (mut eqref))
   ENV: 7,      // (array (mut eqref))
   FN1: 8,      // (func (param (ref null $Env) eqref) (result eqref))
   CLOSURE: 9,  // (struct (field (ref null $Fn1)) (field (ref null $Env)))
   ERR: 10,     // (struct (field externref))
+  UNWIND: 11,  // (struct)
+  FRAME: 12,   // (struct (field (ref null $Fn1)) (field (ref null $Env)) (field i32) (field (mut (ref null $Frame))))
 } as const;
 
 export const TAG_IDX = {
@@ -71,7 +73,7 @@ export interface WasmFuncDef {
   name: string;
   watName: string;
   exportName?: string;
-  kind: 'runtime' | 'bridge' | 'defun' | 'lambda' | 'thunk' | 'curry-adapter' | 'entry' | 'i32-worker';
+  kind: 'runtime' | 'bridge' | 'defun' | 'lambda' | 'thunk' | 'curry-adapter' | 'entry' | 'i32-worker' | 'cont';
   params: number[][];
   results: number[][];
   watParams: string[];
@@ -82,9 +84,17 @@ export interface WasmFuncDef {
   referencedAsFuncref: boolean;
 }
 
+export interface LowerWasmGCOptions {
+  deepCalls?: boolean;
+  redefinable?: boolean;
+}
+
 export interface L7_WasmGCModule {
   lang: 'L7: WasmGC-IR';
   optLevel: CompileOptLevel;
+  deepCalls: boolean;
+  redefinable: boolean;
+  redefinableFnNames: string[];
   symbols: string[];
   strings: string[];
   imports: WasmImport[];
@@ -100,6 +110,7 @@ export interface L7_WasmGCModule {
     trapBranchesInlined: number;
     i32WorkerCount: number;
     consCastsEliminated: number;
+    unwindPoints: number;
     instructionCount: number;
   };
 }
@@ -107,6 +118,9 @@ export interface L7_WasmGCModule {
 export interface L8_WasmGCArtifact {
   lang: 'L8: WasmGC Binary';
   optLevel: CompileOptLevel;
+  deepCalls: boolean;
+  redefinable: boolean;
+  redefinableFnNames: string[];
   binary: Uint8Array;
   wat: string;
   valid: boolean;
@@ -126,6 +140,7 @@ export interface L8_WasmGCArtifact {
     trapBranchesInlined: number;
     i32Workers: number;
     consCastsEliminated: number;
+    unwindPoints: number;
   };
 }
 
@@ -163,378 +178,570 @@ const L7_SPEC: LanguageSpec<L7_WasmGCModule> = {
   },
 };
 
-export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
-  id: 'lower-wasmgc',
-  index: 7,
-  name: 'Lower to WasmGC IR',
-  summary: 'Maps Shen values onto WasmGC structs/arrays/i31ref, emitting native try_table exceptions, fused i32 branches, inline i31 arithmetic, cons-cast CSE, and unboxed i32 workers.',
-  sourceLang: 'L6: KL-Opt',
-  targetLang: L7_SPEC,
-  transform(prog) {
-    const isO2 = prog.optLevel === 'O2';
-    const symbols: string[] = [];
-    const symIdx = new Map<string, number>();
-    const internSym = (name: string): number => {
-      let id = symIdx.get(name);
-      if (id === undefined) {
-        id = symbols.length;
-        symbols.push(name);
-        symIdx.set(name, id);
+export function makePass7LowerToWasmGC(
+  options: LowerWasmGCOptions = {}
+): Nanopass<L6_Program, L7_WasmGCModule> {
+  const deepCalls = Boolean(options.deepCalls);
+  const redefinable = Boolean(options.redefinable);
+
+  return {
+    id: 'lower-wasmgc',
+    index: 7,
+    name: 'Lower to WasmGC IR',
+    summary:
+      'Maps Shen values onto WasmGC structs/arrays/i31ref, emitting native try_table exceptions, fused i32 branches, inline i31 arithmetic, cons-cast CSE, unboxed i32 workers, and optional fuel/$UNWIND deep-call continuations.',
+    sourceLang: 'L6: KL-Opt',
+    targetLang: L7_SPEC,
+    transform(prog) {
+      const isO2 = prog.optLevel === 'O2';
+      const symbols: string[] = [];
+      const symIdx = new Map<string, number>();
+      const internSym = (name: string): number => {
+        let id = symIdx.get(name);
+        if (id === undefined) {
+          id = symbols.length;
+          symbols.push(name);
+          symIdx.set(name, id);
+        }
+        return id;
+      };
+
+      const strings: string[] = [];
+      const strIdx = new Map<string, number>();
+      const internStr = (val: string): number => {
+        let id = strIdx.get(val);
+        if (id === undefined) {
+          id = strings.length;
+          strings.push(val);
+          strIdx.set(val, id);
+        }
+        return id;
+      };
+
+      const scanAtom = (a: L6_Atom) => {
+        if (a.tag === 'SymLit') internSym(a.name);
+        else if (a.tag === 'Str') internStr(a.value);
+      };
+      const scanTest = (t: L6_Test) => {
+        if (t.kind === 'Atom') scanAtom(t.atom);
+        else if (t.kind === 'EqFast') { scanAtom(t.left); scanAtom(t.right); }
+        else t.args.forEach(scanAtom);
+      };
+      const scanC = (c: L6_CExpr) => {
+        switch (c.tag) {
+          case 'Atom': scanAtom(c.atom); break;
+          case 'MakeClosure': c.captures.forEach(scanAtom); break;
+          case 'TrapCall': scanAtom(c.thunk); scanAtom(c.handler); break;
+          case 'TryInline':
+            scanA(c.body);
+            if (c.handlerBody) scanA(c.handlerBody);
+            if (c.handlerExpr) scanAtom(c.handlerExpr);
+            break;
+          case 'EqFast': scanAtom(c.left); scanAtom(c.right); break;
+          case 'PrimCall': case 'DirectCall': c.args.forEach(scanAtom); break;
+          case 'ClosureCall': scanAtom(c.callee); scanAtom(c.arg); break;
+          case 'If': scanTest(c.test); scanA(c.conseq); scanA(c.alt); break;
+        }
+      };
+      const scanA = (a: L6_AExpr) => {
+        if (a.tag === 'Halt') scanC(a.expr);
+        else { scanC(a.init); scanA(a.body); }
+      };
+      prog.functions.forEach((f) => scanA(f.body));
+
+      // Fixed module globals 0..8, followed by interned $Sym globals at 9..9+symbols.length-1,
+      // followed by mutable function cell globals (when redefinable === true)
+      const G_NIL = 0;
+      const G_TRUE = 1;
+      const G_FALSE = 2;
+      const G_UNWIND = 3;
+      const G_FUEL = 4;
+      const G_STACK = 5;
+      const G_SEG_HEAD = 6;
+      const G_SEG_TAIL = 7;
+      const G_PENDING = 8;
+      const SYM_GLOBAL_BASE = 9;
+      const symGlobalIdx = (name: string) => SYM_GLOBAL_BASE + internSym(name);
+
+      const redefinableFnNames: string[] = [];
+      const dynSlotMap = new Map<string, number>();
+      if (redefinable) {
+        for (const fn of prog.functions) {
+          if (fn.kind === 'defun') {
+            dynSlotMap.set(fn.name, redefinableFnNames.length);
+            redefinableFnNames.push(fn.name);
+          }
+        }
       }
-      return id;
-    };
 
-    const strings: string[] = [];
-    const strIdx = new Map<string, number>();
-    const internStr = (val: string): number => {
-      let id = strIdx.get(val);
-      if (id === undefined) {
-        id = strings.length;
-        strings.push(val);
-        strIdx.set(val, id);
+      const EQ = [VAL.EQREF];
+      const I32 = [VAL.I32];
+      const EXT = [VAL.EXTERNREF];
+
+      const imports: WasmImport[] = [
+        { module: 'host', name: 'const_str', sigKey: 'i32->eq', params: [I32], results: [EQ], watParams: ['i32'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_cn', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_pos', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_tlstr', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'val_to_str', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_to_n', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'n_to_str', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_eq', sigKey: 'ext,ext->i32', params: [EXT, EXT], results: [I32], watParams: ['externref', 'externref'], watResults: ['i32'] },
+        { module: 'host', name: 'intern', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'global_set', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'global_get', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'simple_error', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'trap_call', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'eval_kl', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'get_time', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'io_op', sigKey: 'i32,eq,eq->eq', params: [I32, EQ, EQ], results: [EQ], watParams: ['i32', 'eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'eval_apply', sigKey: 'i32,eq->eq', params: [I32, EQ], results: [EQ], watParams: ['i32', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'global_try_get', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_try_pos', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_try_tlstr', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_try_to_n', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_try_byte_at', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'eval_call_dyn', sigKey: 'i32,eq->eq', params: [I32, EQ], results: [EQ], watParams: ['i32', 'eqref'], watResults: ['eqref'] },
+      ];
+
+      const IMP = {
+        CONST_STR: 0, STR_CN: 1, STR_POS: 2, STR_TLSTR: 3, VAL_TO_STR: 4,
+        STR_TO_N: 5, N_TO_STR: 6, STR_EQ: 7, INTERN: 8, GLOBAL_SET: 9,
+        GLOBAL_GET: 10, SIMPLE_ERROR: 11, TRAP_CALL: 12, EVAL_KL: 13,
+        GET_TIME: 14, IO_OP: 15, EVAL_APPLY: 16,
+        GLOBAL_TRY_GET: 17, STR_TRY_POS: 18, STR_TRY_TLSTR: 19, STR_TRY_TO_N: 20, STR_TRY_BYTE_AT: 21,
+        EVAL_CALL_DYN: 22,
+      };
+
+      const extFnIdx = new Map<string, number>();
+      for (const [extName, arity] of Object.entries(prog.externalFns)) {
+        const idx = imports.length;
+        extFnIdx.set(extName, idx);
+        imports.push({
+          module: 'kernel',
+          name: extName,
+          sigKey: `ext_${arity}`,
+          params: Array.from({ length: arity }, () => EQ),
+          results: [EQ],
+          watParams: Array.from({ length: arity }, () => 'eqref'),
+          watResults: ['eqref'],
+        });
       }
-      return id;
-    };
 
-    const scanAtom = (a: L6_Atom) => {
-      if (a.tag === 'SymLit') internSym(a.name);
-      else if (a.tag === 'Str') internStr(a.value);
-    };
-    const scanTest = (t: L6_Test) => {
-      if (t.kind === 'Atom') scanAtom(t.atom);
-      else if (t.kind === 'EqFast') { scanAtom(t.left); scanAtom(t.right); }
-      else t.args.forEach(scanAtom);
-    };
-    const scanC = (c: L6_CExpr) => {
-      switch (c.tag) {
-        case 'Atom': scanAtom(c.atom); break;
-        case 'MakeClosure': c.captures.forEach(scanAtom); break;
-        case 'TrapCall': scanAtom(c.thunk); scanAtom(c.handler); break;
-        case 'TryInline':
-          scanA(c.body);
-          if (c.handlerBody) scanA(c.handlerBody);
-          if (c.handlerExpr) scanAtom(c.handlerExpr);
-          break;
-        case 'EqFast': scanAtom(c.left); scanAtom(c.right); break;
-        case 'PrimCall': case 'DirectCall': c.args.forEach(scanAtom); break;
-        case 'ClosureCall': scanAtom(c.callee); scanAtom(c.arg); break;
-        case 'If': scanTest(c.test); scanA(c.conseq); scanA(c.alt); break;
-      }
-    };
-    const scanA = (a: L6_AExpr) => {
-      if (a.tag === 'Halt') scanC(a.expr);
-      else { scanC(a.init); scanA(a.body); }
-    };
-    prog.functions.forEach((f) => scanA(f.body));
+      const importCount = imports.length;
 
-    const G_NIL = 0;
-    const G_TRUE = 1;
-    const G_FALSE = 2;
-    const symGlobalIdx = (name: string) => 3 + internSym(name);
+      // Pre-intern static error messages so checked WasmGC guards throw $shen_err instead of trapping
+      const ERR_STR = {
+        NOT_NUM: internStr('expected a number'),
+        DIV_ZERO: internStr('division by zero'),
+        NOT_CONS: internStr('hd/tl: argument is not a non-empty list'),
+        VEC_BOUNDS: internStr('vector access: invalid vector or index out of bounds'),
+        VEC_SIZE: internStr('absvector: expected a non-negative integer size'),
+        NOT_CLOSURE: internStr('cannot apply non-function value'),
+        NOT_ERR: internStr('error-to-string: expected an error object'),
+      };
 
-    const EQ = [VAL.EQREF];
-    const I32 = [VAL.I32];
-    const EXT = [VAL.EXTERNREF];
+      // Compute dynGlobalBase AFTER all static symbols have been interned (all symbols are scanned above)
+      const dynGlobalBase = SYM_GLOBAL_BASE + symbols.length;
 
-    const imports: WasmImport[] = [
-      { module: 'host', name: 'const_str', sigKey: 'i32->eq', params: [I32], results: [EQ], watParams: ['i32'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_cn', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_pos', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_tlstr', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'val_to_str', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_to_n', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'n_to_str', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_eq', sigKey: 'ext,ext->i32', params: [EXT, EXT], results: [I32], watParams: ['externref', 'externref'], watResults: ['i32'] },
-      { module: 'host', name: 'intern', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'global_set', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'global_get', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'simple_error', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'trap_call', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'eval_kl', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'get_time', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'io_op', sigKey: 'i32,eq,eq->eq', params: [I32, EQ, EQ], results: [EQ], watParams: ['i32', 'eqref', 'eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'eval_apply', sigKey: 'i32,eq->eq', params: [I32, EQ], results: [EQ], watParams: ['i32', 'eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'global_try_get', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_try_pos', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_try_tlstr', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_try_to_n', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
-      { module: 'host', name: 'str_try_byte_at', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
-    ];
+      const RT = {
+        TO_F64: importCount + 0,
+        FROM_F64: importCount + 1,
+        ADD: importCount + 2,
+        SUB: importCount + 3,
+        MUL: importCount + 4,
+        DIV: importCount + 5,
+        CMP_I32: importCount + 6,
+        CMP: importCount + 7,
+        EQ: importCount + 8,
+        EQ_BOOL: importCount + 9,
+        APPLY1: importCount + 10,
+        IS_TRUE: importCount + 11,
+        THROW_ERR: importCount + 12,
+        THROW_STR_ID: importCount + 13,
+        VEC_NEW: importCount + 14,
+        VEC_GET: importCount + 15,
+        VEC_SET: importCount + 16,
+        ERR_TO_STR: importCount + 17,
+        JS_GET_NIL: importCount + 18,
+        JS_GET_BOOL: importCount + 19,
+        JS_MAKE_STR: importCount + 20,
+        JS_GET_STR: importCount + 21,
+        JS_MAKE_SYM: importCount + 22,
+        JS_GET_SYM_ID: importCount + 23,
+        JS_MAKE_FLOAT: importCount + 24,
+        JS_GET_FLOAT: importCount + 25,
+        JS_MAKE_CONS: importCount + 26,
+        JS_CONS_HD: importCount + 27,
+        JS_CONS_TL: importCount + 28,
+        JS_MAKE_VEC: importCount + 29,
+        JS_VEC_LEN: importCount + 30,
+        JS_VEC_GET: importCount + 31,
+        JS_VEC_SET: importCount + 32,
+        JS_MAKE_ERR: importCount + 33,
+        JS_GET_ERR: importCount + 34,
+        JS_TAG: importCount + 35,
+        JS_STATIC_SYM: importCount + 36,
+        EVAL_TRAMPOLINE: importCount + 37,
+        JS_MAKE_EVAL_CLOSURE: importCount + 38,
+        VEC_TRY_GET: importCount + 39,
+        PUSH_FRAME: importCount + 40,
+        DRIVE: importCount + 41,
+        JS_DRIVE_ENTER: importCount + 42,
+        JS_DRIVE_EXIT: importCount + 43,
+        JS_DRIVE_ABORT: importCount + 44,
+        JS_SET_DYN_FN: importCount + 45,
+      };
 
-    const IMP = {
-      CONST_STR: 0, STR_CN: 1, STR_POS: 2, STR_TLSTR: 3, VAL_TO_STR: 4,
-      STR_TO_N: 5, N_TO_STR: 6, STR_EQ: 7, INTERN: 8, GLOBAL_SET: 9,
-      GLOBAL_GET: 10, SIMPLE_ERROR: 11, TRAP_CALL: 12, EVAL_KL: 13,
-      GET_TIME: 14, IO_OP: 15, EVAL_APPLY: 16,
-      GLOBAL_TRY_GET: 17, STR_TRY_POS: 18, STR_TRY_TLSTR: 19, STR_TRY_TO_N: 20, STR_TRY_BYTE_AT: 21,
-    };
-
-    const extFnIdx = new Map<string, number>();
-    for (const [extName, arity] of Object.entries(prog.externalFns)) {
-      const idx = imports.length;
-      extFnIdx.set(extName, idx);
-      imports.push({
-        module: 'kernel',
-        name: extName,
-        sigKey: `ext_${arity}`,
-        params: Array.from({ length: arity }, () => EQ),
-        results: [EQ],
-        watParams: Array.from({ length: arity }, () => 'eqref'),
-        watResults: ['eqref'],
+      const RT_COUNT = 46;
+      const userFnBase = importCount + RT_COUNT;
+      const userFnIdx = new Map<string, number>();
+      prog.functions.forEach((f, i) => {
+        userFnIdx.set(f.name, userFnBase + i);
       });
-    }
 
-    const importCount = imports.length;
-
-    // Pre-intern static error messages so checked WasmGC guards throw $shen_err instead of trapping
-    const ERR_STR = {
-      NOT_NUM: internStr('expected a number'),
-      DIV_ZERO: internStr('division by zero'),
-      NOT_CONS: internStr('hd/tl: argument is not a non-empty list'),
-      VEC_BOUNDS: internStr('vector access: invalid vector or index out of bounds'),
-      VEC_SIZE: internStr('absvector: expected a non-negative integer size'),
-      NOT_CLOSURE: internStr('cannot apply non-function value'),
-      NOT_ERR: internStr('error-to-string: expected an error object'),
-    };
-
-    const RT = {
-      TO_F64: importCount + 0,
-      FROM_F64: importCount + 1,
-      ADD: importCount + 2,
-      SUB: importCount + 3,
-      MUL: importCount + 4,
-      DIV: importCount + 5,
-      CMP_I32: importCount + 6,
-      CMP: importCount + 7,
-      EQ: importCount + 8,
-      EQ_BOOL: importCount + 9,
-      APPLY1: importCount + 10,
-      IS_TRUE: importCount + 11,
-      THROW_ERR: importCount + 12,
-      THROW_STR_ID: importCount + 13,
-      VEC_NEW: importCount + 14,
-      VEC_GET: importCount + 15,
-      VEC_SET: importCount + 16,
-      ERR_TO_STR: importCount + 17,
-      JS_GET_NIL: importCount + 18,
-      JS_GET_BOOL: importCount + 19,
-      JS_MAKE_STR: importCount + 20,
-      JS_GET_STR: importCount + 21,
-      JS_MAKE_SYM: importCount + 22,
-      JS_GET_SYM_ID: importCount + 23,
-      JS_MAKE_FLOAT: importCount + 24,
-      JS_GET_FLOAT: importCount + 25,
-      JS_MAKE_CONS: importCount + 26,
-      JS_CONS_HD: importCount + 27,
-      JS_CONS_TL: importCount + 28,
-      JS_MAKE_VEC: importCount + 29,
-      JS_VEC_LEN: importCount + 30,
-      JS_VEC_GET: importCount + 31,
-      JS_VEC_SET: importCount + 32,
-      JS_MAKE_ERR: importCount + 33,
-      JS_GET_ERR: importCount + 34,
-      JS_TAG: importCount + 35,
-      JS_STATIC_SYM: importCount + 36,
-      EVAL_TRAMPOLINE: importCount + 37,
-      JS_MAKE_EVAL_CLOSURE: importCount + 38,
-      VEC_TRY_GET: importCount + 39,
-    };
-
-    const RT_COUNT = 40;
-    const userFnBase = importCount + RT_COUNT;
-    const userFnIdx = new Map<string, number>();
-    prog.functions.forEach((f, i) => {
-      userFnIdx.set(f.name, userFnBase + i);
-    });
-
-    // Reserve indices for O2 unboxed i32 worker functions right after user functions!
-    const workerSpecs: I32WorkerSpec[] = isO2 ? Object.values(prog.i32Workers) : [];
-    const workerBase = userFnBase + prog.functions.length;
-    const workerIdx = new Map<string, number>();
-    workerSpecs.forEach((w, i) => {
-      workerIdx.set(w.fnName, workerBase + i);
-    });
-
-    const rtFuncs = buildRuntimeFunctions(RT, G_NIL, G_TRUE, G_FALSE, IMP, symbols.length, ERR_STR);
-
-    let tailCallInstructions = 0;
-    let closureAllocations = 0;
-    let eqFastInstructions = 0;
-    let tryTableCount = 0;
-    let trapBranchesInlined = 0;
-    let consCastsEliminated = 0;
-    let totalInstrs = 0;
-
-    // Helper: emit a single user/lifted polymorphic eqref function
-    const userFuncs: WasmFuncDef[] = prog.functions.map((fn) => {
-      const localMap = new Map<string, number>();
-      const params: number[][] = [];
-      const watParams: string[] = [];
-
-      let paramIdx = 0;
-      if (fn.hasEnv) {
-        params.push(refNullType(TYPE_IDX.ENV));
-        watParams.push('(param $env (ref null $Env))');
-        localMap.set('$env', paramIdx++);
-      }
-      for (const p of fn.params) {
-        params.push(EQ);
-        watParams.push(`(param ${sanitizeWatName(p)} eqref)`);
-        localMap.set(p, paramIdx++);
-      }
-
-      const locals: Array<{ type: number[]; watType: string; name: string }> = [];
-      const allocLocal = (name: string, type: number[] = EQ, watType = 'eqref'): number => {
-        const idx = paramIdx + locals.length;
-        locals.push({ type, watType, name });
-        localMap.set(name, idx);
-        return idx;
-      };
-
-      let tmpClosLocal = -1;
-      const getTmpClos = () => {
-        if (tmpClosLocal === -1) tmpClosLocal = allocLocal('$tmp_clos', refNullType(TYPE_IDX.CLOSURE), '(ref null $Closure)');
-        return tmpClosLocal;
-      };
-      let tmpVecLocal = -1;
-      const getTmpVec = () => {
-        if (tmpVecLocal === -1) tmpVecLocal = allocLocal('$tmp_vec', refNullType(TYPE_IDX.VEC), '(ref null $Vec)');
-        return tmpVecLocal;
-      };
-      let tmpI32Local = -1;
-      const getTmpI32 = () => {
-        if (tmpI32Local === -1) tmpI32Local = allocLocal('$tmp_i32', I32, 'i32');
-        return tmpI32Local;
-      };
-      let tmpErrLocal = -1;
-      const getTmpErr = () => {
-        if (tmpErrLocal === -1) tmpErrLocal = allocLocal('$tmp_err', EQ, 'eqref');
-        return tmpErrLocal;
-      };
-
-      // Scoped cons-cast CSE cache stack
-      const consCacheStack: Array<Map<string, number>> = [new Map()];
-      const lookupConsCache = (varName: string): number | undefined => {
-        for (let i = consCacheStack.length - 1; i >= 0; i--) {
-          const hit = consCacheStack[i].get(varName);
-          if (hit !== undefined) return hit;
-        }
-        return undefined;
-      };
-
-      const bytes: number[] = [];
-      const wat: string[] = [];
-
-      const emit = (b: number[], w: string) => {
-        bytes.push(...b);
-        if (w) wat.push(w);
-        totalInstrs++;
-      };
-
-      // O2 Fast Entry Dispatch into unboxed $fn$i32 worker if this defun has one!
-      const workerSpec = isO2 && fn.kind === 'defun' ? prog.i32Workers[fn.name] : undefined;
-      if (workerSpec) {
-        const wIdx = workerIdx.get(fn.name)!;
-        // Check all params are i31
-        for (let pi = 0; pi < fn.params.length; pi++) {
-          emit([OP.LOCAL_GET, ...uleb128(pi)], `local.get ${sanitizeWatName(fn.params[pi])}`);
-          emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
-          if (pi > 0) emit([OP.I32_AND], 'i32.and');
-        }
-        emit([OP.IF, 0x40], 'if ;; fast-path dispatch to unboxed i32 worker');
-        emit([OP.BLOCK, 0x40], '  block $bail_overflow');
-        emit(
-          [OP.TRY_TABLE, VAL.EQREF, 0x01, 0x00, ...uleb128(TAG_IDX.I31_OVERFLOW), 0x00],
-          '    try_table (result eqref) (catch $i31_overflow $bail_overflow)'
-        );
-        for (let pi = 0; pi < fn.params.length; pi++) {
-          emit([OP.LOCAL_GET, ...uleb128(pi)], `      local.get ${sanitizeWatName(fn.params[pi])}`);
-          emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '      ref.cast (ref i31)');
-          emit([OP.GC_PREFIX, GC.I31_GET_S], '      i31.get_s');
-        }
-        emit([OP.CALL, ...uleb128(wIdx)], `      call ${sanitizeWatName(fn.name + '$i32')}`);
-        if (workerSpec.returnKind === 'i32') {
-          emit([OP.GC_PREFIX, GC.REF_I31], '      ref.i31');
-        }
-        emit([OP.END], '    end');
-        emit([OP.RETURN], '    return');
-        emit([OP.END], '  end ;; $bail_overflow -> fall through to generic eqref path');
-        emit([OP.END], 'end');
-      }
-
-      const emitAtom = (a: L6_Atom) => {
-        switch (a.tag) {
-          case 'Nil':
-            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
-            break;
-          case 'Bool':
-            emit(
-              [OP.GLOBAL_GET, ...uleb128(a.value ? G_TRUE : G_FALSE)],
-              `global.get ${a.value ? '$g_true' : '$g_false'}`
+      // Unwind analysis helpers (only non-tail calls can grow the Wasm call stack)
+      const cExprCanUnwind = (c: L6_CExpr): boolean => {
+        switch (c.tag) {
+          case 'DirectCall':
+            return !c.tail && userFnIdx.has(c.fn);
+          case 'ClosureCall':
+            return !c.tail;
+          case 'PrimCall':
+            return c.prim === 'thaw';
+          case 'If':
+            return aExprCanUnwind(c.conseq) || aExprCanUnwind(c.alt);
+          case 'TryInline':
+            return (
+              aExprCanUnwind(c.body) ||
+              (c.handlerBody ? aExprCanUnwind(c.handlerBody) : Boolean(c.handlerExpr))
             );
+          default:
+            return false;
+        }
+      };
+
+      const aExprCanUnwind = (a: L6_AExpr): boolean => {
+        if (a.tag === 'Halt') return cExprCanUnwind(a.expr);
+        return cExprCanUnwind(a.init) || aExprCanUnwind(a.body);
+      };
+
+      // Reserve indices for O2 unboxed i32 worker functions right after user functions!
+      // When redefinable is enabled, skip i32 workers so calls cannot bypass mutable function cells.
+      // When deepCalls is enabled, keep tail-only i32 workers (zero stack growth) and skip non-tail ones.
+      const fnMap = new Map<string, L6_Function>();
+      prog.functions.forEach((f) => fnMap.set(f.name, f));
+
+      const rawWorkerSpecs: I32WorkerSpec[] = isO2 && !redefinable ? Object.values(prog.i32Workers) : [];
+      const workerSpecs: I32WorkerSpec[] = deepCalls
+        ? rawWorkerSpecs.filter((w) => {
+            const f = fnMap.get(w.fnName);
+            return f ? !aExprCanUnwind(f.body) : false;
+          })
+        : rawWorkerSpecs;
+      const workerBase = userFnBase + prog.functions.length;
+      const workerIdx = new Map<string, number>();
+      workerSpecs.forEach((w, i) => {
+        workerIdx.set(w.fnName, workerBase + i);
+      });
+
+      // Auxiliary continuation / entry / catch functions emitted for deepCalls sit right after workerFuncs
+      const auxBase = workerBase + workerSpecs.length;
+      const auxFuncs: WasmFuncDef[] = [];
+      let auxCounter = 0;
+
+      const rtFuncs = buildRuntimeFunctions(
+        RT,
+        {
+          G_NIL,
+          G_TRUE,
+          G_FALSE,
+          G_UNWIND,
+          G_FUEL,
+          G_STACK,
+          G_SEG_HEAD,
+          G_SEG_TAIL,
+          G_PENDING,
+          SYM_GLOBAL_BASE,
+          dynGlobalBase,
+          dynCount: redefinableFnNames.length,
+        },
+        IMP,
+        symbols.length,
+        ERR_STR
+      );
+
+      let tailCallInstructions = 0;
+      let closureAllocations = 0;
+      let eqFastInstructions = 0;
+      let tryTableCount = 0;
+      let trapBranchesInlined = 0;
+      let consCastsEliminated = 0;
+      let unwindPoints = 0;
+      let totalInstrs = 0;
+
+      // Free-variable collection for continuation / catch frame splitting
+      const collectFreeAtom = (
+        a: L6_Atom,
+        bound: Set<string>,
+        outVars: Set<string>,
+        needsParentEnv: { value: boolean }
+      ) => {
+        if (a.tag === 'VarRef') {
+          if (!bound.has(a.name)) outVars.add(a.name);
+        } else if (a.tag === 'EnvRef') {
+          needsParentEnv.value = true;
+        }
+      };
+
+      const collectFreeTest = (
+        t: L6_Test,
+        bound: Set<string>,
+        outVars: Set<string>,
+        needsParentEnv: { value: boolean }
+      ) => {
+        if (t.kind === 'Atom') collectFreeAtom(t.atom, bound, outVars, needsParentEnv);
+        else if (t.kind === 'EqFast') {
+          collectFreeAtom(t.left, bound, outVars, needsParentEnv);
+          collectFreeAtom(t.right, bound, outVars, needsParentEnv);
+        } else {
+          t.args.forEach((arg) => collectFreeAtom(arg, bound, outVars, needsParentEnv));
+        }
+      };
+
+      const collectFreeC = (
+        c: L6_CExpr,
+        bound: Set<string>,
+        outVars: Set<string>,
+        needsParentEnv: { value: boolean }
+      ) => {
+        switch (c.tag) {
+          case 'Atom':
+            collectFreeAtom(c.atom, bound, outVars, needsParentEnv);
             break;
-          case 'Num':
-            if (isI31Int(a.value)) {
-              emit([OP.I32_CONST, ...sleb128(a.value)], `i32.const ${a.value}`);
-              emit([OP.GC_PREFIX, GC.REF_I31], 'ref.i31');
-            } else {
-              emit([OP.F64_CONST, ...encodeF64(a.value)], `f64.const ${a.value}`);
-              emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.FLOAT)], 'struct.new $Float');
+          case 'EqFast':
+            collectFreeAtom(c.left, bound, outVars, needsParentEnv);
+            collectFreeAtom(c.right, bound, outVars, needsParentEnv);
+            break;
+          case 'MakeClosure':
+            c.captures.forEach((cap) => collectFreeAtom(cap, bound, outVars, needsParentEnv));
+            break;
+          case 'TrapCall':
+            collectFreeAtom(c.thunk, bound, outVars, needsParentEnv);
+            collectFreeAtom(c.handler, bound, outVars, needsParentEnv);
+            break;
+          case 'PrimCall':
+          case 'DirectCall':
+            c.args.forEach((arg) => collectFreeAtom(arg, bound, outVars, needsParentEnv));
+            break;
+          case 'ClosureCall':
+            collectFreeAtom(c.callee, bound, outVars, needsParentEnv);
+            collectFreeAtom(c.arg, bound, outVars, needsParentEnv);
+            break;
+          case 'If':
+            collectFreeTest(c.test, bound, outVars, needsParentEnv);
+            collectFreeA(c.conseq, bound, outVars, needsParentEnv);
+            collectFreeA(c.alt, bound, outVars, needsParentEnv);
+            break;
+          case 'TryInline':
+            collectFreeA(c.body, bound, outVars, needsParentEnv);
+            if (c.handlerBody) {
+              const nextBound = new Set(bound);
+              if (c.errVar !== null) nextBound.add(c.errVar);
+              collectFreeA(c.handlerBody, nextBound, outVars, needsParentEnv);
+            }
+            if (c.handlerExpr) {
+              collectFreeAtom(c.handlerExpr, bound, outVars, needsParentEnv);
             }
             break;
-          case 'Str': {
-            const id = internStr(a.value);
-            emit([OP.I32_CONST, ...sleb128(id)], `i32.const ${id}`);
-            emit([OP.CALL, ...uleb128(IMP.CONST_STR)], `call $host.const_str ;; ${JSON.stringify(a.value.slice(0, 24))}`);
-            break;
-          }
-          case 'SymLit': {
-            const gIdx = symGlobalIdx(a.name);
-            emit([OP.GLOBAL_GET, ...uleb128(gIdx)], `global.get $sym_${internSym(a.name)} ;; '${a.name}`);
-            break;
-          }
-          case 'VarRef': {
-            const idx = localMap.get(a.name);
-            if (idx === undefined) throw new Error(`Codegen error: unknown local ${a.name} in ${fn.name}`);
-            emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
-            break;
-          }
-          case 'EnvRef': {
-            emit([OP.LOCAL_GET, 0], 'local.get $env');
-            emit([OP.I32_CONST, ...sleb128(a.index)], `i32.const ${a.index}`);
-            emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)], `array.get $Env ;; ${a.origName}`);
-            break;
-          }
         }
       };
 
-      const emitInlineI31AddSub = (isAdd: boolean, a: L6_Atom, b: L6_Atom) => {
-        const i32Op = isAdd ? OP.I32_ADD : OP.I32_SUB;
-        const i32OpName = isAdd ? 'i32.add' : 'i32.sub';
-        const fallbackFn = isAdd ? RT.ADD : RT.SUB;
-        const fallbackName = isAdd ? '$rt_add' : '$rt_sub';
-        const rLoc = getTmpI32();
+      const collectFreeA = (
+        a: L6_AExpr,
+        bound: Set<string>,
+        outVars: Set<string>,
+        needsParentEnv: { value: boolean }
+      ) => {
+        if (a.tag === 'Halt') {
+          collectFreeC(a.expr, bound, outVars, needsParentEnv);
+        } else {
+          collectFreeC(a.init, bound, outVars, needsParentEnv);
+          const nextBound = new Set(bound);
+          nextBound.add(a.name);
+          collectFreeA(a.body, nextBound, outVars, needsParentEnv);
+        }
+      };
 
-        // Cache EnvRef operands once in a local to avoid duplicate array.get $Env loads
-        let aCached = -1;
-        let bCached = -1;
-        const emitA = () => {
-          if (aCached !== -1) {
-            emit([OP.LOCAL_GET, ...uleb128(aCached)], 'local.get $env_op_a');
-          } else {
-            emitAtom(a);
+      // Shared body emitter used by user functions AND generated $cont_k / $catch_k continuations
+      const emitBodyIntoFunc = (cfg: {
+        fnName: string;
+        paramCount: number;
+        initialLocalMap: Map<string, number>;
+        allowSelfLoop: boolean;
+        selfParamNames: string[];
+        body: L6_AExpr;
+        prelude?: (
+          emit: (b: number[], w: string) => void,
+          allocLocal: (name: string, type?: number[], watType?: string) => number
+        ) => void;
+        wrapInDrive?: boolean;
+      }): {
+        locals: Array<{ type: number[]; watType: string; name: string }>;
+        bodyBytes: number[];
+        watLines: string[];
+      } => {
+        const localMap = new Map<string, number>(cfg.initialLocalMap);
+        const locals: Array<{ type: number[]; watType: string; name: string }> = [];
+        const allocLocal = (name: string, type: number[] = EQ, watType = 'eqref'): number => {
+          const idx = cfg.paramCount + locals.length;
+          locals.push({ type, watType, name });
+          localMap.set(name, idx);
+          return idx;
+        };
+
+        let tmpClosLocal = -1;
+        const getTmpClos = () => {
+          if (tmpClosLocal === -1) tmpClosLocal = allocLocal('$tmp_clos', refNullType(TYPE_IDX.CLOSURE), '(ref null $Closure)');
+          return tmpClosLocal;
+        };
+        let tmpI32Local = -1;
+        const getTmpI32 = () => {
+          if (tmpI32Local === -1) tmpI32Local = allocLocal('$tmp_i32', I32, 'i32');
+          return tmpI32Local;
+        };
+        let tmpErrLocal = -1;
+        const getTmpErr = () => {
+          if (tmpErrLocal === -1) tmpErrLocal = allocLocal('$tmp_err', EQ, 'eqref');
+          return tmpErrLocal;
+        };
+
+        const consCacheStack: Array<Map<string, number>> = [new Map()];
+        const lookupConsCache = (varName: string): number | undefined => {
+          for (let i = consCacheStack.length - 1; i >= 0; i--) {
+            const hit = consCacheStack[i].get(varName);
+            if (hit !== undefined) return hit;
+          }
+          return undefined;
+        };
+
+        const bytes: number[] = [];
+        const wat: string[] = [];
+
+        const emit = (b: number[], w: string) => {
+          bytes.push(...b);
+          if (w) wat.push(w);
+          totalInstrs++;
+        };
+
+        const emitAtom = (a: L6_Atom) => {
+          switch (a.tag) {
+            case 'Nil':
+              emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+              break;
+            case 'Bool':
+              emit(
+                [OP.GLOBAL_GET, ...uleb128(a.value ? G_TRUE : G_FALSE)],
+                `global.get ${a.value ? '$g_true' : '$g_false'}`
+              );
+              break;
+            case 'Num':
+              if (isI31Int(a.value)) {
+                emit([OP.I32_CONST, ...sleb128(a.value)], `i32.const ${a.value}`);
+                emit([OP.GC_PREFIX, GC.REF_I31], 'ref.i31');
+              } else {
+                emit([OP.F64_CONST, ...encodeF64(a.value)], `f64.const ${a.value}`);
+                emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.FLOAT)], 'struct.new $Float');
+              }
+              break;
+            case 'Str': {
+              const id = internStr(a.value);
+              emit([OP.I32_CONST, ...sleb128(id)], `i32.const ${id}`);
+              emit([OP.CALL, ...uleb128(IMP.CONST_STR)], `call $host.const_str ;; ${JSON.stringify(a.value.slice(0, 24))}`);
+              break;
+            }
+            case 'SymLit': {
+              const gIdx = symGlobalIdx(a.name);
+              emit([OP.GLOBAL_GET, ...uleb128(gIdx)], `global.get $sym_${internSym(a.name)} ;; '${a.name}`);
+              break;
+            }
+            case 'VarRef': {
+              const idx = localMap.get(a.name);
+              if (idx === undefined) throw new Error(`Codegen error: unknown local ${a.name} in ${cfg.fnName}`);
+              emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
+              break;
+            }
+            case 'EnvRef': {
+              const envLoc = localMap.get('$env');
+              if (envLoc === undefined) throw new Error(`Codegen error: missing $env local in ${cfg.fnName}`);
+              emit([OP.LOCAL_GET, ...uleb128(envLoc)], 'local.get $env');
+              emit([OP.I32_CONST, ...sleb128(a.index)], `i32.const ${a.index}`);
+              emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)], `array.get $Env ;; ${a.origName}`);
+              break;
+            }
           }
         };
-        const emitB = () => {
-          if (bCached !== -1) {
-            emit([OP.LOCAL_GET, ...uleb128(bCached)], 'local.get $env_op_b');
-          } else {
-            emitAtom(b);
-          }
-        };
 
-        // Fast path when b is small i31 constant (e.g. (- N 1), (+ Acc 1))
-        if (b.tag === 'Num' && isI31Int(b.value) && a.tag !== 'Num') {
+        const emitInlineI31AddSub = (isAdd: boolean, a: L6_Atom, b: L6_Atom) => {
+          const i32Op = isAdd ? OP.I32_ADD : OP.I32_SUB;
+          const i32OpName = isAdd ? 'i32.add' : 'i32.sub';
+          const fallbackFn = isAdd ? RT.ADD : RT.SUB;
+          const fallbackName = isAdd ? '$rt_add' : '$rt_sub';
+          const rLoc = getTmpI32();
+
+          let aCached = -1;
+          let bCached = -1;
+          const emitA = () => {
+            if (aCached !== -1) {
+              emit([OP.LOCAL_GET, ...uleb128(aCached)], 'local.get $env_op_a');
+            } else {
+              emitAtom(a);
+            }
+          };
+          const emitB = () => {
+            if (bCached !== -1) {
+              emit([OP.LOCAL_GET, ...uleb128(bCached)], 'local.get $env_op_b');
+            } else {
+              emitAtom(b);
+            }
+          };
+
+          if (b.tag === 'Num' && isI31Int(b.value) && a.tag !== 'Num') {
+            if (a.tag === 'EnvRef') {
+              aCached = allocLocal(`$env_a_${locals.length}`);
+              emitAtom(a);
+              emit([OP.LOCAL_TEE, ...uleb128(aCached)], 'local.tee $env_op_a');
+            } else {
+              emitAtom(a);
+            }
+            emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+            emit([OP.IF, VAL.EQREF], 'if (result eqref) ;; inline i31 fast-path');
+            emitA();
+            emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
+            emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
+            emit([OP.I32_CONST, ...sleb128(b.value)], `  i32.const ${b.value}`);
+            emit([i32Op], `  ${i32OpName}`);
+            emit([OP.LOCAL_TEE, ...uleb128(rLoc)], '  local.tee $tmp_i32');
+            emit([OP.I32_CONST, 1], '  i32.const 1');
+            emit([OP.I32_SHL], '  i32.shl');
+            emit([OP.I32_CONST, 1], '  i32.const 1');
+            emit([OP.I32_SHR_S], '  i32.shr_s');
+            emit([OP.LOCAL_GET, ...uleb128(rLoc)], '  local.get $tmp_i32');
+            emit([OP.I32_EQ], '  i32.eq');
+            emit([OP.IF, VAL.EQREF], '  if (result eqref)');
+            emit([OP.LOCAL_GET, ...uleb128(rLoc)], '    local.get $tmp_i32');
+            emit([OP.GC_PREFIX, GC.REF_I31], '    ref.i31');
+            emit([OP.ELSE], '  else');
+            emitA(); emitAtom(b);
+            emit([OP.CALL, ...uleb128(fallbackFn)], `    call ${fallbackName}`);
+            emit([OP.END], '  end');
+            emit([OP.ELSE], 'else');
+            emitA(); emitAtom(b);
+            emit([OP.CALL, ...uleb128(fallbackFn)], `  call ${fallbackName}`);
+            emit([OP.END], 'end');
+            return;
+          }
+
           if (a.tag === 'EnvRef') {
             aCached = allocLocal(`$env_a_${locals.length}`);
             emitAtom(a);
@@ -543,11 +750,22 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
             emitAtom(a);
           }
           emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+          if (b.tag === 'EnvRef') {
+            bCached = allocLocal(`$env_b_${locals.length}`);
+            emitAtom(b);
+            emit([OP.LOCAL_TEE, ...uleb128(bCached)], 'local.tee $env_op_b');
+          } else {
+            emitAtom(b);
+          }
+          emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+          emit([OP.I32_AND], 'i32.and');
           emit([OP.IF, VAL.EQREF], 'if (result eqref) ;; inline i31 fast-path');
           emitA();
           emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
           emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
-          emit([OP.I32_CONST, ...sleb128(b.value)], `  i32.const ${b.value}`);
+          emitB();
+          emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
+          emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
           emit([i32Op], `  ${i32OpName}`);
           emit([OP.LOCAL_TEE, ...uleb128(rLoc)], '  local.tee $tmp_i32');
           emit([OP.I32_CONST, 1], '  i32.const 1');
@@ -560,74 +778,43 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
           emit([OP.LOCAL_GET, ...uleb128(rLoc)], '    local.get $tmp_i32');
           emit([OP.GC_PREFIX, GC.REF_I31], '    ref.i31');
           emit([OP.ELSE], '  else');
-          emitA(); emitAtom(b);
+          emitA(); emitB();
           emit([OP.CALL, ...uleb128(fallbackFn)], `    call ${fallbackName}`);
           emit([OP.END], '  end');
           emit([OP.ELSE], 'else');
-          emitA(); emitAtom(b);
+          emitA(); emitB();
           emit([OP.CALL, ...uleb128(fallbackFn)], `  call ${fallbackName}`);
           emit([OP.END], 'end');
-          return;
-        }
+        };
 
-        // Fast path for two dynamic operands (e.g. (+ X k) inside closure-calls!)
-        if (a.tag === 'EnvRef') {
-          aCached = allocLocal(`$env_a_${locals.length}`);
-          emitAtom(a);
-          emit([OP.LOCAL_TEE, ...uleb128(aCached)], 'local.tee $env_op_a');
-        } else {
-          emitAtom(a);
-        }
-        emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
-        if (b.tag === 'EnvRef') {
-          bCached = allocLocal(`$env_b_${locals.length}`);
-          emitAtom(b);
-          emit([OP.LOCAL_TEE, ...uleb128(bCached)], 'local.tee $env_op_b');
-        } else {
-          emitAtom(b);
-        }
-        emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
-        emit([OP.I32_AND], 'i32.and');
-        emit([OP.IF, VAL.EQREF], 'if (result eqref) ;; inline i31 fast-path');
-        emitA();
-        emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
-        emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
-        emitB();
-        emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
-        emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
-        emit([i32Op], `  ${i32OpName}`);
-        emit([OP.LOCAL_TEE, ...uleb128(rLoc)], '  local.tee $tmp_i32');
-        emit([OP.I32_CONST, 1], '  i32.const 1');
-        emit([OP.I32_SHL], '  i32.shl');
-        emit([OP.I32_CONST, 1], '  i32.const 1');
-        emit([OP.I32_SHR_S], '  i32.shr_s');
-        emit([OP.LOCAL_GET, ...uleb128(rLoc)], '  local.get $tmp_i32');
-        emit([OP.I32_EQ], '  i32.eq');
-        emit([OP.IF, VAL.EQREF], '  if (result eqref)');
-        emit([OP.LOCAL_GET, ...uleb128(rLoc)], '    local.get $tmp_i32');
-        emit([OP.GC_PREFIX, GC.REF_I31], '    ref.i31');
-        emit([OP.ELSE], '  else');
-        emitA(); emitB();
-        emit([OP.CALL, ...uleb128(fallbackFn)], `    call ${fallbackName}`);
-        emit([OP.END], '  end');
-        emit([OP.ELSE], 'else');
-        emitA(); emitB();
-        emit([OP.CALL, ...uleb128(fallbackFn)], `  call ${fallbackName}`);
-        emit([OP.END], 'end');
-      };
-
-      const emitConsAccess = (arg: L6_Atom, fieldIdx: 0 | 1) => {
-        if (isO2 && arg.tag === 'VarRef') {
-          const cached = lookupConsCache(arg.name);
-          if (cached !== undefined) {
-            consCastsEliminated++;
-            emit([OP.LOCAL_GET, ...uleb128(cached)], `local.get $cons_${sanitizeWatName(arg.name).slice(1)} ;; CSE cast hit`);
+        const emitConsAccess = (arg: L6_Atom, fieldIdx: 0 | 1) => {
+          if (isO2 && arg.tag === 'VarRef') {
+            const cached = lookupConsCache(arg.name);
+            if (cached !== undefined) {
+              consCastsEliminated++;
+              emit([OP.LOCAL_GET, ...uleb128(cached)], `local.get $cons_${sanitizeWatName(arg.name).slice(1)} ;; CSE cast hit`);
+              emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
+              return;
+            }
+            const cLoc = allocLocal(`$cons_${arg.name}_${locals.length}`, refNullType(TYPE_IDX.CONS), '(ref null $Cons)');
+            consCacheStack[consCacheStack.length - 1].set(arg.name, cLoc);
+            emitAtom(arg);
+            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
+            emit([OP.I32_EQZ], 'i32.eqz');
+            emit([OP.IF, 0x40], 'if ;; trap-free Shen error check');
+            emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CONS)], `  i32.const ${ERR_STR.NOT_CONS}`);
+            emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+            emit([OP.DROP], '  drop');
+            emit([OP.END], 'end');
+            emitAtom(arg);
+            emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], 'ref.cast (ref $Cons)');
+            emit([OP.LOCAL_TEE, ...uleb128(cLoc)], `local.tee $cons_${sanitizeWatName(arg.name).slice(1)}`);
             emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
             return;
           }
-          const cLoc = allocLocal(`$cons_${arg.name}_${locals.length}`, refNullType(TYPE_IDX.CONS), '(ref null $Cons)');
-          consCacheStack[consCacheStack.length - 1].set(arg.name, cLoc);
+          const tmpLoc = allocLocal(`$cons_chk_${locals.length}`);
           emitAtom(arg);
+          emit([OP.LOCAL_TEE, ...uleb128(tmpLoc)], 'local.tee $cons_chk');
           emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
           emit([OP.I32_EQZ], 'i32.eqz');
           emit([OP.IF, 0x40], 'if ;; trap-free Shen error check');
@@ -635,61 +822,57 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
           emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
           emit([OP.DROP], '  drop');
           emit([OP.END], 'end');
-          emitAtom(arg);
+          emit([OP.LOCAL_GET, ...uleb128(tmpLoc)], 'local.get $cons_chk');
           emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], 'ref.cast (ref $Cons)');
-          emit([OP.LOCAL_TEE, ...uleb128(cLoc)], `local.tee $cons_${sanitizeWatName(arg.name).slice(1)}`);
           emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
-          return;
-        }
-        const tmpLoc = allocLocal(`$cons_chk_${locals.length}`);
-        emitAtom(arg);
-        emit([OP.LOCAL_TEE, ...uleb128(tmpLoc)], 'local.tee $cons_chk');
-        emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
-        emit([OP.I32_EQZ], 'i32.eqz');
-        emit([OP.IF, 0x40], 'if ;; trap-free Shen error check');
-        emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CONS)], `  i32.const ${ERR_STR.NOT_CONS}`);
-        emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
-        emit([OP.DROP], '  drop');
-        emit([OP.END], 'end');
-        emit([OP.LOCAL_GET, ...uleb128(tmpLoc)], 'local.get $cons_chk');
-        emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], 'ref.cast (ref $Cons)');
-        emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
-      };
+        };
 
-      // Emit raw i32 condition directly onto stack for fused `if` branches (ZERO bool boxing!)
-      const emitTestI32 = (t: L6_Test) => {
-        if (t.kind === 'Atom') {
-          emitAtom(t.atom);
-          if (isO2) {
-            emit([OP.GLOBAL_GET, ...uleb128(G_TRUE)], 'global.get $g_true');
-            emit([OP.REF_EQ], 'ref.eq ;; inlined is_true');
-          } else {
-            emit([OP.CALL, ...uleb128(RT.IS_TRUE)], 'call $rt_is_true');
+        const emitTestI32 = (t: L6_Test) => {
+          if (t.kind === 'Atom') {
+            emitAtom(t.atom);
+            if (isO2) {
+              emit([OP.GLOBAL_GET, ...uleb128(G_TRUE)], 'global.get $g_true');
+              emit([OP.REF_EQ], 'ref.eq ;; inlined is_true');
+            } else {
+              emit([OP.CALL, ...uleb128(RT.IS_TRUE)], 'call $rt_is_true');
+            }
+            return;
           }
-          return;
-        }
-        if (t.kind === 'EqFast') {
-          eqFastInstructions++;
-          emitAtom(t.left);
-          emitAtom(t.right);
-          emit([OP.REF_EQ], `ref.eq ;; fused[${t.reason}] -> i32`);
-          return;
-        }
-        // PrimTest -> raw i32
-        const { prim, args } = t;
-        if (prim === '<' || prim === '>' || prim === '<=' || prim === '>=') {
-          const cmpOpCode = prim === '<' ? 0 : prim === '>' ? 1 : prim === '<=' ? 2 : 3;
-          const i32Cmp = prim === '<' ? OP.I32_LT_S : prim === '>' ? OP.I32_GT_S : prim === '<=' ? OP.I32_LE_S : OP.I32_GE_S;
-          const i32CmpName = prim === '<' ? 'i32.lt_s' : prim === '>' ? 'i32.gt_s' : prim === '<=' ? 'i32.le_s' : 'i32.ge_s';
-          const [a, b] = args;
-          if (b.tag === 'Num' && isI31Int(b.value) && a.tag !== 'Num') {
-            emitAtom(a);
-            emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+          if (t.kind === 'EqFast') {
+            eqFastInstructions++;
+            emitAtom(t.left);
+            emitAtom(t.right);
+            emit([OP.REF_EQ], `ref.eq ;; fused[${t.reason}] -> i32`);
+            return;
+          }
+          const { prim, args } = t;
+          if (prim === '<' || prim === '>' || prim === '<=' || prim === '>=') {
+            const cmpOpCode = prim === '<' ? 0 : prim === '>' ? 1 : prim === '<=' ? 2 : 3;
+            const i32Cmp = prim === '<' ? OP.I32_LT_S : prim === '>' ? OP.I32_GT_S : prim === '<=' ? OP.I32_LE_S : OP.I32_GE_S;
+            const i32CmpName = prim === '<' ? 'i32.lt_s' : prim === '>' ? 'i32.gt_s' : prim === '<=' ? 'i32.le_s' : 'i32.ge_s';
+            const [a, b] = args;
+            if (b.tag === 'Num' && isI31Int(b.value) && a.tag !== 'Num') {
+              emitAtom(a);
+              emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+              emit([OP.IF, VAL.I32], 'if (result i32) ;; inline i31 cmp');
+              emitAtom(a);
+              emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
+              emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
+              emit([OP.I32_CONST, ...sleb128(b.value)], `  i32.const ${b.value}`);
+              emit([i32Cmp], `  ${i32CmpName}`);
+              emit([OP.ELSE], 'else');
+              emitAtom(a); emitAtom(b);
+              emit([OP.I32_CONST, cmpOpCode], `  i32.const ${cmpOpCode}`);
+              emit([OP.CALL, ...uleb128(RT.CMP_I32)], '  call $rt_cmp_i32');
+              emit([OP.END], 'end');
+              return;
+            }
+            emitAtom(a); emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+            emitAtom(b); emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+            emit([OP.I32_AND], 'i32.and');
             emit([OP.IF, VAL.I32], 'if (result i32) ;; inline i31 cmp');
-            emitAtom(a);
-            emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
-            emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
-            emit([OP.I32_CONST, ...sleb128(b.value)], `  i32.const ${b.value}`);
+            emitAtom(a); emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)'); emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
+            emitAtom(b); emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)'); emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
             emit([i32Cmp], `  ${i32CmpName}`);
             emit([OP.ELSE], 'else');
             emitAtom(a); emitAtom(b);
@@ -698,854 +881,1449 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
             emit([OP.END], 'end');
             return;
           }
-          emitAtom(a); emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
-          emitAtom(b); emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
-          emit([OP.I32_AND], 'i32.and');
-          emit([OP.IF, VAL.I32], 'if (result i32) ;; inline i31 cmp');
-          emitAtom(a); emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)'); emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
-          emitAtom(b); emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)'); emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
-          emit([i32Cmp], `  ${i32CmpName}`);
-          emit([OP.ELSE], 'else');
-          emitAtom(a); emitAtom(b);
-          emit([OP.I32_CONST, cmpOpCode], `  i32.const ${cmpOpCode}`);
-          emit([OP.CALL, ...uleb128(RT.CMP_I32)], '  call $rt_cmp_i32');
-          emit([OP.END], 'end');
-          return;
-        }
-        if (prim === '=') {
-          emitAtom(args[0]); emitAtom(args[1]);
-          emit([OP.CALL, ...uleb128(RT.EQ_BOOL)], 'call $rt_eq_bool');
-          return;
-        }
-        if (prim === 'cons?') {
-          emitAtom(args[0]);
-          emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons) ;; fused');
-          return;
-        }
-        if (prim === 'absvector?') {
-          emitAtom(args[0]);
-          emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC)], 'ref.test (ref $Vec) ;; fused');
-          return;
-        }
-        if (prim === 'string?') {
-          emitAtom(args[0]);
-          emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.STR)], 'ref.test (ref $Str) ;; fused');
-          return;
-        }
-        if (prim === 'symbol?') {
-          emitAtom(args[0]);
-          emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], 'ref.test (ref $Sym) ;; fused');
-          return;
-        }
-        if (prim === 'empty?') {
-          emitAtom(args[0]);
-          emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
-          emit([OP.REF_EQ], 'ref.eq ;; fused empty?');
-          return;
-        }
-        if (prim === 'number?') {
-          const tLoc = allocLocal(`$numchk_${locals.length}`);
-          emitAtom(args[0]);
-          emit([OP.LOCAL_TEE, ...uleb128(tLoc)], 'local.tee $numchk');
-          emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
-          emit([OP.LOCAL_GET, ...uleb128(tLoc)], 'local.get $numchk');
-          emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.FLOAT)], 'ref.test (ref $Float)');
-          emit([OP.I32_OR], 'i32.or ;; fused number?');
-          return;
-        }
-        emitPrim(prim, args);
-        emit([OP.GLOBAL_GET, ...uleb128(G_TRUE)], 'global.get $g_true');
-        emit([OP.REF_EQ], 'ref.eq');
-      };
-
-      const emitPrim = (prim: string, args: L6_Atom[]) => {
-        switch (prim) {
-          case '+':
-            if (isO2) { emitInlineI31AddSub(true, args[0], args[1]); return; }
+          if (prim === '=') {
             emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(RT.ADD)], 'call $rt_add');
+            emit([OP.CALL, ...uleb128(RT.EQ_BOOL)], 'call $rt_eq_bool');
             return;
-          case '-':
-            if (isO2) { emitInlineI31AddSub(false, args[0], args[1]); return; }
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(RT.SUB)], 'call $rt_sub');
-            return;
-          case '*':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(RT.MUL)], 'call $rt_mul');
-            return;
-          case '/':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(RT.DIV)], 'call $rt_div');
-            return;
-          case '<':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.I32_CONST, 0], 'i32.const 0');
-            emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; <');
-            return;
-          case '>':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.I32_CONST, 1], 'i32.const 1');
-            emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; >');
-            return;
-          case '<=':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.I32_CONST, 2], 'i32.const 2');
-            emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; <=');
-            return;
-          case '>=':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.I32_CONST, 3], 'i32.const 3');
-            emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; >=');
-            return;
-          case '=':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(RT.EQ)], 'call $rt_eq');
-            return;
-          case 'cons':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CONS)], 'struct.new $Cons');
-            return;
-          case 'hd':
-            emitConsAccess(args[0], 0);
-            return;
-          case 'tl':
-            emitConsAccess(args[0], 1);
-            return;
-          case 'cons?':
+          }
+          if (prim === 'cons?') {
             emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
-            emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons) ;; fused');
             return;
-          case 'absvector':
+          }
+          if (prim === 'absvector?') {
             emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(RT.VEC_NEW)], 'call $rt_vec_new ;; checked');
+            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC)], 'ref.test (ref $Vec) ;; fused');
             return;
-          case '<-address':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(RT.VEC_GET)], 'call $rt_vec_get ;; bounds-checked');
-            return;
-          case 'address->':
-            emitAtom(args[0]); emitAtom(args[1]); emitAtom(args[2]);
-            emit([OP.CALL, ...uleb128(RT.VEC_SET)], 'call $rt_vec_set ;; bounds-checked');
-            return;
-          case 'absvector?':
+          }
+          if (prim === 'string?') {
             emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC)], 'ref.test (ref $Vec)');
-            emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.STR)], 'ref.test (ref $Str) ;; fused');
             return;
-          case 'number?': {
+          }
+          if (prim === 'symbol?') {
+            emitAtom(args[0]);
+            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], 'ref.test (ref $Sym) ;; fused');
+            return;
+          }
+          if (prim === 'empty?') {
+            emitAtom(args[0]);
+            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+            emit([OP.REF_EQ], 'ref.eq ;; fused empty?');
+            return;
+          }
+          if (prim === 'number?') {
             const tLoc = allocLocal(`$numchk_${locals.length}`);
             emitAtom(args[0]);
             emit([OP.LOCAL_TEE, ...uleb128(tLoc)], 'local.tee $numchk');
             emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
             emit([OP.LOCAL_GET, ...uleb128(tLoc)], 'local.get $numchk');
             emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.FLOAT)], 'ref.test (ref $Float)');
-            emit([OP.I32_OR], 'i32.or');
-            emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+            emit([OP.I32_OR], 'i32.or ;; fused number?');
             return;
           }
-          case 'string?':
-            emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.STR)], 'ref.test (ref $Str)');
-            emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
-            return;
-          case 'symbol?':
-            emitAtom(args[0]);
-            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], 'ref.test (ref $Sym)');
-            emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
-            return;
-          case 'empty?':
-            emitAtom(args[0]);
-            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
-            emit([OP.REF_EQ], 'ref.eq');
-            emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
-            return;
-          case 'cn':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(IMP.STR_CN)], 'call $host.str_cn');
-            return;
-          case 'pos':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(IMP.STR_POS)], 'call $host.str_pos');
-            return;
-          case 'hdstr':
-            emitAtom(args[0]);
-            emit([OP.I32_CONST, 0], 'i32.const 0');
-            emit([OP.GC_PREFIX, GC.REF_I31], 'ref.i31');
-            emit([OP.CALL, ...uleb128(IMP.STR_POS)], 'call $host.str_pos');
-            return;
-          case 'tlstr':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.STR_TLSTR)], 'call $host.str_tlstr');
-            return;
-          case 'str':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.VAL_TO_STR)], 'call $host.val_to_str');
-            return;
-          case 'string->n':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.STR_TO_N)], 'call $host.str_to_n');
-            return;
-          case 'n->string':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.N_TO_STR)], 'call $host.n_to_str');
-            return;
-          case 'intern':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.INTERN)], 'call $host.intern');
-            return;
-          case 'set':
-            emitAtom(args[0]); emitAtom(args[1]);
-            emit([OP.CALL, ...uleb128(IMP.GLOBAL_SET)], 'call $host.global_set');
-            return;
-          case 'value':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.GLOBAL_GET)], 'call $host.global_get');
-            return;
-          case 'simple-error':
-            emitAtom(args[0]);
-            if (isO2) {
-              emit([OP.CALL, ...uleb128(RT.THROW_ERR)], 'call $rt_throw_err ;; native Wasm throw $shen_err');
-            } else {
-              emit([OP.CALL, ...uleb128(IMP.SIMPLE_ERROR)], 'call $host.simple_error');
+          emitPrim(prim, args);
+          emit([OP.GLOBAL_GET, ...uleb128(G_TRUE)], 'global.get $g_true');
+          emit([OP.REF_EQ], 'ref.eq');
+        };
+
+        const emitPrim = (prim: string, args: L6_Atom[]) => {
+          switch (prim) {
+            case '+':
+              if (isO2) { emitInlineI31AddSub(true, args[0], args[1]); return; }
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(RT.ADD)], 'call $rt_add');
+              return;
+            case '-':
+              if (isO2) { emitInlineI31AddSub(false, args[0], args[1]); return; }
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(RT.SUB)], 'call $rt_sub');
+              return;
+            case '*':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(RT.MUL)], 'call $rt_mul');
+              return;
+            case '/':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(RT.DIV)], 'call $rt_div');
+              return;
+            case '<':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.I32_CONST, 0], 'i32.const 0');
+              emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; <');
+              return;
+            case '>':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.I32_CONST, 1], 'i32.const 1');
+              emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; >');
+              return;
+            case '<=':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.I32_CONST, 2], 'i32.const 2');
+              emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; <=');
+              return;
+            case '>=':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.I32_CONST, 3], 'i32.const 3');
+              emit([OP.CALL, ...uleb128(RT.CMP)], 'call $rt_cmp ;; >=');
+              return;
+            case '=':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(RT.EQ)], 'call $rt_eq');
+              return;
+            case 'cons':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CONS)], 'struct.new $Cons');
+              return;
+            case 'hd':
+              emitConsAccess(args[0], 0);
+              return;
+            case 'tl':
+              emitConsAccess(args[0], 1);
+              return;
+            case 'cons?':
+              emitAtom(args[0]);
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
+            case 'absvector':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(RT.VEC_NEW)], 'call $rt_vec_new ;; checked');
+              return;
+            case '<-address':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(RT.VEC_GET)], 'call $rt_vec_get ;; bounds-checked');
+              return;
+            case 'address->':
+              emitAtom(args[0]); emitAtom(args[1]); emitAtom(args[2]);
+              emit([OP.CALL, ...uleb128(RT.VEC_SET)], 'call $rt_vec_set ;; bounds-checked');
+              return;
+            case 'absvector?':
+              emitAtom(args[0]);
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC)], 'ref.test (ref $Vec)');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
+            case 'number?': {
+              const tLoc = allocLocal(`$numchk_${locals.length}`);
+              emitAtom(args[0]);
+              emit([OP.LOCAL_TEE, ...uleb128(tLoc)], 'local.tee $numchk');
+              emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+              emit([OP.LOCAL_GET, ...uleb128(tLoc)], 'local.get $numchk');
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.FLOAT)], 'ref.test (ref $Float)');
+              emit([OP.I32_OR], 'i32.or');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
             }
-            return;
-          case 'error-to-string':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(RT.ERR_TO_STR)], 'call $rt_err_to_str ;; checked');
-            return;
-          case 'thaw':
-            emitAtom(args[0]);
-            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
-            emit([OP.CALL, ...uleb128(RT.APPLY1)], 'call $rt_apply1 ;; thaw');
-            return;
-          case 'eval-kl':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.EVAL_KL)], 'call $host.eval_kl');
-            return;
-          case 'get-time':
-            emitAtom(args[0]);
-            emit([OP.CALL, ...uleb128(IMP.GET_TIME)], 'call $host.get_time');
-            return;
-          default: {
-            const ioOp = prim === 'pr' ? 1 : prim === 'write-byte' ? 2 : prim === 'read-byte' ? 3 : prim === 'open' ? 4 : 5;
-            emit([OP.I32_CONST, ioOp], `i32.const ${ioOp}`);
-            if (args[0]) emitAtom(args[0]); else emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
-            if (args[1]) emitAtom(args[1]); else emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
-            emit([OP.CALL, ...uleb128(IMP.IO_OP)], `call $host.io_op ;; ${prim}`);
-          }
-        }
-      };
-
-      const hasSelfTail = (a: L6_AExpr): boolean => {
-        if (a.tag === 'Let') return hasSelfTail(a.body);
-        const c = a.expr;
-        if (c.tag === 'DirectCall') return c.tail && c.fn === fn.name;
-        if (c.tag === 'If') return hasSelfTail(c.conseq) || hasSelfTail(c.alt);
-        if (c.tag === 'TryInline') return c.handlerBody ? hasSelfTail(c.handlerBody) : false;
-        return false;
-      };
-      const useSelfLoop = isO2 && !fn.hasEnv && fn.params.length > 0 && hasSelfTail(fn.body);
-      let loopDepth = 0;
-
-      const emitCExpr = (c: L6_CExpr) => {
-        switch (c.tag) {
-          case 'Atom':
-            emitAtom(c.atom);
-            break;
-          case 'EqFast':
-            eqFastInstructions++;
-            emitAtom(c.left);
-            emitAtom(c.right);
-            emit([OP.REF_EQ], `ref.eq ;; specialized[${c.reason}]`);
-            emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
-            break;
-          case 'MakeClosure': {
-            closureAllocations++;
-            const targetIdx = userFnIdx.get(c.fnId);
-            if (targetIdx === undefined) throw new Error(`Codegen error: missing closure fn ${c.fnId}`);
-            emit([OP.REF_FUNC, ...uleb128(targetIdx)], `ref.func ${sanitizeWatName(c.fnId)}`);
-            if (c.captures.length === 0) {
-              emit([OP.REF_NULL, ...sleb128(TYPE_IDX.ENV)], 'ref.null $Env');
-            } else {
-              for (const cap of c.captures) emitAtom(cap);
-              emit(
-                [OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(c.captures.length)],
-                `array.new_fixed $Env ${c.captures.length}`
-              );
+            case 'string?':
+              emitAtom(args[0]);
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.STR)], 'ref.test (ref $Str)');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
+            case 'symbol?':
+              emitAtom(args[0]);
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], 'ref.test (ref $Sym)');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
+            case 'empty?':
+              emitAtom(args[0]);
+              emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+              emit([OP.REF_EQ], 'ref.eq');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
+            case 'cn':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(IMP.STR_CN)], 'call $host.str_cn');
+              return;
+            case 'pos':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(IMP.STR_POS)], 'call $host.str_pos');
+              return;
+            case 'hdstr':
+              emitAtom(args[0]);
+              emit([OP.I32_CONST, 0], 'i32.const 0');
+              emit([OP.GC_PREFIX, GC.REF_I31], 'ref.i31');
+              emit([OP.CALL, ...uleb128(IMP.STR_POS)], 'call $host.str_pos');
+              return;
+            case 'tlstr':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.STR_TLSTR)], 'call $host.str_tlstr');
+              return;
+            case 'str':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.VAL_TO_STR)], 'call $host.val_to_str');
+              return;
+            case 'string->n':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.STR_TO_N)], 'call $host.str_to_n');
+              return;
+            case 'n->string':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.N_TO_STR)], 'call $host.n_to_str');
+              return;
+            case 'intern':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.INTERN)], 'call $host.intern');
+              return;
+            case 'set':
+              emitAtom(args[0]); emitAtom(args[1]);
+              emit([OP.CALL, ...uleb128(IMP.GLOBAL_SET)], 'call $host.global_set');
+              return;
+            case 'value':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.GLOBAL_GET)], 'call $host.global_get');
+              return;
+            case 'simple-error':
+              emitAtom(args[0]);
+              if (isO2) {
+                emit([OP.CALL, ...uleb128(RT.THROW_ERR)], 'call $rt_throw_err ;; native Wasm throw $shen_err');
+              } else {
+                emit([OP.CALL, ...uleb128(IMP.SIMPLE_ERROR)], 'call $host.simple_error');
+              }
+              return;
+            case 'error-to-string':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(RT.ERR_TO_STR)], 'call $rt_err_to_str ;; checked');
+              return;
+            case 'thaw':
+              emitAtom(args[0]);
+              emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+              emit([OP.CALL, ...uleb128(RT.APPLY1)], 'call $rt_apply1 ;; thaw');
+              return;
+            case 'eval-kl':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.EVAL_KL)], 'call $host.eval_kl');
+              return;
+            case 'get-time':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(IMP.GET_TIME)], 'call $host.get_time');
+              return;
+            default: {
+              const ioOp = prim === 'pr' ? 1 : prim === 'write-byte' ? 2 : prim === 'read-byte' ? 3 : prim === 'open' ? 4 : 5;
+              emit([OP.I32_CONST, ioOp], `i32.const ${ioOp}`);
+              if (args[0]) emitAtom(args[0]); else emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+              if (args[1]) emitAtom(args[1]); else emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+              emit([OP.CALL, ...uleb128(IMP.IO_OP)], `call $host.io_op ;; ${prim}`);
             }
-            emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CLOSURE)], 'struct.new $Closure');
-            break;
           }
-          case 'TrapCall':
-            emitAtom(c.thunk);
-            emitAtom(c.handler);
-            emit([OP.CALL, ...uleb128(IMP.TRAP_CALL)], 'call $host.trap_call');
-            break;
-          case 'TryInline': {
-            // O2 Control-Flow Shortcut: when the handler ignores the error object and the body
-            // is a single fallible primitive (or shen.string->byte's (string->n (pos S I))),
-            // branch locally on type/bounds/null instead of emitting try_table + throw $shen_err!
-            if (isO2 && c.errVar !== null && c.handlerBody && !usesVarInAExpr(c.handlerBody, c.errVar)) {
-              const handlerBody = c.handlerBody;
-              const emitNullBranch = (emitTryCall: () => void, label: string) => {
-                const rawName = `$trap_v_${locals.length}`;
-                const tvLoc = allocLocal(rawName);
-                const tvName = sanitizeWatName(rawName);
-                emitTryCall();
-                emit([OP.LOCAL_TEE, ...uleb128(tvLoc)], `local.tee ${tvName}`);
-                emit([OP.REF_IS_NULL], `ref.is_null ;; zero-throw trap-error (${label})`);
-                emit([OP.IF, VAL.EQREF], 'if (result eqref)');
-                loopDepth++;
-                consCacheStack.push(new Map());
-                emitAExpr(handlerBody);
-                consCacheStack.pop();
-                emit([OP.ELSE], 'else');
-                emit([OP.LOCAL_GET, ...uleb128(tvLoc)], `  local.get ${tvName}`);
-                loopDepth--;
-                emit([OP.END], 'end');
-                trapBranchesInlined++;
-              };
+        };
 
-              if (c.body.tag === 'Halt' && c.body.expr.tag === 'PrimCall') {
-                const { prim, args } = c.body.expr;
-                if ((prim === 'hd' || prim === 'tl') && args.length === 1) {
+        // Pack captured environment ($parent_env if needed + live vars) onto Wasm stack as (ref null $Env)
+        const emitPackEnv = (needsParentEnv: boolean, capturedVars: string[]) => {
+          const totalSlots = (needsParentEnv ? 1 : 0) + capturedVars.length;
+          if (totalSlots === 0) {
+            emit([OP.REF_NULL, ...sleb128(TYPE_IDX.ENV)], '  ref.null $Env');
+            return;
+          }
+          if (needsParentEnv) {
+            const envLoc = localMap.get('$env');
+            if (envLoc === undefined) throw new Error(`Codegen error: missing $env for continuation in ${cfg.fnName}`);
+            emit([OP.LOCAL_GET, ...uleb128(envLoc)], '  local.get $env');
+          }
+          for (const v of capturedVars) {
+            const loc = localMap.get(v);
+            if (loc === undefined) throw new Error(`Codegen error: missing live var ${v} for continuation in ${cfg.fnName}`);
+            emit([OP.LOCAL_GET, ...uleb128(loc)], `  local.get ${sanitizeWatName(v)}`);
+          }
+          emit(
+            [OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(totalSlots)],
+            `  array.new_fixed $Env ${totalSlots}`
+          );
+        };
+
+        // Helper: create a shared $join_k function (emitted ONCE) + a thin $cont_k/$catch_k
+        // trampoline when a continuation body itself contains unwind points. This eliminates
+        // exponential 2^N code blowup on long sequential Let/(do ...) chains (e.g. Shen init.kl)
+        // while keeping zero heap allocation on the fast path via return_call / call.
+        const buildJoinAndContFns = (
+          prefix: string,
+          resumeVarName: string | null,
+          needsParentEnv: boolean,
+          capturedVars: string[],
+          contBody: L6_AExpr
+        ): {
+          joinFnIdx: number;
+          joinWatName: string;
+          contFnIdx: number;
+          contWatName: string;
+        } => {
+          const joinId = auxCounter++;
+          const joinRawName = `${cfg.fnName}$join_${joinId}`;
+          const joinWatName = sanitizeWatName(joinRawName);
+          const joinSlot = auxFuncs.length;
+          auxFuncs.push(null as unknown as WasmFuncDef);
+          const joinFnIdx = auxBase + joinSlot;
+
+          const jParams: number[][] = [];
+          const jWatParams: string[] = [];
+          const jInitMap = new Map<string, number>();
+          let pIdx = 0;
+          if (needsParentEnv) {
+            jParams.push(refNullType(TYPE_IDX.ENV));
+            jWatParams.push('(param $env (ref null $Env))');
+            jInitMap.set('$env', pIdx++);
+          }
+          for (const v of capturedVars) {
+            jParams.push(EQ);
+            jWatParams.push(`(param ${sanitizeWatName(v)} eqref)`);
+            jInitMap.set(v, pIdx++);
+          }
+          if (resumeVarName !== null) {
+            jParams.push(EQ);
+            jWatParams.push(`(param ${sanitizeWatName(resumeVarName)} eqref)`);
+            jInitMap.set(resumeVarName, pIdx++);
+          }
+
+          const builtJoin = emitBodyIntoFunc({
+            fnName: joinRawName,
+            paramCount: pIdx,
+            initialLocalMap: jInitMap,
+            allowSelfLoop: false,
+            selfParamNames: [],
+            body: contBody,
+          });
+
+          auxFuncs[joinSlot] = {
+            name: joinRawName,
+            watName: joinWatName,
+            kind: 'cont',
+            params: jParams,
+            results: [EQ],
+            watParams: jWatParams,
+            watResults: ['(result eqref)'],
+            locals: builtJoin.locals,
+            bodyBytes: builtJoin.bodyBytes,
+            watLines: builtJoin.watLines,
+            referencedAsFuncref: false,
+          };
+
+          // Thin $Fn1 trampoline that unpacks $k_env and tail-calls $join_k
+          const contId = auxCounter++;
+          const contRawName = `${cfg.fnName}$${prefix}_${contId}`;
+          const contWatName = sanitizeWatName(contRawName);
+          const contSlot = auxFuncs.length;
+          auxFuncs.push(null as unknown as WasmFuncDef);
+          const contFnIdx = auxBase + contSlot;
+
+          const cBytes: number[] = [];
+          const cWat: string[] = [];
+          let slotIdx = 0;
+          if (needsParentEnv) {
+            cBytes.push(
+              OP.LOCAL_GET, 0,
+              OP.I32_CONST, ...sleb128(slotIdx++),
+              OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV),
+              OP.GC_PREFIX, GC.REF_CAST_NULL, ...sleb128(TYPE_IDX.ENV)
+            );
+            cWat.push('local.get $k_env', 'i32.const 0', 'array.get $Env', 'ref.cast (ref null $Env)');
+          }
+          for (let i = 0; i < capturedVars.length; i++) {
+            cBytes.push(
+              OP.LOCAL_GET, 0,
+              OP.I32_CONST, ...sleb128(slotIdx++),
+              OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)
+            );
+            cWat.push('local.get $k_env', `i32.const ${slotIdx - 1}`, 'array.get $Env');
+          }
+          if (resumeVarName !== null) {
+            cBytes.push(OP.LOCAL_GET, 1);
+            cWat.push('local.get $val');
+          }
+          cBytes.push(OP.RETURN_CALL, ...uleb128(joinFnIdx), OP.END);
+          cWat.push(`return_call ${joinWatName}`);
+
+          auxFuncs[contSlot] = {
+            name: contRawName,
+            watName: contWatName,
+            kind: 'cont',
+            params: [refNullType(TYPE_IDX.ENV), EQ],
+            results: [EQ],
+            watParams: ['(param $k_env (ref null $Env))', '(param $val eqref)'],
+            watResults: ['(result eqref)'],
+            locals: [],
+            bodyBytes: cBytes,
+            watLines: cWat,
+            referencedAsFuncref: true,
+          };
+
+          return { joinFnIdx, joinWatName, contFnIdx, contWatName };
+        };
+
+        // Helper: create a continuation ($cont_k) or catch ($catch_k) function of type $Fn1
+        const buildContinuationFn = (
+          prefix: string,
+          resumeVarName: string | null,
+          needsParentEnv: boolean,
+          capturedVars: string[],
+          contBody: L6_AExpr | { handlerExpr: L6_Atom }
+        ): { fnIdx: number; watName: string } => {
+          const id = auxCounter++;
+          const rawName = `${cfg.fnName}$${prefix}_${id}`;
+          const watName = sanitizeWatName(rawName);
+          const auxSlot = auxFuncs.length;
+          auxFuncs.push(null as unknown as WasmFuncDef);
+          const fnIdx = auxBase + auxSlot;
+
+          if ('handlerExpr' in contBody) {
+            const hLocalMap = new Map<string, number>();
+            const hLocals: Array<{ type: number[]; watType: string; name: string }> = [];
+            const hBytes: number[] = [];
+            const hWat: string[] = [];
+            const hEmit = (b: number[], w: string) => {
+              hBytes.push(...b);
+              if (w) hWat.push(w);
+              totalInstrs++;
+            };
+            let slotIdx = 0;
+            if (needsParentEnv) {
+              const pLoc = 2 + hLocals.length;
+              hLocals.push({ type: refNullType(TYPE_IDX.ENV), watType: '(ref null $Env)', name: '$parent_env' });
+              hLocalMap.set('$env', pLoc);
+              hEmit([OP.LOCAL_GET, 0], 'local.get $k_env');
+              hEmit([OP.I32_CONST, ...sleb128(slotIdx++)], 'i32.const 0');
+              hEmit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)], 'array.get $Env');
+              hEmit([OP.GC_PREFIX, GC.REF_CAST_NULL, ...sleb128(TYPE_IDX.ENV)], 'ref.cast (ref null $Env)');
+              hEmit([OP.LOCAL_SET, ...uleb128(pLoc)], 'local.set $parent_env');
+            }
+            for (const v of capturedVars) {
+              const vLoc = 2 + hLocals.length;
+              hLocals.push({ type: EQ, watType: 'eqref', name: v });
+              hLocalMap.set(v, vLoc);
+              hEmit([OP.LOCAL_GET, 0], 'local.get $k_env');
+              hEmit([OP.I32_CONST, ...sleb128(slotIdx++)], `i32.const ${slotIdx - 1}`);
+              hEmit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)], 'array.get $Env');
+              hEmit([OP.LOCAL_SET, ...uleb128(vLoc)], `local.set ${sanitizeWatName(v)}`);
+            }
+            // Emit handlerExpr atom using hLocalMap
+            const ha = contBody.handlerExpr;
+            if (ha.tag === 'VarRef') {
+              hEmit([OP.LOCAL_GET, ...uleb128(hLocalMap.get(ha.name)!)], `local.get ${sanitizeWatName(ha.name)}`);
+            } else if (ha.tag === 'EnvRef') {
+              hEmit([OP.LOCAL_GET, ...uleb128(hLocalMap.get('$env')!)], 'local.get $parent_env');
+              hEmit([OP.I32_CONST, ...sleb128(ha.index)], `i32.const ${ha.index}`);
+              hEmit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)], 'array.get $Env');
+            } else if (ha.tag === 'Nil') {
+              hEmit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+            } else if (ha.tag === 'SymLit') {
+              hEmit([OP.GLOBAL_GET, ...uleb128(symGlobalIdx(ha.name))], `global.get $sym_${internSym(ha.name)}`);
+            } else {
+              hEmit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+            }
+            hEmit([OP.LOCAL_GET, 1], 'local.get $err');
+            hEmit([OP.RETURN_CALL, ...uleb128(RT.APPLY1)], 'return_call $rt_apply1');
+            hEmit([OP.END], '');
+
+            auxFuncs[auxSlot] = {
+              name: rawName,
+              watName,
+              kind: 'cont',
+              params: [refNullType(TYPE_IDX.ENV), EQ],
+              results: [EQ],
+              watParams: ['(param $k_env (ref null $Env))', '(param $err eqref)'],
+              watResults: ['(result eqref)'],
+              locals: hLocals,
+              bodyBytes: hBytes,
+              watLines: hWat,
+              referencedAsFuncref: true,
+            };
+            return { fnIdx, watName };
+          }
+
+          const initMap = new Map<string, number>();
+          if (resumeVarName !== null) {
+            initMap.set(resumeVarName, 1);
+          }
+
+          const built = emitBodyIntoFunc({
+            fnName: cfg.fnName,
+            paramCount: 2,
+            initialLocalMap: initMap,
+            allowSelfLoop: false,
+            selfParamNames: [],
+            body: contBody,
+            prelude: (kEmit, kAlloc) => {
+              let slotIdx = 0;
+              if (needsParentEnv) {
+                const pLoc = kAlloc('$env', refNullType(TYPE_IDX.ENV), '(ref null $Env)');
+                kEmit([OP.LOCAL_GET, 0], 'local.get $k_env');
+                kEmit([OP.I32_CONST, ...sleb128(slotIdx++)], 'i32.const 0');
+                kEmit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)], 'array.get $Env');
+                kEmit([OP.GC_PREFIX, GC.REF_CAST_NULL, ...sleb128(TYPE_IDX.ENV)], 'ref.cast (ref null $Env)');
+                kEmit([OP.LOCAL_SET, ...uleb128(pLoc)], 'local.set $env');
+              }
+              for (const v of capturedVars) {
+                const vLoc = kAlloc(v);
+                kEmit([OP.LOCAL_GET, 0], 'local.get $k_env');
+                kEmit([OP.I32_CONST, ...sleb128(slotIdx++)], `i32.const ${slotIdx - 1}`);
+                kEmit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)], 'array.get $Env');
+                kEmit([OP.LOCAL_SET, ...uleb128(vLoc)], `local.set ${sanitizeWatName(v)}`);
+              }
+            },
+          });
+
+          auxFuncs[auxSlot] = {
+            name: rawName,
+            watName,
+            kind: 'cont',
+            params: [refNullType(TYPE_IDX.ENV), EQ],
+            results: [EQ],
+            watParams: [
+              '(param $k_env (ref null $Env))',
+              `(param ${resumeVarName ? sanitizeWatName(resumeVarName) : '$resume'} eqref)`,
+            ],
+            watResults: ['(result eqref)'],
+            locals: built.locals,
+            bodyBytes: built.bodyBytes,
+            watLines: built.watLines,
+            referencedAsFuncref: true,
+          };
+          return { fnIdx, watName };
+        };
+
+        let loopDepth = 0;
+
+        const emitCExpr = (c: L6_CExpr, tailPos: boolean) => {
+          switch (c.tag) {
+            case 'Atom':
+              emitAtom(c.atom);
+              break;
+            case 'EqFast':
+              eqFastInstructions++;
+              emitAtom(c.left);
+              emitAtom(c.right);
+              emit([OP.REF_EQ], `ref.eq ;; specialized[${c.reason}]`);
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              break;
+            case 'MakeClosure': {
+              closureAllocations++;
+              const targetIdx = userFnIdx.get(c.fnId);
+              if (targetIdx === undefined) throw new Error(`Codegen error: missing closure fn ${c.fnId}`);
+              emit([OP.REF_FUNC, ...uleb128(targetIdx)], `ref.func ${sanitizeWatName(c.fnId)}`);
+              if (c.captures.length === 0) {
+                emit([OP.REF_NULL, ...sleb128(TYPE_IDX.ENV)], 'ref.null $Env');
+              } else {
+                for (const cap of c.captures) emitAtom(cap);
+                emit(
+                  [OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(c.captures.length)],
+                  `array.new_fixed $Env ${c.captures.length}`
+                );
+              }
+              emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CLOSURE)], 'struct.new $Closure');
+              break;
+            }
+            case 'TrapCall':
+              emitAtom(c.thunk);
+              emitAtom(c.handler);
+              emit([OP.CALL, ...uleb128(IMP.TRAP_CALL)], 'call $host.trap_call');
+              break;
+            case 'TryInline': {
+              if (isO2 && c.errVar !== null && c.handlerBody && !usesVarInAExpr(c.handlerBody, c.errVar)) {
+                const handlerBody = c.handlerBody;
+                const emitNullBranch = (emitTryCall: () => void, label: string) => {
                   const rawName = `$trap_v_${locals.length}`;
                   const tvLoc = allocLocal(rawName);
                   const tvName = sanitizeWatName(rawName);
-                  emitAtom(args[0]);
+                  emitTryCall();
                   emit([OP.LOCAL_TEE, ...uleb128(tvLoc)], `local.tee ${tvName}`);
-                  emit(
-                    [OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)],
-                    `ref.test (ref $Cons) ;; zero-throw trap-error (${prim})`
-                  );
+                  emit([OP.REF_IS_NULL], `ref.is_null ;; zero-throw trap-error (${label})`);
                   emit([OP.IF, VAL.EQREF], 'if (result eqref)');
-                  emit([OP.LOCAL_GET, ...uleb128(tvLoc)], `  local.get ${tvName}`);
-                  emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], '  ref.cast (ref $Cons)');
-                  emit(
-                    [OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), prim === 'hd' ? 0 : 1],
-                    `  struct.get $Cons ${prim === 'hd' ? 0 : 1}`
-                  );
-                  emit([OP.ELSE], 'else');
                   loopDepth++;
                   consCacheStack.push(new Map());
-                  emitAExpr(handlerBody);
+                  emitAExpr(handlerBody, tailPos);
                   consCacheStack.pop();
+                  emit([OP.ELSE], 'else');
+                  emit([OP.LOCAL_GET, ...uleb128(tvLoc)], `  local.get ${tvName}`);
                   loopDepth--;
                   emit([OP.END], 'end');
                   trapBranchesInlined++;
-                  break;
-                }
-                if (prim === '<-address' && args.length === 2) {
-                  emitNullBranch(() => {
+                };
+
+                if (c.body.tag === 'Halt' && c.body.expr.tag === 'PrimCall') {
+                  const { prim, args } = c.body.expr;
+                  if ((prim === 'hd' || prim === 'tl') && args.length === 1) {
+                    const rawName = `$trap_v_${locals.length}`;
+                    const tvLoc = allocLocal(rawName);
+                    const tvName = sanitizeWatName(rawName);
                     emitAtom(args[0]);
-                    emitAtom(args[1]);
-                    emit([OP.CALL, ...uleb128(RT.VEC_TRY_GET)], 'call $rt_vec_try_get');
-                  }, '<-address');
-                  break;
-                }
-                if (prim === 'value' && args.length === 1) {
+                    emit([OP.LOCAL_TEE, ...uleb128(tvLoc)], `local.tee ${tvName}`);
+                    emit(
+                      [OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)],
+                      `ref.test (ref $Cons) ;; zero-throw trap-error (${prim})`
+                    );
+                    emit([OP.IF, VAL.EQREF], 'if (result eqref)');
+                    emit([OP.LOCAL_GET, ...uleb128(tvLoc)], `  local.get ${tvName}`);
+                    emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], '  ref.cast (ref $Cons)');
+                    emit(
+                      [OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), prim === 'hd' ? 0 : 1],
+                      `  struct.get $Cons ${prim === 'hd' ? 0 : 1}`
+                    );
+                    emit([OP.ELSE], 'else');
+                    loopDepth++;
+                    consCacheStack.push(new Map());
+                    emitAExpr(handlerBody, tailPos);
+                    consCacheStack.pop();
+                    loopDepth--;
+                    emit([OP.END], 'end');
+                    trapBranchesInlined++;
+                    break;
+                  }
+                  if (prim === '<-address' && args.length === 2) {
+                    emitNullBranch(() => {
+                      emitAtom(args[0]);
+                      emitAtom(args[1]);
+                      emit([OP.CALL, ...uleb128(RT.VEC_TRY_GET)], 'call $rt_vec_try_get');
+                    }, '<-address');
+                    break;
+                  }
+                  if (prim === 'value' && args.length === 1) {
+                    emitNullBranch(() => {
+                      emitAtom(args[0]);
+                      emit([OP.CALL, ...uleb128(IMP.GLOBAL_TRY_GET)], 'call $host.global_try_get');
+                    }, 'value');
+                    break;
+                  }
+                  if (prim === 'pos' && args.length === 2) {
+                    emitNullBranch(() => {
+                      emitAtom(args[0]);
+                      emitAtom(args[1]);
+                      emit([OP.CALL, ...uleb128(IMP.STR_TRY_POS)], 'call $host.str_try_pos');
+                    }, 'pos');
+                    break;
+                  }
+                  if (prim === 'tlstr' && args.length === 1) {
+                    emitNullBranch(() => {
+                      emitAtom(args[0]);
+                      emit([OP.CALL, ...uleb128(IMP.STR_TRY_TLSTR)], 'call $host.str_try_tlstr');
+                    }, 'tlstr');
+                    break;
+                  }
+                  if (prim === 'string->n' && args.length === 1) {
+                    emitNullBranch(() => {
+                      emitAtom(args[0]);
+                      emit([OP.CALL, ...uleb128(IMP.STR_TRY_TO_N)], 'call $host.str_try_to_n');
+                    }, 'string->n');
+                    break;
+                  }
+                } else if (
+                  c.body.tag === 'Let' &&
+                  c.body.init.tag === 'PrimCall' &&
+                  c.body.init.prim === 'pos' &&
+                  c.body.init.args.length === 2 &&
+                  c.body.body.tag === 'Halt' &&
+                  c.body.body.expr.tag === 'PrimCall' &&
+                  c.body.body.expr.prim === 'string->n' &&
+                  c.body.body.expr.args.length === 1 &&
+                  c.body.body.expr.args[0].tag === 'VarRef' &&
+                  c.body.body.expr.args[0].name === c.body.name
+                ) {
+                  const posArgs = c.body.init.args;
                   emitNullBranch(() => {
-                    emitAtom(args[0]);
-                    emit([OP.CALL, ...uleb128(IMP.GLOBAL_TRY_GET)], 'call $host.global_try_get');
-                  }, 'value');
+                    emitAtom(posArgs[0]);
+                    emitAtom(posArgs[1]);
+                    emit([OP.CALL, ...uleb128(IMP.STR_TRY_BYTE_AT)], 'call $host.str_try_byte_at');
+                  }, 'string->n+pos');
                   break;
                 }
-                if (prim === 'pos' && args.length === 2) {
-                  emitNullBranch(() => {
-                    emitAtom(args[0]);
-                    emitAtom(args[1]);
-                    emit([OP.CALL, ...uleb128(IMP.STR_TRY_POS)], 'call $host.str_try_pos');
-                  }, 'pos');
-                  break;
+              }
+
+              tryTableCount++;
+              const bodyCanUnwind = deepCalls && aExprCanUnwind(c.body);
+              emit([OP.BLOCK, VAL.EQREF], 'block $try_done (result eqref)');
+              emit([OP.BLOCK, VAL.EQREF], '  block $try_catch (result eqref)');
+              emit(
+                [OP.TRY_TABLE, VAL.EQREF, 0x01, 0x00, ...uleb128(TAG_IDX.SHEN_ERR), 0x00],
+                '    try_table (result eqref) (catch $shen_err $try_catch)'
+              );
+              loopDepth += 3;
+              consCacheStack.push(new Map());
+              emitAExpr(c.body, false);
+              consCacheStack.pop();
+              loopDepth -= 2;
+              emit([OP.END], '    end ;; try_table');
+
+              let sharedHandlerJoin: {
+                joinFnIdx: number;
+                joinWatName: string;
+                needsEnv: boolean;
+                capturedVars: string[];
+              } | null = null;
+
+              if (bodyCanUnwind) {
+                unwindPoints++;
+                const outVars = new Set<string>();
+                const needsEnv = { value: false };
+                let catchRef: { fnIdx: number; watName: string };
+                if (c.handlerBody) {
+                  const bound = new Set<string>(c.errVar !== null ? [c.errVar] : []);
+                  collectFreeA(c.handlerBody, bound, outVars, needsEnv);
+                  const capturedVars = Array.from(outVars);
+                  if (aExprCanUnwind(c.handlerBody)) {
+                    const jc = buildJoinAndContFns('catch', c.errVar, needsEnv.value, capturedVars, c.handlerBody);
+                    catchRef = { fnIdx: jc.contFnIdx, watName: jc.contWatName };
+                    sharedHandlerJoin = {
+                      joinFnIdx: jc.joinFnIdx,
+                      joinWatName: jc.joinWatName,
+                      needsEnv: needsEnv.value,
+                      capturedVars,
+                    };
+                  } else {
+                    catchRef = buildContinuationFn('catch', c.errVar, needsEnv.value, capturedVars, c.handlerBody);
+                  }
+                } else {
+                  collectFreeAtom(c.handlerExpr!, new Set(), outVars, needsEnv);
+                  const capturedVars = Array.from(outVars);
+                  catchRef = buildContinuationFn('catch', null, needsEnv.value, capturedVars, { handlerExpr: c.handlerExpr! });
                 }
-                if (prim === 'tlstr' && args.length === 1) {
-                  emitNullBranch(() => {
-                    emitAtom(args[0]);
-                    emit([OP.CALL, ...uleb128(IMP.STR_TRY_TLSTR)], 'call $host.str_try_tlstr');
-                  }, 'tlstr');
-                  break;
+                const capturedVars = Array.from(outVars);
+                const tryResLoc = allocLocal(`$try_res_${locals.length}`);
+                emit([OP.LOCAL_TEE, ...uleb128(tryResLoc)], '    local.tee $try_res');
+                emit([OP.GLOBAL_GET, ...uleb128(G_UNWIND)], '    global.get $g_unwind');
+                emit([OP.REF_EQ], '    ref.eq');
+                emit([OP.IF, 0x40], '    if ;; unwind across try_table -> push catch frame');
+                emit([OP.REF_FUNC, ...uleb128(catchRef.fnIdx)], `      ref.func ${catchRef.watName}`);
+                emitPackEnv(needsEnv.value, capturedVars);
+                emit([OP.I32_CONST, 1], '      i32.const 1 ;; is_catch');
+                emit([OP.CALL, ...uleb128(RT.PUSH_FRAME)], '      call $rt_push_frame');
+                emit([OP.END], '    end');
+                emit([OP.LOCAL_GET, ...uleb128(tryResLoc)], '    local.get $try_res');
+              }
+
+              emit([OP.BR, 1], '    br $try_done');
+              emit([OP.END], '  end ;; $try_catch (caught $Err on stack)');
+              if (sharedHandlerJoin) {
+                const eLoc = c.errVar !== null ? allocLocal(c.errVar) : -1;
+                if (eLoc !== -1) {
+                  emit([OP.LOCAL_SET, ...uleb128(eLoc)], `  local.set ${sanitizeWatName(c.errVar!)}`);
+                } else {
+                  emit([OP.DROP], '  drop');
                 }
-                if (prim === 'string->n' && args.length === 1) {
-                  emitNullBranch(() => {
-                    emitAtom(args[0]);
-                    emit([OP.CALL, ...uleb128(IMP.STR_TRY_TO_N)], 'call $host.str_try_to_n');
-                  }, 'string->n');
-                  break;
+                if (sharedHandlerJoin.needsEnv) {
+                  emit([OP.LOCAL_GET, ...uleb128(localMap.get('$env')!)], '  local.get $env');
                 }
-              } else if (
-                c.body.tag === 'Let' &&
-                c.body.init.tag === 'PrimCall' &&
-                c.body.init.prim === 'pos' &&
-                c.body.init.args.length === 2 &&
-                c.body.body.tag === 'Halt' &&
-                c.body.body.expr.tag === 'PrimCall' &&
-                c.body.body.expr.prim === 'string->n' &&
-                c.body.body.expr.args.length === 1 &&
-                c.body.body.expr.args[0].tag === 'VarRef' &&
-                c.body.body.expr.args[0].name === c.body.name
-              ) {
-                const posArgs = c.body.init.args;
-                emitNullBranch(() => {
-                  emitAtom(posArgs[0]);
-                  emitAtom(posArgs[1]);
-                  emit([OP.CALL, ...uleb128(IMP.STR_TRY_BYTE_AT)], 'call $host.str_try_byte_at');
-                }, 'string->n+pos');
+                for (const v of sharedHandlerJoin.capturedVars) {
+                  emit([OP.LOCAL_GET, ...uleb128(localMap.get(v)!)], `  local.get ${sanitizeWatName(v)}`);
+                }
+                if (eLoc !== -1) {
+                  emit([OP.LOCAL_GET, ...uleb128(eLoc)], `  local.get ${sanitizeWatName(c.errVar!)}`);
+                }
+                if (tailPos) {
+                  tailCallInstructions++;
+                  emit([OP.RETURN_CALL, ...uleb128(sharedHandlerJoin.joinFnIdx)], `  return_call ${sharedHandlerJoin.joinWatName}`);
+                } else {
+                  emit([OP.CALL, ...uleb128(sharedHandlerJoin.joinFnIdx)], `  call ${sharedHandlerJoin.joinWatName}`);
+                }
+              } else if (c.errVar !== null && c.handlerBody) {
+                const eLoc = allocLocal(c.errVar);
+                emit([OP.LOCAL_SET, ...uleb128(eLoc)], `  local.set ${sanitizeWatName(c.errVar)}`);
+                consCacheStack.push(new Map());
+                emitAExpr(c.handlerBody, tailPos);
+                consCacheStack.pop();
+              } else if (c.handlerBody) {
+                emit([OP.DROP], '  drop');
+                consCacheStack.push(new Map());
+                emitAExpr(c.handlerBody, tailPos);
+                consCacheStack.pop();
+              } else if (c.handlerExpr) {
+                const eLoc = getTmpErr();
+                emit([OP.LOCAL_SET, ...uleb128(eLoc)], '  local.set $tmp_err');
+                emitAtom(c.handlerExpr);
+                emit([OP.LOCAL_GET, ...uleb128(eLoc)], '  local.get $tmp_err');
+                emit([OP.CALL, ...uleb128(RT.APPLY1)], '  call $rt_apply1');
+              }
+              loopDepth -= 1;
+              emit([OP.END], 'end ;; $try_done');
+              break;
+            }
+            case 'PrimCall':
+              emitPrim(c.prim, c.args);
+              break;
+            case 'DirectCall': {
+              if (cfg.allowSelfLoop && c.tail && c.fn === cfg.fnName) {
+                tailCallInstructions++;
+                const updates: number[] = [];
+                for (let i = 0; i < c.args.length; i++) {
+                  const a = c.args[i];
+                  if (a.tag === 'VarRef' && localMap.get(a.name) === i) continue;
+                  emitAtom(a);
+                  updates.push(i);
+                }
+                for (let k = updates.length - 1; k >= 0; k--) {
+                  const pIdx = updates[k];
+                  emit([OP.LOCAL_SET, ...uleb128(pIdx)], `local.set ${sanitizeWatName(cfg.selfParamNames[pIdx])}`);
+                }
+                emit([OP.BR, ...uleb128(loopDepth)], 'br $self ;; self-TCO loop');
                 break;
               }
+              for (const a of c.args) emitAtom(a);
+              const targetIdx = userFnIdx.get(c.fn) ?? extFnIdx.get(c.fn);
+              if (targetIdx === undefined) throw new Error(`Codegen error: unresolved direct call target ${c.fn}`);
+              if (c.tail) {
+                tailCallInstructions++;
+                emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(c.fn)}`);
+              } else {
+                emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(c.fn)}`);
+              }
+              break;
+            }
+            case 'ClosureCall': {
+              const cLoc = getTmpClos();
+              if (c.callee.tag === 'VarRef') {
+                emitAtom(c.callee);
+                emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.test (ref $Closure)');
+                emit([OP.I32_EQZ], 'i32.eqz');
+                emit([OP.IF, 0x40], 'if ;; trap-free closure check');
+                emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE)], `  i32.const ${ERR_STR.NOT_CLOSURE}`);
+                emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+                emit([OP.DROP], '  drop');
+                emit([OP.END], 'end');
+                emitAtom(c.callee);
+              } else {
+                const chkLoc = allocLocal(`$clos_chk_${locals.length}`);
+                emitAtom(c.callee);
+                emit([OP.LOCAL_TEE, ...uleb128(chkLoc)], 'local.tee $clos_chk');
+                emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.test (ref $Closure)');
+                emit([OP.I32_EQZ], 'i32.eqz');
+                emit([OP.IF, 0x40], 'if ;; trap-free closure check');
+                emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE)], `  i32.const ${ERR_STR.NOT_CLOSURE}`);
+                emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+                emit([OP.DROP], '  drop');
+                emit([OP.END], 'end');
+                emit([OP.LOCAL_GET, ...uleb128(chkLoc)], 'local.get $clos_chk');
+              }
+              emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.cast (ref $Closure)');
+              emit([OP.LOCAL_TEE, ...uleb128(cLoc)], 'local.tee $tmp_clos');
+              emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 1], 'struct.get $Closure 1 ;; env');
+              emitAtom(c.arg);
+              emit([OP.LOCAL_GET, ...uleb128(cLoc)], 'local.get $tmp_clos');
+              emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 0], 'struct.get $Closure 0 ;; fn');
+              if (c.tail) {
+                tailCallInstructions++;
+                emit([OP.RETURN_CALL_REF, ...uleb128(TYPE_IDX.FN1)], 'return_call_ref $Fn1');
+              } else {
+                emit([OP.CALL_REF, ...uleb128(TYPE_IDX.FN1)], 'call_ref $Fn1');
+              }
+              break;
+            }
+            case 'If':
+              emitTestI32(c.test);
+              emit([OP.IF, VAL.EQREF], 'if (result eqref)');
+              loopDepth++;
+              consCacheStack.push(new Map());
+              emitAExpr(c.conseq, tailPos);
+              consCacheStack.pop();
+              emit([OP.ELSE], 'else');
+              consCacheStack.push(new Map());
+              emitAExpr(c.alt, tailPos);
+              consCacheStack.pop();
+              loopDepth--;
+              emit([OP.END], 'end');
+              break;
+          }
+        };
+
+        const emitAExpr = (a: L6_AExpr, tailPos: boolean) => {
+          if (a.tag === 'Halt') {
+            emitCExpr(a.expr, tailPos);
+          } else if (deepCalls && cExprCanUnwind(a.init)) {
+            unwindPoints++;
+            const outVars = new Set<string>();
+            const needsEnv = { value: false };
+            collectFreeA(a.body, new Set([a.name]), outVars, needsEnv);
+            const capturedVars = Array.from(outVars);
+
+            if (aExprCanUnwind(a.body)) {
+              // O(N) linear continuation factoring: emit a.body ONCE in $join_k
+              // and tail-call it on the fast path with zero heap allocation!
+              const jc = buildJoinAndContFns('cont', a.name, needsEnv.value, capturedVars, a.body);
+              emitCExpr(a.init, false);
+              const lIdx = allocLocal(a.name);
+              emit([OP.LOCAL_TEE, ...uleb128(lIdx)], `local.tee ${sanitizeWatName(a.name)}`);
+              emit([OP.GLOBAL_GET, ...uleb128(G_UNWIND)], 'global.get $g_unwind');
+              emit([OP.REF_EQ], 'ref.eq');
+              emit([OP.IF, VAL.EQREF], 'if (result eqref) ;; unwind -> spill continuation');
+              emit([OP.REF_FUNC, ...uleb128(jc.contFnIdx)], `  ref.func ${jc.contWatName}`);
+              emitPackEnv(needsEnv.value, capturedVars);
+              emit([OP.I32_CONST, 0], '  i32.const 0');
+              emit([OP.CALL, ...uleb128(RT.PUSH_FRAME)], '  call $rt_push_frame');
+              emit([OP.GLOBAL_GET, ...uleb128(G_UNWIND)], '  global.get $g_unwind');
+              emit([OP.ELSE], 'else');
+              if (needsEnv.value) {
+                emit([OP.LOCAL_GET, ...uleb128(localMap.get('$env')!)], '  local.get $env');
+              }
+              for (const v of capturedVars) {
+                emit([OP.LOCAL_GET, ...uleb128(localMap.get(v)!)], `  local.get ${sanitizeWatName(v)}`);
+              }
+              emit([OP.LOCAL_GET, ...uleb128(lIdx)], `  local.get ${sanitizeWatName(a.name)}`);
+              if (tailPos) {
+                tailCallInstructions++;
+                emit([OP.RETURN_CALL, ...uleb128(jc.joinFnIdx)], `  return_call ${jc.joinWatName}`);
+              } else {
+                emit([OP.CALL, ...uleb128(jc.joinFnIdx)], `  call ${jc.joinWatName}`);
+              }
+              emit([OP.END], 'end');
+            } else {
+              // Leaf continuation (0 inner unwinds): inline fast path for maximum speed!
+              const contRef = buildContinuationFn('cont', a.name, needsEnv.value, capturedVars, a.body);
+              emitCExpr(a.init, false);
+              const lIdx = allocLocal(a.name);
+              emit([OP.LOCAL_TEE, ...uleb128(lIdx)], `local.tee ${sanitizeWatName(a.name)}`);
+              emit([OP.GLOBAL_GET, ...uleb128(G_UNWIND)], 'global.get $g_unwind');
+              emit([OP.REF_EQ], 'ref.eq');
+              emit([OP.IF, VAL.EQREF], 'if (result eqref) ;; unwind -> spill continuation');
+              emit([OP.REF_FUNC, ...uleb128(contRef.fnIdx)], `  ref.func ${contRef.watName}`);
+              emitPackEnv(needsEnv.value, capturedVars);
+              emit([OP.I32_CONST, 0], '  i32.const 0');
+              emit([OP.CALL, ...uleb128(RT.PUSH_FRAME)], '  call $rt_push_frame');
+              emit([OP.GLOBAL_GET, ...uleb128(G_UNWIND)], '  global.get $g_unwind');
+              emit([OP.ELSE], 'else');
+              loopDepth++;
+              consCacheStack.push(new Map());
+              emitAExpr(a.body, tailPos);
+              consCacheStack.pop();
+              loopDepth--;
+              emit([OP.END], 'end');
+            }
+          } else {
+            emitCExpr(a.init, false);
+            const lIdx = allocLocal(a.name);
+            emit([OP.LOCAL_SET, ...uleb128(lIdx)], `local.set ${sanitizeWatName(a.name)}`);
+            emitAExpr(a.body, tailPos);
+          }
+        };
+
+        if (cfg.prelude) {
+          cfg.prelude(emit, allocLocal);
+        }
+
+        if (cfg.wrapInDrive) {
+          const savedLoc = allocLocal('$saved_stk', refNullType(TYPE_IDX.FRAME), '(ref null $Frame)');
+          emit([OP.GLOBAL_GET, ...uleb128(G_STACK)], 'global.get $g_stack');
+          emit([OP.LOCAL_SET, ...uleb128(savedLoc)], 'local.set $saved_stk');
+          emit([OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME)], 'ref.null $Frame');
+          emit([OP.GLOBAL_SET, ...uleb128(G_STACK)], 'global.set $g_stack');
+          emit([OP.I32_CONST, ...sleb128(512)], 'i32.const 512');
+          emit([OP.GLOBAL_SET, ...uleb128(G_FUEL)], 'global.set $g_fuel');
+          emitAExpr(cfg.body, false);
+          emit([OP.LOCAL_GET, ...uleb128(savedLoc)], 'local.get $saved_stk');
+          emit([OP.RETURN_CALL, ...uleb128(RT.DRIVE)], 'return_call $rt_drive');
+        } else if (cfg.allowSelfLoop) {
+          emit([OP.LOOP, VAL.EQREF], 'loop $self (result eqref)');
+          emitAExpr(cfg.body, true);
+          emit([OP.END], 'end ;; $self');
+        } else {
+          emitAExpr(cfg.body, true);
+        }
+        emit([OP.END], '');
+
+        return {
+          locals,
+          bodyBytes: bytes,
+          watLines: wat.filter((l) => l.length > 0),
+        };
+      };
+
+      const hasSelfTail = (fnName: string, a: L6_AExpr): boolean => {
+        if (a.tag === 'Let') return hasSelfTail(fnName, a.body);
+        const c = a.expr;
+        if (c.tag === 'DirectCall') return c.tail && c.fn === fnName;
+        if (c.tag === 'If') return hasSelfTail(fnName, c.conseq) || hasSelfTail(fnName, c.alt);
+        if (c.tag === 'TryInline') return c.handlerBody ? hasSelfTail(fnName, c.handlerBody) : false;
+        return false;
+      };
+
+      // Helper: build a tiny $entry_fn trampoline that unpacks args from $Env and tail-calls $fn
+      const buildEntryResumeFn = (fn: L6_Function, targetFnIdx: number): { fnIdx: number; watName: string } => {
+        const id = auxCounter++;
+        const rawName = `${fn.name}$resume_${id}`;
+        const watName = sanitizeWatName(rawName);
+        const auxSlot = auxFuncs.length;
+        auxFuncs.push(null as unknown as WasmFuncDef);
+        const fnIdx = auxBase + auxSlot;
+
+        const rBytes: number[] = [];
+        const rWat: string[] = [];
+        let slotIdx = 0;
+        if (fn.hasEnv) {
+          rBytes.push(
+            OP.LOCAL_GET, 0,
+            OP.I32_CONST, ...sleb128(slotIdx++),
+            OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV),
+            OP.GC_PREFIX, GC.REF_CAST_NULL, ...sleb128(TYPE_IDX.ENV)
+          );
+          rWat.push('local.get $k_env', 'i32.const 0', 'array.get $Env', 'ref.cast (ref null $Env)');
+        }
+        for (let pi = 0; pi < fn.params.length; pi++) {
+          rBytes.push(
+            OP.LOCAL_GET, 0,
+            OP.I32_CONST, ...sleb128(slotIdx++),
+            OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV)
+          );
+          rWat.push('local.get $k_env', `i32.const ${slotIdx - 1}`, 'array.get $Env');
+        }
+        rBytes.push(OP.RETURN_CALL, ...uleb128(targetFnIdx), OP.END);
+        rWat.push(`return_call ${sanitizeWatName(fn.name)}`);
+
+        auxFuncs[auxSlot] = {
+          name: rawName,
+          watName,
+          kind: 'cont',
+          params: [refNullType(TYPE_IDX.ENV), EQ],
+          results: [EQ],
+          watParams: ['(param $k_env (ref null $Env))', '(param $_ eqref)'],
+          watResults: ['(result eqref)'],
+          locals: [],
+          bodyBytes: rBytes,
+          watLines: rWat,
+          referencedAsFuncref: true,
+        };
+        return { fnIdx, watName };
+      };
+
+      // Emit all user/lifted polymorphic eqref functions
+      const userFuncs: WasmFuncDef[] = prog.functions.map((fn) => {
+        const initMap = new Map<string, number>();
+        const params: number[][] = [];
+        const watParams: string[] = [];
+
+        let paramIdx = 0;
+        if (fn.hasEnv) {
+          params.push(refNullType(TYPE_IDX.ENV));
+          watParams.push('(param $env (ref null $Env))');
+          initMap.set('$env', paramIdx++);
+        }
+        for (const p of fn.params) {
+          params.push(EQ);
+          watParams.push(`(param ${sanitizeWatName(p)} eqref)`);
+          initMap.set(p, paramIdx++);
+        }
+
+        const useSelfLoop = isO2 && !fn.hasEnv && fn.params.length > 0 && hasSelfTail(fn.name, fn.body);
+        const fnCanUnwind = deepCalls && fn.kind !== 'entry' && aExprCanUnwind(fn.body);
+        const targetFnIdx = userFnIdx.get(fn.name)!;
+        const workerSpec = !redefinable && isO2 && fn.kind === 'defun' && workerIdx.has(fn.name)
+          ? prog.i32Workers[fn.name]
+          : undefined;
+
+        const built = emitBodyIntoFunc({
+          fnName: fn.name,
+          paramCount: paramIdx,
+          initialLocalMap: initMap,
+          allowSelfLoop: useSelfLoop,
+          selfParamNames: fn.params,
+          body: fn.body,
+          wrapInDrive: deepCalls && fn.kind === 'entry',
+          prelude: (emit) => {
+            // 1. Mutable function cell check (allows REPL redefinition & tracking of compiled kernel defuns!)
+            if (redefinable && fn.kind === 'defun') {
+              const slot = dynSlotMap.get(fn.name)!;
+              const dynGlobal = dynGlobalBase + slot;
+              emit([OP.GLOBAL_GET, ...uleb128(dynGlobal)], `global.get $dyn_${slot}`);
+              emit([OP.I32_CONST, 0], 'i32.const 0');
+              emit([OP.I32_GE_S], 'i32.ge_s');
+              emit([OP.IF, 0x40], 'if ;; dispatch to redefined REPL function');
+              emit([OP.GLOBAL_GET, ...uleb128(dynGlobal)], `  global.get $dyn_${slot}`);
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `  local.get ${sanitizeWatName(fn.params[pi])}`);
+              }
+              emit(
+                [OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.VEC), ...uleb128(fn.params.length)],
+                `  array.new_fixed $Vec ${fn.params.length}`
+              );
+              emit([OP.CALL, ...uleb128(IMP.EVAL_CALL_DYN)], '  call $host.eval_call_dyn');
+              emit([OP.RETURN], '  return');
+              emit([OP.END], 'end');
             }
 
+            // 2. Fuel check for deep non-tail calls (zero cost on leaf & tail-only functions!)
+            if (fnCanUnwind) {
+              const resumeRef = buildEntryResumeFn(fn, targetFnIdx);
+              emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
+              emit([OP.I32_CONST, 1], 'i32.const 1');
+              emit([OP.I32_SUB], 'i32.sub');
+              emit([OP.GLOBAL_SET, ...uleb128(G_FUEL)], 'global.set $g_fuel');
+              emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
+              emit([OP.I32_CONST, 0], 'i32.const 0');
+              emit([OP.I32_LE_S], 'i32.le_s');
+              emit([OP.IF, 0x40], 'if ;; fuel exhausted -> unwind Wasm stack to $rt_drive');
+              emit([OP.REF_FUNC, ...uleb128(resumeRef.fnIdx)], `  ref.func ${resumeRef.watName}`);
+              if (paramIdx === 0) {
+                emit([OP.REF_NULL, ...sleb128(TYPE_IDX.ENV)], '  ref.null $Env');
+              } else {
+                for (let pi = 0; pi < paramIdx; pi++) {
+                  emit([OP.LOCAL_GET, ...uleb128(pi)], `  local.get ${pi}`);
+                }
+                emit(
+                  [OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(paramIdx)],
+                  `  array.new_fixed $Env ${paramIdx}`
+                );
+              }
+              emit([OP.I32_CONST, 0], '  i32.const 0');
+              emit([OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME)], '  ref.null $Frame');
+              emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.FRAME)], '  struct.new $Frame');
+              emit([OP.GLOBAL_SET, ...uleb128(G_PENDING)], '  global.set $g_pending');
+              emit([OP.GLOBAL_GET, ...uleb128(G_UNWIND)], '  global.get $g_unwind');
+              emit([OP.RETURN], '  return');
+              emit([OP.END], 'end');
+            }
+
+            // 3. O2 Fast Entry Dispatch into unboxed $fn$i32 worker if this defun has one
+            if (workerSpec) {
+              const wIdx = workerIdx.get(fn.name)!;
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `local.get ${sanitizeWatName(fn.params[pi])}`);
+                emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+                if (pi > 0) emit([OP.I32_AND], 'i32.and');
+              }
+              emit([OP.IF, 0x40], 'if ;; fast-path dispatch to unboxed i32 worker');
+              emit([OP.BLOCK, 0x40], '  block $bail_overflow');
+              emit(
+                [OP.TRY_TABLE, VAL.EQREF, 0x01, 0x00, ...uleb128(TAG_IDX.I31_OVERFLOW), 0x00],
+                '    try_table (result eqref) (catch $i31_overflow $bail_overflow)'
+              );
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `      local.get ${sanitizeWatName(fn.params[pi])}`);
+                emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '      ref.cast (ref i31)');
+                emit([OP.GC_PREFIX, GC.I31_GET_S], '      i31.get_s');
+              }
+              emit([OP.CALL, ...uleb128(wIdx)], `      call ${sanitizeWatName(fn.name + '$i32')}`);
+              if (workerSpec.returnKind === 'i32') {
+                emit([OP.GC_PREFIX, GC.REF_I31], '      ref.i31');
+              }
+              emit([OP.END], '    end');
+              emit([OP.RETURN], '    return');
+              emit([OP.END], '  end ;; $bail_overflow -> fall through to generic eqref path');
+              emit([OP.END], 'end');
+            }
+          },
+        });
+
+        return {
+          name: fn.name,
+          watName: sanitizeWatName(fn.name),
+          exportName: fn.kind === 'entry' ? 'main' : fn.kind === 'defun' ? `fn:${fn.name}` : undefined,
+          kind: fn.kind,
+          params,
+          results: [EQ],
+          watParams,
+          watResults: ['(result eqref)'],
+          locals: built.locals,
+          bodyBytes: built.bodyBytes,
+          watLines: built.watLines,
+          referencedAsFuncref: fn.hasEnv,
+        };
+      });
+
+      // Emit O2 Sound Unboxed i32 Worker Functions ($fn$i32)
+      const workerFuncs: WasmFuncDef[] = workerSpecs.map((spec) => {
+        const fn = fnMap.get(spec.fnName)!;
+        const localMap = new Map<string, number>();
+        const params: number[][] = [];
+        const watParams: string[] = [];
+        fn.params.forEach((p, idx) => {
+          params.push(I32);
+          watParams.push(`(param ${sanitizeWatName(p)} i32)`);
+          localMap.set(p, idx);
+        });
+
+        const locals: Array<{ type: number[]; watType: string; name: string }> = [];
+        const allocI32 = (name: string): number => {
+          const idx = fn.params.length + locals.length;
+          locals.push({ type: I32, watType: 'i32', name: name === '$ov' ? '$ov' : sanitizeWatName(name) });
+          localMap.set(name, idx);
+          return idx;
+        };
+        let ovTmp = -1;
+        const getOvTmp = () => {
+          if (ovTmp === -1) ovTmp = allocI32('$ov');
+          return ovTmp;
+        };
+
+        const bytes: number[] = [];
+        const wat: string[] = [];
+        const emit = (b: number[], w: string) => {
+          bytes.push(...b);
+          if (w) wat.push(w);
+          totalInstrs++;
+        };
+
+        const emitI32Atom = (a: L6_Atom) => {
+          if (a.tag === 'Num') {
+            emit([OP.I32_CONST, ...sleb128(a.value)], `i32.const ${a.value}`);
+          } else if (a.tag === 'VarRef') {
+            const idx = localMap.get(a.name)!;
+            emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
+          } else {
+            throw new Error(`Unexpected non-i32 atom ${a.tag} in i32 worker ${spec.fnName}`);
+          }
+        };
+
+        const emitBoxedAtom = (a: L6_Atom) => {
+          if (a.tag === 'Bool') {
+            emit([OP.GLOBAL_GET, ...uleb128(a.value ? G_TRUE : G_FALSE)], `global.get ${a.value ? '$g_true' : '$g_false'}`);
+          } else if (a.tag === 'Nil') {
+            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+          } else if (a.tag === 'SymLit') {
+            emit([OP.GLOBAL_GET, ...uleb128(symGlobalIdx(a.name))], `global.get $sym_${internSym(a.name)}`);
+          } else {
+            throw new Error(`Unexpected atom ${a.tag} in eqref-returning i32 worker`);
+          }
+        };
+
+        const emitI32Test = (t: L6_Test) => {
+          if (t.kind === 'EqFast') {
+            emitI32Atom(t.left);
+            emitI32Atom(t.right);
+            emit([OP.I32_EQ], 'i32.eq');
+            return;
+          }
+          if (t.kind === 'PrimTest') {
+            emitI32Atom(t.args[0]);
+            emitI32Atom(t.args[1]);
+            const op =
+              t.prim === '<' ? OP.I32_LT_S :
+              t.prim === '>' ? OP.I32_GT_S :
+              t.prim === '<=' ? OP.I32_LE_S :
+              t.prim === '>=' ? OP.I32_GE_S : OP.I32_EQ;
+            const opName =
+              t.prim === '<' ? 'i32.lt_s' :
+              t.prim === '>' ? 'i32.gt_s' :
+              t.prim === '<=' ? 'i32.le_s' :
+              t.prim === '>=' ? 'i32.ge_s' : 'i32.eq';
+            emit([op], opName);
+            return;
+          }
+          throw new Error(`Unexpected test kind ${t.kind} in i32 worker`);
+        };
+
+        const emitCheckedAddSub = (isAdd: boolean, a: L6_Atom, b: L6_Atom) => {
+          const tmp = getOvTmp();
+          emitI32Atom(a);
+          emitI32Atom(b);
+          emit([isAdd ? OP.I32_ADD : OP.I32_SUB], isAdd ? 'i32.add' : 'i32.sub');
+          emit([OP.LOCAL_TEE, ...uleb128(tmp)], 'local.tee $ov');
+          emit([OP.I32_CONST, 1], 'i32.const 1');
+          emit([OP.I32_SHL], 'i32.shl');
+          emit([OP.I32_CONST, 1], 'i32.const 1');
+          emit([OP.I32_SHR_S], 'i32.shr_s');
+          emit([OP.LOCAL_GET, ...uleb128(tmp)], 'local.get $ov');
+          emit([OP.I32_NE], 'i32.ne');
+          emit([OP.IF, 0x40], 'if');
+          emit([OP.THROW, ...uleb128(TAG_IDX.I31_OVERFLOW)], '  throw $i31_overflow');
+          emit([OP.END], 'end');
+          emit([OP.LOCAL_GET, ...uleb128(tmp)], 'local.get $ov');
+        };
+
+        const retValByte = spec.returnKind === 'i32' ? VAL.I32 : VAL.EQREF;
+        const retWatStr = spec.returnKind === 'i32' ? 'i32' : 'eqref';
+
+        const hasWorkerSelfTail = (a: L6_AExpr): boolean => {
+          if (a.tag === 'Let') return hasWorkerSelfTail(a.body);
+          const c = a.expr;
+          if (c.tag === 'DirectCall') return c.tail && c.fn === fn.name;
+          if (c.tag === 'If') return hasWorkerSelfTail(c.conseq) || hasWorkerSelfTail(c.alt);
+          return false;
+        };
+        const useWorkerSelfLoop = hasWorkerSelfTail(fn.body);
+        let wLoopDepth = 0;
+
+        const emitWorkerC = (c: L6_CExpr, needI32: boolean) => {
+          if (c.tag === 'Atom') {
+            if (needI32) emitI32Atom(c.atom);
+            else emitBoxedAtom(c.atom);
+            return;
+          }
+          if (c.tag === 'PrimCall') {
+            emitCheckedAddSub(c.prim === '+', c.args[0], c.args[1]);
+            return;
+          }
+          if (c.tag === 'TryInline' && c.handlerBody) {
             tryTableCount++;
-            emit([OP.BLOCK, VAL.EQREF], 'block $try_done (result eqref)');
+            emit([OP.BLOCK, VAL.I32], 'block $try_done (result i32)');
             emit([OP.BLOCK, VAL.EQREF], '  block $try_catch (result eqref)');
             emit(
-              [OP.TRY_TABLE, VAL.EQREF, 0x01, 0x00, ...uleb128(TAG_IDX.SHEN_ERR), 0x00],
-              '    try_table (result eqref) (catch $shen_err $try_catch)'
+              [OP.TRY_TABLE, VAL.I32, 0x01, 0x00, ...uleb128(TAG_IDX.SHEN_ERR), 0x00],
+              '    try_table (result i32) (catch $shen_err $try_catch)'
             );
-            loopDepth += 3;
-            consCacheStack.push(new Map());
-            emitAExpr(c.body);
-            consCacheStack.pop();
-            loopDepth -= 2;
+            wLoopDepth += 3;
+            emitWorkerA(c.body, true);
+            wLoopDepth -= 2;
             emit([OP.END], '    end ;; try_table');
             emit([OP.BR, 1], '    br $try_done');
-            emit([OP.END], '  end ;; $try_catch (caught $Err on stack)');
-            if (c.errVar !== null && c.handlerBody) {
-              const eLoc = allocLocal(c.errVar);
-              emit([OP.LOCAL_SET, ...uleb128(eLoc)], `  local.set ${sanitizeWatName(c.errVar)}`);
-              consCacheStack.push(new Map());
-              emitAExpr(c.handlerBody);
-              consCacheStack.pop();
-            } else if (c.handlerExpr) {
-              const eLoc = getTmpErr();
-              emit([OP.LOCAL_SET, ...uleb128(eLoc)], '  local.set $tmp_err');
-              emitAtom(c.handlerExpr);
-              emit([OP.LOCAL_GET, ...uleb128(eLoc)], '  local.get $tmp_err');
-              emit([OP.CALL, ...uleb128(RT.APPLY1)], '  call $rt_apply1');
-            }
-            loopDepth -= 1;
+            emit([OP.END], '  end ;; $try_catch');
+            emit([OP.DROP], '  drop ;; unused $Err');
+            emitWorkerA(c.handlerBody, true);
+            wLoopDepth -= 1;
             emit([OP.END], 'end ;; $try_done');
-            break;
+            return;
           }
-          case 'PrimCall':
-            emitPrim(c.prim, c.args);
-            break;
-          case 'DirectCall': {
-            if (useSelfLoop && c.tail && c.fn === fn.name) {
+          if (c.tag === 'DirectCall') {
+            if (useWorkerSelfLoop && c.tail && c.fn === fn.name) {
               tailCallInstructions++;
-              // Push only non-invariant args so unchanged params (e.g. closure F) stay loop-invariant for LICM!
               const updates: number[] = [];
               for (let i = 0; i < c.args.length; i++) {
                 const a = c.args[i];
                 if (a.tag === 'VarRef' && localMap.get(a.name) === i) continue;
-                emitAtom(a);
+                emitI32Atom(a);
                 updates.push(i);
               }
               for (let k = updates.length - 1; k >= 0; k--) {
                 const pIdx = updates[k];
                 emit([OP.LOCAL_SET, ...uleb128(pIdx)], `local.set ${sanitizeWatName(fn.params[pIdx])}`);
               }
-              emit([OP.BR, ...uleb128(loopDepth)], 'br $self ;; self-TCO loop');
-              break;
+              emit([OP.BR, ...uleb128(wLoopDepth)], 'br $self ;; unboxed i32 self-TCO loop');
+              return;
             }
-            for (const a of c.args) emitAtom(a);
-            const targetIdx = userFnIdx.get(c.fn) ?? extFnIdx.get(c.fn);
-            if (targetIdx === undefined) throw new Error(`Codegen error: unresolved direct call target ${c.fn}`);
+            for (const a of c.args) emitI32Atom(a);
+            const targetIdx = workerIdx.get(c.fn)!;
             if (c.tail) {
               tailCallInstructions++;
-              emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(c.fn)}`);
+              emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(c.fn + '$i32')}`);
             } else {
-              emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(c.fn)}`);
+              emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(c.fn + '$i32')}`);
             }
-            break;
-          }
-          case 'ClosureCall': {
-            const cLoc = getTmpClos();
-            if (c.callee.tag === 'VarRef') {
-              emitAtom(c.callee);
-              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.test (ref $Closure)');
-              emit([OP.I32_EQZ], 'i32.eqz');
-              emit([OP.IF, 0x40], 'if ;; trap-free closure check');
-              emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE)], `  i32.const ${ERR_STR.NOT_CLOSURE}`);
-              emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
-              emit([OP.DROP], '  drop');
-              emit([OP.END], 'end');
-              emitAtom(c.callee);
-            } else {
-              const chkLoc = allocLocal(`$clos_chk_${locals.length}`);
-              emitAtom(c.callee);
-              emit([OP.LOCAL_TEE, ...uleb128(chkLoc)], 'local.tee $clos_chk');
-              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.test (ref $Closure)');
-              emit([OP.I32_EQZ], 'i32.eqz');
-              emit([OP.IF, 0x40], 'if ;; trap-free closure check');
-              emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE)], `  i32.const ${ERR_STR.NOT_CLOSURE}`);
-              emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
-              emit([OP.DROP], '  drop');
-              emit([OP.END], 'end');
-              emit([OP.LOCAL_GET, ...uleb128(chkLoc)], 'local.get $clos_chk');
-            }
-            emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.cast (ref $Closure)');
-            emit([OP.LOCAL_TEE, ...uleb128(cLoc)], 'local.tee $tmp_clos');
-            emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 1], 'struct.get $Closure 1 ;; env');
-            emitAtom(c.arg);
-            emit([OP.LOCAL_GET, ...uleb128(cLoc)], 'local.get $tmp_clos');
-            emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 0], 'struct.get $Closure 0 ;; fn');
-            if (c.tail) {
-              tailCallInstructions++;
-              emit([OP.RETURN_CALL_REF, ...uleb128(TYPE_IDX.FN1)], 'return_call_ref $Fn1');
-            } else {
-              emit([OP.CALL_REF, ...uleb128(TYPE_IDX.FN1)], 'call_ref $Fn1');
-            }
-            break;
-          }
-          case 'If':
-            emitTestI32(c.test);
-            emit([OP.IF, VAL.EQREF], 'if (result eqref)');
-            loopDepth++;
-            consCacheStack.push(new Map());
-            emitAExpr(c.conseq);
-            consCacheStack.pop();
-            emit([OP.ELSE], 'else');
-            consCacheStack.push(new Map());
-            emitAExpr(c.alt);
-            consCacheStack.pop();
-            loopDepth--;
-            emit([OP.END], 'end');
-            break;
-        }
-      };
-
-      const emitAExpr = (a: L6_AExpr) => {
-        if (a.tag === 'Halt') {
-          emitCExpr(a.expr);
-        } else {
-          emitCExpr(a.init);
-          const lIdx = allocLocal(a.name);
-          emit([OP.LOCAL_SET, ...uleb128(lIdx)], `local.set ${sanitizeWatName(a.name)}`);
-          emitAExpr(a.body);
-        }
-      };
-
-      if (useSelfLoop) {
-        emit([OP.LOOP, VAL.EQREF], 'loop $self (result eqref)');
-        emitAExpr(fn.body);
-        emit([OP.END], 'end ;; $self');
-      } else {
-        emitAExpr(fn.body);
-      }
-      emit([OP.END], '');
-
-      return {
-        name: fn.name,
-        watName: sanitizeWatName(fn.name),
-        exportName: fn.kind === 'entry' ? 'main' : fn.kind === 'defun' ? `fn:${fn.name}` : undefined,
-        kind: fn.kind,
-        params,
-        results: [EQ],
-        watParams,
-        watResults: ['(result eqref)'],
-        locals,
-        bodyBytes: bytes,
-        watLines: wat.filter((l) => l.length > 0),
-        referencedAsFuncref: fn.hasEnv,
-      };
-    });
-
-    // Emit O2 Sound Unboxed i32 Worker Functions ($fn$i32)
-    const fnMap = new Map<string, L6_Function>();
-    prog.functions.forEach((f) => fnMap.set(f.name, f));
-
-    const workerFuncs: WasmFuncDef[] = workerSpecs.map((spec) => {
-      const fn = fnMap.get(spec.fnName)!;
-      const localMap = new Map<string, number>();
-      const params: number[][] = [];
-      const watParams: string[] = [];
-      fn.params.forEach((p, idx) => {
-        params.push(I32);
-        watParams.push(`(param ${sanitizeWatName(p)} i32)`);
-        localMap.set(p, idx);
-      });
-
-      const locals: Array<{ type: number[]; watType: string; name: string }> = [];
-      const allocI32 = (name: string): number => {
-        const idx = fn.params.length + locals.length;
-        locals.push({ type: I32, watType: 'i32', name: name === '$ov' ? '$ov' : sanitizeWatName(name) });
-        localMap.set(name, idx);
-        return idx;
-      };
-      let ovTmp = -1;
-      const getOvTmp = () => {
-        if (ovTmp === -1) ovTmp = allocI32('$ov');
-        return ovTmp;
-      };
-
-      const bytes: number[] = [];
-      const wat: string[] = [];
-      const emit = (b: number[], w: string) => {
-        bytes.push(...b);
-        if (w) wat.push(w);
-        totalInstrs++;
-      };
-
-      const emitI32Atom = (a: L6_Atom) => {
-        if (a.tag === 'Num') {
-          emit([OP.I32_CONST, ...sleb128(a.value)], `i32.const ${a.value}`);
-        } else if (a.tag === 'VarRef') {
-          const idx = localMap.get(a.name)!;
-          emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
-        } else {
-          throw new Error(`Unexpected non-i32 atom ${a.tag} in i32 worker ${spec.fnName}`);
-        }
-      };
-
-      const emitBoxedAtom = (a: L6_Atom) => {
-        if (a.tag === 'Bool') {
-          emit([OP.GLOBAL_GET, ...uleb128(a.value ? G_TRUE : G_FALSE)], `global.get ${a.value ? '$g_true' : '$g_false'}`);
-        } else if (a.tag === 'Nil') {
-          emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
-        } else if (a.tag === 'SymLit') {
-          emit([OP.GLOBAL_GET, ...uleb128(symGlobalIdx(a.name))], `global.get $sym_${internSym(a.name)}`);
-        } else {
-          throw new Error(`Unexpected atom ${a.tag} in eqref-returning i32 worker`);
-        }
-      };
-
-      const emitI32Test = (t: L6_Test) => {
-        if (t.kind === 'EqFast') {
-          emitI32Atom(t.left);
-          emitI32Atom(t.right);
-          emit([OP.I32_EQ], 'i32.eq');
-          return;
-        }
-        if (t.kind === 'PrimTest') {
-          emitI32Atom(t.args[0]);
-          emitI32Atom(t.args[1]);
-          const op =
-            t.prim === '<' ? OP.I32_LT_S :
-            t.prim === '>' ? OP.I32_GT_S :
-            t.prim === '<=' ? OP.I32_LE_S :
-            t.prim === '>=' ? OP.I32_GE_S : OP.I32_EQ;
-          const opName =
-            t.prim === '<' ? 'i32.lt_s' :
-            t.prim === '>' ? 'i32.gt_s' :
-            t.prim === '<=' ? 'i32.le_s' :
-            t.prim === '>=' ? 'i32.ge_s' : 'i32.eq';
-          emit([op], opName);
-          return;
-        }
-        throw new Error(`Unexpected test kind ${t.kind} in i32 worker`);
-      };
-
-      const emitCheckedAddSub = (isAdd: boolean, a: L6_Atom, b: L6_Atom) => {
-        const tmp = getOvTmp();
-        emitI32Atom(a);
-        emitI32Atom(b);
-        emit([isAdd ? OP.I32_ADD : OP.I32_SUB], isAdd ? 'i32.add' : 'i32.sub');
-        emit([OP.LOCAL_TEE, ...uleb128(tmp)], 'local.tee $ov');
-        emit([OP.I32_CONST, 1], 'i32.const 1');
-        emit([OP.I32_SHL], 'i32.shl');
-        emit([OP.I32_CONST, 1], 'i32.const 1');
-        emit([OP.I32_SHR_S], 'i32.shr_s');
-        emit([OP.LOCAL_GET, ...uleb128(tmp)], 'local.get $ov');
-        emit([OP.I32_NE], 'i32.ne');
-        emit([OP.IF, 0x40], 'if');
-        emit([OP.THROW, ...uleb128(TAG_IDX.I31_OVERFLOW)], '  throw $i31_overflow');
-        emit([OP.END], 'end');
-        emit([OP.LOCAL_GET, ...uleb128(tmp)], 'local.get $ov');
-      };
-
-      const retValByte = spec.returnKind === 'i32' ? VAL.I32 : VAL.EQREF;
-      const retWatStr = spec.returnKind === 'i32' ? 'i32' : 'eqref';
-
-      const hasWorkerSelfTail = (a: L6_AExpr): boolean => {
-        if (a.tag === 'Let') return hasWorkerSelfTail(a.body);
-        const c = a.expr;
-        if (c.tag === 'DirectCall') return c.tail && c.fn === fn.name;
-        if (c.tag === 'If') return hasWorkerSelfTail(c.conseq) || hasWorkerSelfTail(c.alt);
-        return false;
-      };
-      const useWorkerSelfLoop = hasWorkerSelfTail(fn.body);
-      let wLoopDepth = 0;
-
-      const emitWorkerC = (c: L6_CExpr, needI32: boolean) => {
-        if (c.tag === 'Atom') {
-          if (needI32) emitI32Atom(c.atom);
-          else emitBoxedAtom(c.atom);
-          return;
-        }
-        if (c.tag === 'PrimCall') {
-          emitCheckedAddSub(c.prim === '+', c.args[0], c.args[1]);
-          return;
-        }
-        if (c.tag === 'TryInline' && c.handlerBody) {
-          tryTableCount++;
-          emit([OP.BLOCK, VAL.I32], 'block $try_done (result i32)');
-          emit([OP.BLOCK, VAL.EQREF], '  block $try_catch (result eqref)');
-          emit(
-            [OP.TRY_TABLE, VAL.I32, 0x01, 0x00, ...uleb128(TAG_IDX.SHEN_ERR), 0x00],
-            '    try_table (result i32) (catch $shen_err $try_catch)'
-          );
-          wLoopDepth += 3;
-          emitWorkerA(c.body, true);
-          wLoopDepth -= 2;
-          emit([OP.END], '    end ;; try_table');
-          emit([OP.BR, 1], '    br $try_done');
-          emit([OP.END], '  end ;; $try_catch');
-          emit([OP.DROP], '  drop ;; unused $Err');
-          emitWorkerA(c.handlerBody, true);
-          wLoopDepth -= 1;
-          emit([OP.END], 'end ;; $try_done');
-          return;
-        }
-        if (c.tag === 'DirectCall') {
-          if (useWorkerSelfLoop && c.tail && c.fn === fn.name) {
-            tailCallInstructions++;
-            const updates: number[] = [];
-            for (let i = 0; i < c.args.length; i++) {
-              const a = c.args[i];
-              if (a.tag === 'VarRef' && localMap.get(a.name) === i) continue;
-              emitI32Atom(a);
-              updates.push(i);
-            }
-            for (let k = updates.length - 1; k >= 0; k--) {
-              const pIdx = updates[k];
-              emit([OP.LOCAL_SET, ...uleb128(pIdx)], `local.set ${sanitizeWatName(fn.params[pIdx])}`);
-            }
-            emit([OP.BR, ...uleb128(wLoopDepth)], 'br $self ;; unboxed i32 self-TCO loop');
             return;
           }
-          for (const a of c.args) emitI32Atom(a);
-          const targetIdx = workerIdx.get(c.fn)!;
-          if (c.tail) {
-            tailCallInstructions++;
-            emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(c.fn + '$i32')}`);
-          } else {
-            emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(c.fn + '$i32')}`);
+          if (c.tag === 'If') {
+            const branchVal = needI32 ? VAL.I32 : retValByte;
+            const branchWat = needI32 ? 'i32' : retWatStr;
+            emitI32Test(c.test);
+            emit([OP.IF, branchVal], `if (result ${branchWat})`);
+            wLoopDepth++;
+            emitWorkerA(c.conseq, needI32);
+            emit([OP.ELSE], 'else');
+            emitWorkerA(c.alt, needI32);
+            wLoopDepth--;
+            emit([OP.END], 'end');
+            return;
           }
-          return;
-        }
-        if (c.tag === 'If') {
-          const branchVal = needI32 ? VAL.I32 : retValByte;
-          const branchWat = needI32 ? 'i32' : retWatStr;
-          emitI32Test(c.test);
-          emit([OP.IF, branchVal], `if (result ${branchWat})`);
-          wLoopDepth++;
-          emitWorkerA(c.conseq, needI32);
-          emit([OP.ELSE], 'else');
-          emitWorkerA(c.alt, needI32);
-          wLoopDepth--;
-          emit([OP.END], 'end');
-          return;
-        }
-        throw new Error(`Unsupported CExpr ${c.tag} in i32 worker`);
-      };
+          throw new Error(`Unsupported CExpr ${c.tag} in i32 worker`);
+        };
 
-      const emitWorkerA = (a: L6_AExpr, forceI32 = false) => {
-        if (a.tag === 'Halt') {
-          emitWorkerC(a.expr, forceI32 || spec.returnKind === 'i32');
+        const emitWorkerA = (a: L6_AExpr, forceI32 = false) => {
+          if (a.tag === 'Halt') {
+            emitWorkerC(a.expr, forceI32 || spec.returnKind === 'i32');
+          } else {
+            emitWorkerC(a.init, true);
+            const lIdx = allocI32(a.name);
+            emit([OP.LOCAL_SET, ...uleb128(lIdx)], `local.set ${sanitizeWatName(a.name)}`);
+            emitWorkerA(a.body, forceI32);
+          }
+        };
+
+        if (useWorkerSelfLoop) {
+          emit([OP.LOOP, retValByte], `loop $self (result ${retWatStr})`);
+          emitWorkerA(fn.body);
+          emit([OP.END], 'end ;; $self');
         } else {
-          emitWorkerC(a.init, true);
-          const lIdx = allocI32(a.name);
-          emit([OP.LOCAL_SET, ...uleb128(lIdx)], `local.set ${sanitizeWatName(a.name)}`);
-          emitWorkerA(a.body, forceI32);
+          emitWorkerA(fn.body);
         }
-      };
+        emit([OP.END], '');
 
-      if (useWorkerSelfLoop) {
-        emit([OP.LOOP, retValByte], `loop $self (result ${retWatStr})`);
-        emitWorkerA(fn.body);
-        emit([OP.END], 'end ;; $self');
-      } else {
-        emitWorkerA(fn.body);
-      }
-      emit([OP.END], '');
+        return {
+          name: `${fn.name}$i32`,
+          watName: sanitizeWatName(`${fn.name}$i32`),
+          kind: 'i32-worker',
+          params,
+          results: [spec.returnKind === 'i32' ? I32 : EQ],
+          watParams,
+          watResults: [`(result ${retWatStr})`],
+          locals,
+          bodyBytes: bytes,
+          watLines: wat.filter((l) => l.length > 0),
+          referencedAsFuncref: false,
+        };
+      });
 
       return {
-        name: `${fn.name}$i32`,
-        watName: sanitizeWatName(`${fn.name}$i32`),
-        kind: 'i32-worker',
-        params,
-        results: [spec.returnKind === 'i32' ? I32 : EQ],
-        watParams,
-        watResults: [`(result ${retWatStr})`],
-        locals,
-        bodyBytes: bytes,
-        watLines: wat.filter((l) => l.length > 0),
-        referencedAsFuncref: false,
+        lang: 'L7: WasmGC-IR',
+        optLevel: prog.optLevel,
+        deepCalls,
+        redefinable,
+        redefinableFnNames,
+        symbols,
+        strings,
+        imports,
+        functions: [...rtFuncs, ...userFuncs, ...workerFuncs, ...auxFuncs],
+        externalFns: { ...prog.externalFns },
+        stats: {
+          structTypes: 10,
+          arrayTypes: 2,
+          tailCallInstructions,
+          closureAllocations,
+          eqFastInstructions,
+          tryTableCount,
+          trapBranchesInlined,
+          i32WorkerCount: workerFuncs.length,
+          consCastsEliminated,
+          unwindPoints,
+          instructionCount: totalInstrs,
+        },
       };
-    });
+    },
+    prettyPrint(ir) {
+      const userOnly = ir.functions.filter((f) => f.kind !== 'runtime' && f.kind !== 'bridge');
+      const header = [
+        `; L7 WasmGC-IR (${ir.optLevel}${ir.deepCalls ? ', deep-calls/$UNWIND' : ''}${ir.redefinable ? ', redefinable' : ''})`,
+        `; Heap types: 10 structs (immutable $Cons + $Unwind/$Frame) + 2 arrays | Tags: $shen_err, $i31_overflow`,
+        `; Tail calls: ${ir.stats.tailCallInstructions} | Fast ref.eq: ${ir.stats.eqFastInstructions} | Native try_table: ${ir.stats.tryTableCount} | Zero-throw trap branches: ${ir.stats.trapBranchesInlined} | Unboxed i32 workers: ${ir.stats.i32WorkerCount} | Cons casts CSE: ${ir.stats.consCastsEliminated} | Unwind points: ${ir.stats.unwindPoints}`,
+        '',
+      ].join('\n');
+      return (
+        header +
+        userOnly
+          .map(
+            (f) =>
+              `(func ${f.watName} ${f.watParams.join(' ')} ${f.watResults.join(' ')}\n` +
+              (f.locals.length
+                ? f.locals.map((l) => `  (local ${sanitizeWatName(l.name)} ${l.watType})`).join('\n') + '\n'
+                : '') +
+              f.watLines.map((l) => `  ${l}`).join('\n') +
+              '\n)'
+          )
+          .join('\n\n')
+      );
+    },
+    measure(ir): PassMetrics {
+      const userOnly = ir.functions.filter((f) => f.kind !== 'runtime' && f.kind !== 'bridge');
+      return {
+        nodeCount: ir.stats.instructionCount,
+        fnCount: userOnly.length,
+        tailCalls: ir.stats.tailCallInstructions,
+        closures: ir.stats.closureAllocations,
+        eqFastOps: ir.stats.eqFastInstructions,
+      };
+    },
+  };
+}
 
-    return {
-      lang: 'L7: WasmGC-IR',
-      optLevel: prog.optLevel,
-      symbols,
-      strings,
-      imports,
-      functions: [...rtFuncs, ...userFuncs, ...workerFuncs],
-      externalFns: { ...prog.externalFns },
-      stats: {
-        structTypes: 8,
-        arrayTypes: 2,
-        tailCallInstructions,
-        closureAllocations,
-        eqFastInstructions,
-        tryTableCount,
-        trapBranchesInlined,
-        i32WorkerCount: workerFuncs.length,
-        consCastsEliminated,
-        instructionCount: totalInstrs,
-      },
-    };
-  },
-  prettyPrint(ir) {
-    const userOnly = ir.functions.filter((f) => f.kind !== 'runtime' && f.kind !== 'bridge');
-    const header = [
-      `; L7 WasmGC-IR (${ir.optLevel})`,
-      `; Heap types: 8 structs (immutable $Cons) + 2 arrays | Tags: $shen_err, $i31_overflow`,
-      `; Tail calls: ${ir.stats.tailCallInstructions} | Fast ref.eq: ${ir.stats.eqFastInstructions} | Native try_table: ${ir.stats.tryTableCount} | Zero-throw trap branches: ${ir.stats.trapBranchesInlined} | Unboxed i32 workers: ${ir.stats.i32WorkerCount} | Cons casts CSE: ${ir.stats.consCastsEliminated}`,
-      '',
-    ].join('\n');
-    return (
-      header +
-      userOnly
-        .map(
-          (f) =>
-            `(func ${f.watName} ${f.watParams.join(' ')} ${f.watResults.join(' ')}\n` +
-            (f.locals.length
-              ? f.locals.map((l) => `  (local ${sanitizeWatName(l.name)} ${l.watType})`).join('\n') + '\n'
-              : '') +
-            f.watLines.map((l) => `  ${l}`).join('\n') +
-            '\n)'
-        )
-        .join('\n\n')
-    );
-  },
-  measure(ir): PassMetrics {
-    const userOnly = ir.functions.filter((f) => f.kind !== 'runtime' && f.kind !== 'bridge');
-    return {
-      nodeCount: ir.stats.instructionCount,
-      fnCount: userOnly.length,
-      tailCalls: ir.stats.tailCallInstructions,
-      closures: ir.stats.closureAllocations,
-      eqFastOps: ir.stats.eqFastInstructions,
-    };
-  },
-};
+export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = makePass7LowerToWasmGC();
 
 // ============================================================================
 // Inline WasmGC Runtime Helpers
 // ============================================================================
 
+interface RuntimeGlobals {
+  G_NIL: number;
+  G_TRUE: number;
+  G_FALSE: number;
+  G_UNWIND: number;
+  G_FUEL: number;
+  G_STACK: number;
+  G_SEG_HEAD: number;
+  G_SEG_TAIL: number;
+  G_PENDING: number;
+  SYM_GLOBAL_BASE: number;
+  dynGlobalBase: number;
+  dynCount: number;
+}
+
 function buildRuntimeFunctions(
   RT: Record<string, number>,
-  G_NIL: number,
-  G_TRUE: number,
-  G_FALSE: number,
+  G: RuntimeGlobals,
   IMP: Record<string, number>,
   symbolCount: number,
   ERR_STR: Record<string, number>
 ): WasmFuncDef[] {
+  const { G_NIL, G_TRUE, G_FALSE, G_UNWIND, G_FUEL, G_STACK, G_SEG_HEAD, G_SEG_TAIL, G_PENDING, SYM_GLOBAL_BASE, dynGlobalBase, dynCount } = G;
   const EQ = [VAL.EQREF];
   const I32 = [VAL.I32];
   const F64 = [VAL.F64];
@@ -2049,7 +2827,7 @@ function buildRuntimeFunctions(
   for (let i = 0; i < symbolCount; i++) {
     symSwitchBytes.push(
       OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(i), OP.I32_EQ,
-      OP.IF, 0x40, OP.GLOBAL_GET, ...uleb128(3 + i), OP.RETURN, OP.END
+      OP.IF, 0x40, OP.GLOBAL_GET, ...uleb128(SYM_GLOBAL_BASE + i), OP.RETURN, OP.END
     );
   }
   symSwitchBytes.push(OP.GLOBAL_GET, ...uleb128(G_NIL));
@@ -2129,12 +2907,256 @@ function buildRuntimeFunctions(
     [';; zero-throw bounds-checked <-address returning ref.null eq on failure']
   );
 
+  // Append a spilled continuation/catch frame to the tail of the current unwind segment ($g_seg_head..$g_seg_tail)
+  const rtPushFrame = mk(
+    '$rt_push_frame',
+    'runtime',
+    undefined,
+    [refNullType(TYPE_IDX.FN1), refNullType(TYPE_IDX.ENV), I32],
+    [],
+    ['(param $fn (ref null $Fn1))', '(param $env (ref null $Env))', '(param $is_catch i32)'],
+    [],
+    [{ type: refNullType(TYPE_IDX.FRAME), watType: '(ref null $Frame)', name: '$f' }],
+    [
+      OP.LOCAL_GET, 0,
+      OP.LOCAL_GET, 1,
+      OP.LOCAL_GET, 2,
+      OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.FRAME),
+      OP.LOCAL_SET, 3,
+      OP.GLOBAL_GET, ...uleb128(G_SEG_HEAD),
+      OP.REF_IS_NULL,
+      OP.IF, 0x40,
+        OP.LOCAL_GET, 3, OP.GLOBAL_SET, ...uleb128(G_SEG_HEAD),
+        OP.LOCAL_GET, 3, OP.GLOBAL_SET, ...uleb128(G_SEG_TAIL),
+      OP.ELSE,
+        OP.GLOBAL_GET, ...uleb128(G_SEG_TAIL),
+        OP.LOCAL_GET, 3,
+        OP.GC_PREFIX, GC.STRUCT_SET, ...uleb128(TYPE_IDX.FRAME), 3,
+        OP.LOCAL_GET, 3, OP.GLOBAL_SET, ...uleb128(G_SEG_TAIL),
+      OP.END,
+    ],
+    [';; appends spilled $Frame to unwind segment tail']
+  );
+
+  // Unified fuel + $UNWIND + exception-catching continuation trampoline driver
+  const rtDrive = mk(
+    '$rt_drive',
+    'runtime',
+    undefined,
+    [EQ, refNullType(TYPE_IDX.FRAME)],
+    [EQ],
+    ['(param $val eqref)', '(param $saved (ref null $Frame))'],
+    ['(result eqref)'],
+    [
+      { type: refNullType(TYPE_IDX.FRAME), watType: '(ref null $Frame)', name: '$f' },
+      { type: EQ, watType: 'eqref', name: '$arg' },
+    ],
+    [
+      OP.BLOCK, VAL.EQREF,
+        OP.LOOP, 0x40,
+          OP.LOCAL_GET, 0,
+          OP.GLOBAL_GET, ...uleb128(G_UNWIND),
+          OP.REF_EQ,
+          OP.IF, 0x40,
+            OP.GLOBAL_GET, ...uleb128(G_SEG_HEAD),
+            OP.REF_IS_NULL,
+            OP.I32_EQZ,
+            OP.IF, 0x40,
+              OP.GLOBAL_GET, ...uleb128(G_SEG_TAIL),
+              OP.GLOBAL_GET, ...uleb128(G_STACK),
+              OP.GC_PREFIX, GC.STRUCT_SET, ...uleb128(TYPE_IDX.FRAME), 3,
+              OP.GLOBAL_GET, ...uleb128(G_SEG_HEAD),
+              OP.GLOBAL_SET, ...uleb128(G_STACK),
+              OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+              OP.GLOBAL_SET, ...uleb128(G_SEG_HEAD),
+              OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+              OP.GLOBAL_SET, ...uleb128(G_SEG_TAIL),
+            OP.END,
+            OP.GLOBAL_GET, ...uleb128(G_PENDING),
+            OP.LOCAL_SET, 2,
+            OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+            OP.GLOBAL_SET, ...uleb128(G_PENDING),
+            OP.GLOBAL_GET, ...uleb128(G_NIL),
+            OP.LOCAL_SET, 3,
+          OP.ELSE,
+            OP.BLOCK, 0x40,
+              OP.LOOP, 0x40,
+                OP.GLOBAL_GET, ...uleb128(G_STACK),
+                OP.LOCAL_TEE, 2,
+                OP.REF_IS_NULL,
+                OP.IF, 0x40,
+                  OP.LOCAL_GET, 1,
+                  OP.GLOBAL_SET, ...uleb128(G_STACK),
+                  OP.LOCAL_GET, 0,
+                  OP.BR, 5,
+                OP.END,
+                OP.LOCAL_GET, 2,
+                OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FRAME), 3,
+                OP.GLOBAL_SET, ...uleb128(G_STACK),
+                OP.LOCAL_GET, 2,
+                OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FRAME), 2,
+                OP.BR_IF, 0,
+                OP.BR, 1,
+              OP.END,
+            OP.END,
+            OP.LOCAL_GET, 0,
+            OP.LOCAL_SET, 3,
+          OP.END,
+          OP.LOOP, 0x40,
+            OP.I32_CONST, ...sleb128(512),
+            OP.GLOBAL_SET, ...uleb128(G_FUEL),
+            OP.BLOCK, VAL.EQREF,
+              OP.TRY_TABLE, VAL.EQREF, 0x01, 0x00, ...uleb128(TAG_IDX.SHEN_ERR), 0x00,
+                OP.LOCAL_GET, 2,
+                OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FRAME), 1,
+                OP.LOCAL_GET, 3,
+                OP.LOCAL_GET, 2,
+                OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FRAME), 0,
+                OP.CALL_REF, ...uleb128(TYPE_IDX.FN1),
+              OP.END,
+              OP.LOCAL_SET, 0,
+              OP.BR, 2,
+            OP.END,
+            OP.LOCAL_SET, 3,
+            OP.BLOCK, 0x40,
+              OP.LOOP, 0x40,
+                OP.GLOBAL_GET, ...uleb128(G_STACK),
+                OP.LOCAL_TEE, 2,
+                OP.REF_IS_NULL,
+                OP.IF, 0x40,
+                  OP.LOCAL_GET, 1,
+                  OP.GLOBAL_SET, ...uleb128(G_STACK),
+                  OP.LOCAL_GET, 3,
+                  OP.THROW, ...uleb128(TAG_IDX.SHEN_ERR),
+                OP.END,
+                OP.LOCAL_GET, 2,
+                OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FRAME), 3,
+                OP.GLOBAL_SET, ...uleb128(G_STACK),
+                OP.LOCAL_GET, 2,
+                OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FRAME), 2,
+                OP.BR_IF, 1,
+                OP.BR, 0,
+              OP.END,
+            OP.END,
+            OP.BR, 0,
+          OP.END,
+        OP.END,
+        OP.UNREACHABLE,
+      OP.END,
+    ],
+    [';; re-entrant continuation & catch-frame trampoline driver']
+  );
+
+  const jsDriveEnter = mk(
+    '$js_drive_enter',
+    'bridge',
+    '$drive_enter',
+    [],
+    [EQ],
+    [],
+    ['(result eqref)'],
+    [{ type: refNullType(TYPE_IDX.FRAME), watType: '(ref null $Frame)', name: '$saved' }],
+    [
+      OP.GLOBAL_GET, ...uleb128(G_STACK),
+      OP.LOCAL_SET, 0,
+      OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.GLOBAL_SET, ...uleb128(G_STACK),
+      OP.I32_CONST, ...sleb128(512),
+      OP.GLOBAL_SET, ...uleb128(G_FUEL),
+      OP.LOCAL_GET, 0,
+    ],
+    [';; saves $g_stack & resets $g_fuel for a re-entrant JS->Wasm call']
+  );
+
+  const jsDriveExit = mk(
+    '$js_drive_exit',
+    'bridge',
+    '$drive_exit',
+    [EQ, EQ],
+    [EQ],
+    ['(param $val eqref)', '(param $saved eqref)'],
+    ['(result eqref)'],
+    [],
+    [
+      OP.LOCAL_GET, 0,
+      OP.LOCAL_GET, 1,
+      OP.GC_PREFIX, GC.REF_CAST_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.RETURN_CALL, ...uleb128(RT.DRIVE),
+    ],
+    [';; drives any unwound continuations to completion and restores $g_stack']
+  );
+
+  const jsDriveAbort = mk(
+    '$js_drive_abort',
+    'bridge',
+    '$drive_abort',
+    [EQ],
+    [],
+    ['(param $saved eqref)'],
+    [],
+    [],
+    [
+      OP.LOCAL_GET, 0,
+      OP.GC_PREFIX, GC.REF_CAST_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.GLOBAL_SET, ...uleb128(G_STACK),
+      OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.GLOBAL_SET, ...uleb128(G_SEG_HEAD),
+      OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.GLOBAL_SET, ...uleb128(G_SEG_TAIL),
+      OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.GLOBAL_SET, ...uleb128(G_PENDING),
+    ],
+    [';; restores $g_stack on synchronous exception']
+  );
+
+  // Balanced binary-search setter for mutable function cells $dyn_0..$dyn_{N-1}
+  const emitDynSetTree = (lo: number, hi: number): number[] => {
+    if (lo > hi) return [];
+    if (lo === hi) {
+      return [
+        OP.LOCAL_GET, 0,
+        OP.I32_CONST, ...sleb128(lo),
+        OP.I32_EQ,
+        OP.IF, 0x40,
+          OP.LOCAL_GET, 1,
+          OP.GLOBAL_SET, ...uleb128(dynGlobalBase + lo),
+        OP.END,
+      ];
+    }
+    const mid = (lo + hi) >> 1;
+    return [
+      OP.LOCAL_GET, 0,
+      OP.I32_CONST, ...sleb128(mid),
+      OP.I32_LE_S,
+      OP.IF, 0x40,
+        ...emitDynSetTree(lo, mid),
+      OP.ELSE,
+        ...emitDynSetTree(mid + 1, hi),
+      OP.END,
+    ];
+  };
+
+  const jsSetDynFn = mk(
+    '$js_set_dyn_fn',
+    'bridge',
+    '$set_dyn_fn',
+    [I32, I32],
+    [],
+    ['(param $slot i32)', '(param $dyn_id i32)'],
+    [],
+    [],
+    dynCount > 0 ? emitDynSetTree(0, dynCount - 1) : [],
+    [';; redirects mutable function cell slot to redefined REPL function id']
+  );
+
   return [
     rtToF64, rtFromF64, rtAdd, rtSub, rtMul, rtDiv, rtCmpI32, rtCmp, rtEq, rtEqBool, rtApply1, rtIsTrue, rtThrowErr,
     rtThrowStrId, rtVecNew, rtVecGet, rtVecSet, rtErrToStr,
     jsGetNil, jsGetBool, jsMakeStr, jsGetStr, jsMakeSym, jsGetSymId, jsMakeFloat, jsGetFloat,
     jsMakeCons, jsConsHd, jsConsTl, jsMakeVec, jsVecLen, jsVecGet, jsVecSet, jsMakeErr, jsGetErr, jsTag, jsStaticSym,
     evalTrampoline, jsMakeEvalClosure, rtVecTryGet,
+    rtPushFrame, rtDrive, jsDriveEnter, jsDriveExit, jsDriveAbort, jsSetDynFn,
   ];
 }
 
@@ -2180,6 +3202,14 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [0x60, 0x02, ...refNullType(TYPE_IDX.ENV), VAL.EQREF, 0x01, VAL.EQREF],
       [0x5f, 0x02, ...refNullType(TYPE_IDX.FN1), 0x00, ...refNullType(TYPE_IDX.ENV), 0x00],
       [0x5f, 0x01, VAL.EXTERNREF, 0x00],
+      [0x5f, 0x00], // TYPE_IDX.UNWIND = 11
+      [
+        0x5f, 0x04,
+        ...refNullType(TYPE_IDX.FN1), 0x00,
+        ...refNullType(TYPE_IDX.ENV), 0x00,
+        VAL.I32, 0x00,
+        ...refNullType(TYPE_IDX.FRAME), 0x01,
+      ], // TYPE_IDX.FRAME = 12
     ];
 
     const funcTypeCache = new Map<string, number>();
@@ -2224,17 +3254,35 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [0x00, ...uleb128(ovTagTypeIdx)],  // tag 1: $i31_overflow ()
     ]);
 
-    // Global Section (id = 6)
+    // Global Section (id = 6): 0..8 fixed globals + symbols + optional mutable function cells
+    const nullFrameGlobal = (): number[] => [
+      ...refNullType(TYPE_IDX.FRAME), 0x01,
+      OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
+      OP.END,
+    ];
     const globalEntries: number[][] = [
       [VAL.REF, ...sleb128(TYPE_IDX.NIL), 0x00, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.NIL), OP.END],
       [VAL.REF, ...sleb128(TYPE_IDX.BOOL), 0x00, OP.I32_CONST, 1, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
       [VAL.REF, ...sleb128(TYPE_IDX.BOOL), 0x00, OP.I32_CONST, 0, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
+      [VAL.REF, ...sleb128(TYPE_IDX.UNWIND), 0x00, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.UNWIND), OP.END],
+      [VAL.I32, 0x01, OP.I32_CONST, ...sleb128(512), OP.END],
+      nullFrameGlobal(), // G_STACK
+      nullFrameGlobal(), // G_SEG_HEAD
+      nullFrameGlobal(), // G_SEG_TAIL
+      nullFrameGlobal(), // G_PENDING
     ];
     for (let i = 0; i < mod.symbols.length; i++) {
       globalEntries.push([
         VAL.REF, ...sleb128(TYPE_IDX.SYM), 0x00,
         OP.I32_CONST, ...sleb128(i),
         OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.SYM),
+        OP.END,
+      ]);
+    }
+    for (let i = 0; i < mod.redefinableFnNames.length; i++) {
+      globalEntries.push([
+        VAL.I32, 0x01,
+        OP.I32_CONST, ...sleb128(-1),
         OP.END,
       ]);
     }
@@ -2312,6 +3360,9 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
     return {
       lang: 'L8: WasmGC Binary',
       optLevel: mod.optLevel,
+      deepCalls: mod.deepCalls,
+      redefinable: mod.redefinable,
+      redefinableFnNames: mod.redefinableFnNames,
       binary,
       wat,
       valid,
@@ -2331,6 +3382,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
         trapBranchesInlined: mod.stats.trapBranchesInlined,
         i32Workers: mod.stats.i32WorkerCount,
         consCastsEliminated: mod.stats.consCastsEliminated,
+        unwindPoints: mod.stats.unwindPoints,
       },
     };
   },
@@ -2350,7 +3402,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
 
 function renderWAT(mod: L7_WasmGCModule): string {
   const lines: string[] = [
-    `(module ;; optLevel=${mod.optLevel}`,
+    `(module ;; optLevel=${mod.optLevel}${mod.deepCalls ? ' deepCalls=true' : ''}${mod.redefinable ? ' redefinable=true' : ''}`,
     '  ;; ── WasmGC Recursive Type Group (Zero linear memory, GC-managed Shen heap) ──',
     '  (rec',
     '    (type $Nil     (struct))',
@@ -2364,6 +3416,8 @@ function renderWAT(mod: L7_WasmGCModule): string {
     '    (type $Fn1     (func (param (ref null $Env) eqref) (result eqref)))',
     '    (type $Closure (struct (field (ref null $Fn1)) (field (ref null $Env))))',
     '    (type $Err     (struct (field externref)))',
+    '    (type $Unwind  (struct))',
+    '    (type $Frame   (struct (field (ref null $Fn1)) (field (ref null $Env)) (field i32) (field (mut (ref null $Frame)))))',
     '  )',
     '',
     '  ;; ── Native Wasm 3.0 Exception Tags ──',
@@ -2380,12 +3434,21 @@ function renderWAT(mod: L7_WasmGCModule): string {
   }
 
   lines.push('');
-  lines.push('  ;; ── Canonical Singletons & Interned Symbols ──');
-  lines.push('  (global $g_nil   (ref $Nil)  (struct.new $Nil))');
-  lines.push('  (global $g_true  (ref $Bool) (struct.new $Bool (i32.const 1)))');
-  lines.push('  (global $g_false (ref $Bool) (struct.new $Bool (i32.const 0)))');
+  lines.push('  ;; ── Canonical Singletons, Fuel/Unwind State & Interned Symbols ──');
+  lines.push('  (global $g_nil      (ref $Nil)               (struct.new $Nil))');
+  lines.push('  (global $g_true     (ref $Bool)              (struct.new $Bool (i32.const 1)))');
+  lines.push('  (global $g_false    (ref $Bool)              (struct.new $Bool (i32.const 0)))');
+  lines.push('  (global $g_unwind   (ref $Unwind)            (struct.new $Unwind))');
+  lines.push('  (global $g_fuel     (mut i32)                (i32.const 512))');
+  lines.push('  (global $g_stack    (mut (ref null $Frame))  (ref.null $Frame))');
+  lines.push('  (global $g_seg_head (mut (ref null $Frame))  (ref.null $Frame))');
+  lines.push('  (global $g_seg_tail (mut (ref null $Frame))  (ref.null $Frame))');
+  lines.push('  (global $g_pending  (mut (ref null $Frame))  (ref.null $Frame))');
   mod.symbols.forEach((sym, i) => {
     lines.push(`  (global $sym_${i} (ref $Sym) (struct.new $Sym (i32.const ${i}))) ;; '${sym}`);
+  });
+  mod.redefinableFnNames.forEach((name, i) => {
+    lines.push(`  (global $dyn_${i} (mut i32) (i32.const -1)) ;; mutable cell: ${name}`);
   });
 
   const declFuncs = mod.functions.filter((f) => f.referencedAsFuncref);
