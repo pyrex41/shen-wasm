@@ -39,6 +39,7 @@ interface BridgeExports {
   $get_err: (v: WasmVal) => string;
   $tag: (v: WasmVal) => number;
   $static_sym: (idx: number) => WasmVal;
+  $make_eval_closure: (id: number) => WasmVal;
   [key: string]: unknown;
 }
 
@@ -210,19 +211,16 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
     return formatValue(v);
   }
 
-  const EVAL_CLOSURE_SYM = Symbol('EvalKlClosure');
-  interface EvalKlClosure {
-    [EVAL_CLOSURE_SYM]: true;
-    call: (arg: WasmVal) => WasmVal;
-  }
+  const evalClosures: Array<(arg: WasmVal) => WasmVal> = [];
   const dynamicFns = new Map<string, { params: string[]; body: WasmVal }>();
 
-  function isEvalClosure(v: unknown): v is EvalKlClosure {
-    return Boolean(v && typeof v === 'object' && EVAL_CLOSURE_SYM in (v as object));
+  function makeEvalClosure(fn: (arg: WasmVal) => WasmVal): WasmVal {
+    const id = evalClosures.length;
+    evalClosures.push(fn);
+    return exp.$make_eval_closure(id);
   }
 
   function applyCallable(callee: WasmVal, arg: WasmVal): WasmVal {
-    if (isEvalClosure(callee)) return callee.call(arg);
     return exp.apply1(callee, arg);
   }
 
@@ -273,7 +271,6 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
   }
 
   function evalKlValue(node: WasmVal, lexEnv: Map<string, WasmVal>): WasmVal {
-    if (isEvalClosure(node)) return node;
     const tag = exp.$tag(node);
     if (tag === 0 || tag === 1 || tag === 2 || tag === 3 || tag === 4 || tag === 6 || tag === 8 || tag === 9 || tag === 10) {
       return node;
@@ -299,24 +296,16 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           const param = getSymName(list[1]);
           const bodyExpr = list[2];
           const capturedEnv = new Map(lexEnv);
-          const closure: EvalKlClosure = {
-            [EVAL_CLOSURE_SYM]: true,
-            call: (arg: WasmVal) => {
-              const next = new Map(capturedEnv);
-              next.set(param, arg);
-              return evalKlValue(bodyExpr, next);
-            },
-          };
-          return closure;
+          return makeEvalClosure((arg: WasmVal) => {
+            const next = new Map(capturedEnv);
+            next.set(param, arg);
+            return evalKlValue(bodyExpr, next);
+          });
         }
         if (op === 'freeze') {
           const bodyExpr = list[1];
           const capturedEnv = new Map(lexEnv);
-          const thunk: EvalKlClosure = {
-            [EVAL_CLOSURE_SYM]: true,
-            call: () => evalKlValue(bodyExpr, new Map(capturedEnv)),
-          };
-          return thunk;
+          return makeEvalClosure(() => evalKlValue(bodyExpr, new Map(capturedEnv)));
         }
         if (op === 'if') {
           const cond = evalKlValue(list[1], lexEnv);
@@ -368,11 +357,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (dynFn) {
           const invokeDyn = (args: WasmVal[]): WasmVal => {
             if (args.length < dynFn.params.length) {
-              const closure: EvalKlClosure = {
-                [EVAL_CLOSURE_SYM]: true,
-                call: (nextArg: WasmVal) => invokeDyn([...args, nextArg]),
-              };
-              return closure;
+              return makeEvalClosure((nextArg: WasmVal) => invokeDyn([...args, nextArg]));
             }
             const nextEnv = new Map<string, WasmVal>();
             for (let i = 0; i < dynFn.params.length; i++) nextEnv.set(dynFn.params[i], args[i]);
@@ -385,10 +370,22 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           return invokeDyn(evalArgs);
         }
 
-        // Compiled module defuns take precedence over standalone primitives
+        // Compiled module defuns take precedence over standalone primitives (with currying & over-application)
         const compiledFn = exp[`fn:${op}`];
         if (typeof compiledFn === 'function') {
-          return (compiledFn as (...args: WasmVal[]) => WasmVal)(...evalArgs);
+          const fn = compiledFn as (...args: WasmVal[]) => WasmVal;
+          const arity = fn.length;
+          const invokeCompiled = (args: WasmVal[]): WasmVal => {
+            if (args.length < arity) {
+              return makeEvalClosure((nextArg: WasmVal) => invokeCompiled([...args, nextArg]));
+            }
+            let res = fn(...args.slice(0, arity));
+            for (let i = arity; i < args.length; i++) {
+              res = applyCallable(res, args[i]);
+            }
+            return res;
+          };
+          return invokeCompiled(evalArgs);
         }
 
         if (lexEnv.has(op)) {
@@ -466,7 +463,8 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         if (op === 'str') return exp.$make_str(atomToStr(evalArgs[0]));
         if (op === 'string->n') {
           const s = requireStr(evalArgs[0], 'string->n');
-          return exp.$make_float(s.length > 0 ? s.charCodeAt(0) : 0);
+          if (s.length === 0) raiseShenError('string->n: empty string');
+          return exp.$make_float(s.charCodeAt(0));
         }
         if (op === 'n->string') {
           return exp.$make_str(String.fromCharCode(Math.trunc(requireNum(evalArgs[0], 'n->string'))));
@@ -522,28 +520,29 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
         }
         return constStrCache[idx];
       },
-      str_cn: (a: WasmVal, b: WasmVal) => exp.$make_str(exp.$get_str(a) + exp.$get_str(b)),
+      str_cn: (a: WasmVal, b: WasmVal) => exp.$make_str(requireStr(a, 'cn') + requireStr(b, 'cn')),
       str_pos: (s: WasmVal, idx: WasmVal) => {
-        const str = exp.$get_str(s);
-        const i = Math.trunc(exp.$get_float(idx));
+        const str = requireStr(s, 'pos');
+        const i = Math.trunc(requireNum(idx, 'pos'));
         if (i < 0 || i >= str.length) {
           raiseShenError(`pos: index ${i} out of bounds for string of length ${str.length}`);
         }
         return exp.$make_str(str[i]);
       },
       str_tlstr: (s: WasmVal) => {
-        const str = exp.$get_str(s);
+        const str = requireStr(s, 'tlstr');
         if (str.length === 0) raiseShenError('tlstr: empty string');
         return exp.$make_str(str.slice(1));
       },
       val_to_str: (v: WasmVal) => exp.$make_str(atomToStr(v)),
       str_to_n: (s: WasmVal) => {
-        const str = exp.$get_str(s);
-        return exp.$make_float(str.length > 0 ? str.charCodeAt(0) : 0);
+        const str = requireStr(s, 'string->n');
+        if (str.length === 0) raiseShenError('string->n: empty string');
+        return exp.$make_float(str.charCodeAt(0));
       },
-      n_to_str: (n: WasmVal) => exp.$make_str(String.fromCharCode(Math.trunc(exp.$get_float(n)))),
+      n_to_str: (n: WasmVal) => exp.$make_str(String.fromCharCode(Math.trunc(requireNum(n, 'n->string')))),
       str_eq: (a: string, b: string) => (a === b ? 1 : 0),
-      intern: (s: WasmVal) => internSymbol(exp.$get_str(s)),
+      intern: (s: WasmVal) => internSymbol(requireStr(s, 'intern')),
       global_set: (sym: WasmVal, val: WasmVal) => {
         const name = getSymName(sym);
         globals.set(name, val);
@@ -579,6 +578,49 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           return a;
         }
         return exp.$get_nil();
+      },
+      eval_apply: (id: number, arg: WasmVal) => {
+        const fn = evalClosures[id];
+        if (!fn) raiseShenError('invalid eval-kl closure');
+        return fn(arg);
+      },
+      global_try_get: (sym: WasmVal) => {
+        const tag = exp.$tag(sym);
+        let name: string | null = null;
+        if (tag === 5) name = symNameById[exp.$get_sym_id(sym)] ?? null;
+        else if (tag === 6) name = exp.$get_str(sym);
+        if (name === null || !globals.has(name)) return null;
+        return globals.get(name);
+      },
+      str_try_pos: (s: WasmVal, idx: WasmVal) => {
+        if (exp.$tag(s) !== 6) return null;
+        const ti = exp.$tag(idx);
+        if (ti !== 3 && ti !== 4) return null;
+        const str = exp.$get_str(s);
+        const i = Math.trunc(exp.$get_float(idx));
+        if (i < 0 || i >= str.length) return null;
+        return exp.$make_str(str[i]);
+      },
+      str_try_tlstr: (s: WasmVal) => {
+        if (exp.$tag(s) !== 6) return null;
+        const str = exp.$get_str(s);
+        if (str.length === 0) return null;
+        return exp.$make_str(str.slice(1));
+      },
+      str_try_to_n: (s: WasmVal) => {
+        if (exp.$tag(s) !== 6) return null;
+        const str = exp.$get_str(s);
+        if (str.length === 0) return null;
+        return exp.$make_float(str.charCodeAt(0));
+      },
+      str_try_byte_at: (s: WasmVal, idx: WasmVal) => {
+        if (exp.$tag(s) !== 6) return null;
+        const ti = exp.$tag(idx);
+        if (ti !== 3 && ti !== 4) return null;
+        const str = exp.$get_str(s);
+        const i = Math.trunc(exp.$get_float(idx));
+        if (i < 0 || i >= str.length) return null;
+        return exp.$make_float(str.charCodeAt(i));
       },
     },
     ...(Object.keys(kernelStubs).length > 0 ? { kernel: kernelStubs } : {}),

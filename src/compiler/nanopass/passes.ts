@@ -1400,7 +1400,7 @@ function usesVarInTest(t: L6_Test, name: string): boolean {
   return t.args.some(inAtom);
 }
 
-function usesVarInAExpr(a: L6_AExpr, name: string): boolean {
+export function usesVarInAExpr(a: L6_AExpr, name: string): boolean {
   const inAtom = (at: L6_Atom) => at.tag === 'VarRef' && at.name === name;
   const inC = (c: L6_CExpr): boolean => {
     switch (c.tag) {
@@ -1682,36 +1682,7 @@ export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Pro
         }
       }
 
-      function spliceLetContinuation(chosen: L6_AExpr, bindName: string, cont: L6_AExpr): L6_AExpr {
-        if (chosen.tag === 'Halt') {
-          return { tag: 'Let', name: bindName, init: chosen.expr, body: cont };
-        }
-        return {
-          tag: 'Let',
-          name: chosen.name,
-          init: chosen.init,
-          body: spliceLetContinuation(chosen.body, bindName, cont),
-        };
-      }
-
-      function optA(a: L5_AExpr): L6_AExpr {
-        if (a.tag === 'Halt') {
-          // Fold constant-boolean (if true/false conseq alt) regardless of whether chosen branch is Halt or Let
-          if (a.expr.tag === 'If' && a.expr.test.tag === 'Bool') {
-            constFolded++;
-            return optA(a.expr.test.value ? a.expr.conseq : a.expr.alt);
-          }
-          return { tag: 'Halt', expr: optC(a.expr) };
-        }
-        if (a.init.tag === 'If' && a.init.test.tag === 'Bool') {
-          constFolded++;
-          const chosen = optA(a.init.test.value ? a.init.conseq : a.init.alt);
-          const rest = optA(a.body);
-          return spliceLetContinuation(chosen, a.name, rest);
-        }
-        const init = optC(a.init);
-        const body = optA(a.body);
-
+      function optimizeLet(name: string, init: L6_CExpr, body: L6_AExpr): L6_AExpr {
         // O2 Optimization: Fuse unboxed boolean test directly into If!
         // Pattern: (let t <EqFast | BoolPrimCall> (Halt (If (Atom t) conseq alt)))
         //   where t is NOT used inside conseq or alt!
@@ -1721,9 +1692,9 @@ export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Pro
           body.expr.tag === 'If' &&
           body.expr.test.kind === 'Atom' &&
           body.expr.test.atom.tag === 'VarRef' &&
-          body.expr.test.atom.name === a.name &&
-          !usesVarInAExpr(body.expr.conseq, a.name) &&
-          !usesVarInAExpr(body.expr.alt, a.name)
+          body.expr.test.atom.name === name &&
+          !usesVarInAExpr(body.expr.conseq, name) &&
+          !usesVarInAExpr(body.expr.alt, name)
         ) {
           if (init.tag === 'EqFast') {
             branchesFused++;
@@ -1752,11 +1723,50 @@ export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Pro
         }
 
         // Dead pure let elimination
-        if (isPureCExpr(init) && !usesVarInAExpr(body, a.name)) {
+        if (isPureCExpr(init) && !usesVarInAExpr(body, name)) {
           deadLetsEliminated++;
           return body;
         }
-        return { tag: 'Let', name: a.name, init, body };
+        return { tag: 'Let', name, init, body };
+      }
+
+      function wouldCapture(chosen: L6_AExpr, cont: L6_AExpr): boolean {
+        let cur = chosen;
+        while (cur.tag === 'Let') {
+          if (usesVarInAExpr(cont, cur.name)) return true;
+          cur = cur.body;
+        }
+        return false;
+      }
+
+      function spliceLetContinuation(chosen: L6_AExpr, bindName: string, cont: L6_AExpr): L6_AExpr {
+        if (chosen.tag === 'Halt') {
+          return optimizeLet(bindName, chosen.expr, cont);
+        }
+        const splicedBody = spliceLetContinuation(chosen.body, bindName, cont);
+        return optimizeLet(chosen.name, chosen.init, splicedBody);
+      }
+
+      function optA(a: L5_AExpr): L6_AExpr {
+        if (a.tag === 'Halt') {
+          // Fold constant-boolean (if true/false conseq alt) regardless of whether chosen branch is Halt or Let
+          if (a.expr.tag === 'If' && a.expr.test.tag === 'Bool') {
+            constFolded++;
+            return optA(a.expr.test.value ? a.expr.conseq : a.expr.alt);
+          }
+          return { tag: 'Halt', expr: optC(a.expr) };
+        }
+        if (a.init.tag === 'If' && a.init.test.tag === 'Bool') {
+          const chosen = optA(a.init.test.value ? a.init.conseq : a.init.alt);
+          const rest = optA(a.body);
+          if (!wouldCapture(chosen, rest)) {
+            constFolded++;
+            return spliceLetContinuation(chosen, a.name, rest);
+          }
+        }
+        const init = optC(a.init);
+        const body = optA(a.body);
+        return optimizeLet(a.name, init, body);
       }
 
       const functions: L6_Function[] = prog.functions.map((f) => ({

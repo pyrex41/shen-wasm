@@ -23,6 +23,7 @@ import type {
   L6_Test,
 } from '../nanopass/ast';
 import type { LanguageSpec, Nanopass, PassMetrics } from '../nanopass/framework';
+import { usesVarInAExpr } from '../nanopass/passes';
 import {
   encodeF64,
   encodeName,
@@ -96,6 +97,7 @@ export interface L7_WasmGCModule {
     closureAllocations: number;
     eqFastInstructions: number;
     tryTableCount: number;
+    trapBranchesInlined: number;
     i32WorkerCount: number;
     consCastsEliminated: number;
     instructionCount: number;
@@ -121,6 +123,7 @@ export interface L8_WasmGCArtifact {
     closures: number;
     eqFastOps: number;
     tryTables: number;
+    trapBranchesInlined: number;
     i32Workers: number;
     consCastsEliminated: number;
   };
@@ -250,13 +253,20 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
       { module: 'host', name: 'eval_kl', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
       { module: 'host', name: 'get_time', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
       { module: 'host', name: 'io_op', sigKey: 'i32,eq,eq->eq', params: [I32, EQ, EQ], results: [EQ], watParams: ['i32', 'eqref', 'eqref'], watResults: ['eqref'] },
+      { module: 'host', name: 'eval_apply', sigKey: 'i32,eq->eq', params: [I32, EQ], results: [EQ], watParams: ['i32', 'eqref'], watResults: ['eqref'] },
+      { module: 'host', name: 'global_try_get', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+      { module: 'host', name: 'str_try_pos', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+      { module: 'host', name: 'str_try_tlstr', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+      { module: 'host', name: 'str_try_to_n', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
+      { module: 'host', name: 'str_try_byte_at', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
     ];
 
     const IMP = {
       CONST_STR: 0, STR_CN: 1, STR_POS: 2, STR_TLSTR: 3, VAL_TO_STR: 4,
       STR_TO_N: 5, N_TO_STR: 6, STR_EQ: 7, INTERN: 8, GLOBAL_SET: 9,
       GLOBAL_GET: 10, SIMPLE_ERROR: 11, TRAP_CALL: 12, EVAL_KL: 13,
-      GET_TIME: 14, IO_OP: 15,
+      GET_TIME: 14, IO_OP: 15, EVAL_APPLY: 16,
+      GLOBAL_TRY_GET: 17, STR_TRY_POS: 18, STR_TRY_TLSTR: 19, STR_TRY_TO_N: 20, STR_TRY_BYTE_AT: 21,
     };
 
     const extFnIdx = new Map<string, number>();
@@ -325,9 +335,12 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
       JS_GET_ERR: importCount + 34,
       JS_TAG: importCount + 35,
       JS_STATIC_SYM: importCount + 36,
+      EVAL_TRAMPOLINE: importCount + 37,
+      JS_MAKE_EVAL_CLOSURE: importCount + 38,
+      VEC_TRY_GET: importCount + 39,
     };
 
-    const RT_COUNT = 37;
+    const RT_COUNT = 40;
     const userFnBase = importCount + RT_COUNT;
     const userFnIdx = new Map<string, number>();
     prog.functions.forEach((f, i) => {
@@ -348,6 +361,7 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
     let closureAllocations = 0;
     let eqFastInstructions = 0;
     let tryTableCount = 0;
+    let trapBranchesInlined = 0;
     let consCastsEliminated = 0;
     let totalInstrs = 0;
 
@@ -970,6 +984,118 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
             emit([OP.CALL, ...uleb128(IMP.TRAP_CALL)], 'call $host.trap_call');
             break;
           case 'TryInline': {
+            // O2 Control-Flow Shortcut: when the handler ignores the error object and the body
+            // is a single fallible primitive (or shen.string->byte's (string->n (pos S I))),
+            // branch locally on type/bounds/null instead of emitting try_table + throw $shen_err!
+            if (isO2 && c.errVar !== null && c.handlerBody && !usesVarInAExpr(c.handlerBody, c.errVar)) {
+              const handlerBody = c.handlerBody;
+              const emitNullBranch = (emitTryCall: () => void, label: string) => {
+                const rawName = `$trap_v_${locals.length}`;
+                const tvLoc = allocLocal(rawName);
+                const tvName = sanitizeWatName(rawName);
+                emitTryCall();
+                emit([OP.LOCAL_TEE, ...uleb128(tvLoc)], `local.tee ${tvName}`);
+                emit([OP.REF_IS_NULL], `ref.is_null ;; zero-throw trap-error (${label})`);
+                emit([OP.IF, VAL.EQREF], 'if (result eqref)');
+                loopDepth++;
+                consCacheStack.push(new Map());
+                emitAExpr(handlerBody);
+                consCacheStack.pop();
+                emit([OP.ELSE], 'else');
+                emit([OP.LOCAL_GET, ...uleb128(tvLoc)], `  local.get ${tvName}`);
+                loopDepth--;
+                emit([OP.END], 'end');
+                trapBranchesInlined++;
+              };
+
+              if (c.body.tag === 'Halt' && c.body.expr.tag === 'PrimCall') {
+                const { prim, args } = c.body.expr;
+                if ((prim === 'hd' || prim === 'tl') && args.length === 1) {
+                  const rawName = `$trap_v_${locals.length}`;
+                  const tvLoc = allocLocal(rawName);
+                  const tvName = sanitizeWatName(rawName);
+                  emitAtom(args[0]);
+                  emit([OP.LOCAL_TEE, ...uleb128(tvLoc)], `local.tee ${tvName}`);
+                  emit(
+                    [OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)],
+                    `ref.test (ref $Cons) ;; zero-throw trap-error (${prim})`
+                  );
+                  emit([OP.IF, VAL.EQREF], 'if (result eqref)');
+                  emit([OP.LOCAL_GET, ...uleb128(tvLoc)], `  local.get ${tvName}`);
+                  emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], '  ref.cast (ref $Cons)');
+                  emit(
+                    [OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), prim === 'hd' ? 0 : 1],
+                    `  struct.get $Cons ${prim === 'hd' ? 0 : 1}`
+                  );
+                  emit([OP.ELSE], 'else');
+                  loopDepth++;
+                  consCacheStack.push(new Map());
+                  emitAExpr(handlerBody);
+                  consCacheStack.pop();
+                  loopDepth--;
+                  emit([OP.END], 'end');
+                  trapBranchesInlined++;
+                  break;
+                }
+                if (prim === '<-address' && args.length === 2) {
+                  emitNullBranch(() => {
+                    emitAtom(args[0]);
+                    emitAtom(args[1]);
+                    emit([OP.CALL, ...uleb128(RT.VEC_TRY_GET)], 'call $rt_vec_try_get');
+                  }, '<-address');
+                  break;
+                }
+                if (prim === 'value' && args.length === 1) {
+                  emitNullBranch(() => {
+                    emitAtom(args[0]);
+                    emit([OP.CALL, ...uleb128(IMP.GLOBAL_TRY_GET)], 'call $host.global_try_get');
+                  }, 'value');
+                  break;
+                }
+                if (prim === 'pos' && args.length === 2) {
+                  emitNullBranch(() => {
+                    emitAtom(args[0]);
+                    emitAtom(args[1]);
+                    emit([OP.CALL, ...uleb128(IMP.STR_TRY_POS)], 'call $host.str_try_pos');
+                  }, 'pos');
+                  break;
+                }
+                if (prim === 'tlstr' && args.length === 1) {
+                  emitNullBranch(() => {
+                    emitAtom(args[0]);
+                    emit([OP.CALL, ...uleb128(IMP.STR_TRY_TLSTR)], 'call $host.str_try_tlstr');
+                  }, 'tlstr');
+                  break;
+                }
+                if (prim === 'string->n' && args.length === 1) {
+                  emitNullBranch(() => {
+                    emitAtom(args[0]);
+                    emit([OP.CALL, ...uleb128(IMP.STR_TRY_TO_N)], 'call $host.str_try_to_n');
+                  }, 'string->n');
+                  break;
+                }
+              } else if (
+                c.body.tag === 'Let' &&
+                c.body.init.tag === 'PrimCall' &&
+                c.body.init.prim === 'pos' &&
+                c.body.init.args.length === 2 &&
+                c.body.body.tag === 'Halt' &&
+                c.body.body.expr.tag === 'PrimCall' &&
+                c.body.body.expr.prim === 'string->n' &&
+                c.body.body.expr.args.length === 1 &&
+                c.body.body.expr.args[0].tag === 'VarRef' &&
+                c.body.body.expr.args[0].name === c.body.name
+              ) {
+                const posArgs = c.body.init.args;
+                emitNullBranch(() => {
+                  emitAtom(posArgs[0]);
+                  emitAtom(posArgs[1]);
+                  emit([OP.CALL, ...uleb128(IMP.STR_TRY_BYTE_AT)], 'call $host.str_try_byte_at');
+                }, 'string->n+pos');
+                break;
+              }
+            }
+
             tryTableCount++;
             emit([OP.BLOCK, VAL.EQREF], 'block $try_done (result eqref)');
             emit([OP.BLOCK, VAL.EQREF], '  block $try_catch (result eqref)');
@@ -1365,6 +1491,7 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
         closureAllocations,
         eqFastInstructions,
         tryTableCount,
+        trapBranchesInlined,
         i32WorkerCount: workerFuncs.length,
         consCastsEliminated,
         instructionCount: totalInstrs,
@@ -1375,8 +1502,8 @@ export const pass7LowerToWasmGC: Nanopass<L6_Program, L7_WasmGCModule> = {
     const userOnly = ir.functions.filter((f) => f.kind !== 'runtime' && f.kind !== 'bridge');
     const header = [
       `; L7 WasmGC-IR (${ir.optLevel})`,
-      `; Heap types: 8 structs + 2 arrays | Tags: $shen_err, $i31_overflow`,
-      `; Tail calls: ${ir.stats.tailCallInstructions} | Fast ref.eq: ${ir.stats.eqFastInstructions} | Native try_table: ${ir.stats.tryTableCount} | Unboxed i32 workers: ${ir.stats.i32WorkerCount} | Cons casts CSE: ${ir.stats.consCastsEliminated}`,
+      `; Heap types: 8 structs (immutable $Cons) + 2 arrays | Tags: $shen_err, $i31_overflow`,
+      `; Tail calls: ${ir.stats.tailCallInstructions} | Fast ref.eq: ${ir.stats.eqFastInstructions} | Native try_table: ${ir.stats.tryTableCount} | Zero-throw trap branches: ${ir.stats.trapBranchesInlined} | Unboxed i32 workers: ${ir.stats.i32WorkerCount} | Cons casts CSE: ${ir.stats.consCastsEliminated}`,
       '',
     ].join('\n');
     return (
@@ -1930,11 +2057,84 @@ function buildRuntimeFunctions(
   const jsStaticSym = mk('$js_static_sym', 'bridge', '$static_sym', [I32], [EQ], ['(param $idx i32)'], ['(result eqref)'], [],
     symSwitchBytes, [`;; returns canonical static $Sym global`]);
 
+  // Native WasmGC $Closure trampoline for eval-kl lambdas/thunks/partial applications:
+  // stores closure table id in $Env[0] as i31ref and dispatches to host.eval_apply(id, arg)
+  const evalTrampoline: WasmFuncDef = {
+    ...mk(
+      '$eval_closure_trampoline',
+      'bridge',
+      undefined,
+      [refNullType(TYPE_IDX.ENV), EQ],
+      [EQ],
+      ['(param $env (ref null $Env))', '(param $arg eqref)'],
+      ['(result eqref)'],
+      [],
+      [
+        OP.LOCAL_GET, 0,
+        OP.I32_CONST, 0,
+        OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV),
+        OP.GC_PREFIX, GC.REF_CAST, HEAP.I31,
+        OP.GC_PREFIX, GC.I31_GET_S,
+        OP.LOCAL_GET, 1,
+        OP.CALL, ...uleb128(IMP.EVAL_APPLY),
+      ],
+      [';; invokes JS eval-kl closure by id stored in $Env[0]']
+    ),
+    referencedAsFuncref: true,
+  };
+
+  const jsMakeEvalClosure = mk(
+    '$js_make_eval_closure',
+    'bridge',
+    '$make_eval_closure',
+    [I32],
+    [EQ],
+    ['(param $id i32)'],
+    ['(result eqref)'],
+    [],
+    [
+      OP.REF_FUNC, ...uleb128(RT.EVAL_TRAMPOLINE),
+      OP.LOCAL_GET, 0,
+      OP.GC_PREFIX, GC.REF_I31,
+      OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(1),
+      OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CLOSURE),
+    ],
+    [';; wraps eval-kl closure id into a native WasmGC $Closure']
+  );
+
+  // Zero-throw vector lookup returning ref.null eq on invalid vector/index/bounds
+  const rtVecTryGet = mk(
+    '$rt_vec_try_get', 'runtime', undefined, [EQ, EQ], [EQ], ['(param $v eqref)', '(param $i eqref)'], ['(result eqref)'],
+    [
+      { type: refNullType(TYPE_IDX.VEC), watType: '(ref null $Vec)', name: '$vec' },
+      { type: I32, watType: 'i32', name: '$idx' },
+    ],
+    [
+      OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.VEC),
+      OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_TEST, HEAP.I31,
+      OP.I32_AND,
+      OP.IF, VAL.EQREF,
+        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.VEC), OP.LOCAL_SET, 2,
+        OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_CAST, HEAP.I31, OP.GC_PREFIX, GC.I31_GET_S, OP.LOCAL_TEE, 3,
+        OP.LOCAL_GET, 2, OP.GC_PREFIX, GC.ARRAY_LEN, OP.I32_LT_U,
+        OP.IF, VAL.EQREF,
+          OP.LOCAL_GET, 2, OP.LOCAL_GET, 3, OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC),
+        OP.ELSE,
+          OP.REF_NULL, HEAP.EQ,
+        OP.END,
+      OP.ELSE,
+        OP.REF_NULL, HEAP.EQ,
+      OP.END,
+    ],
+    [';; zero-throw bounds-checked <-address returning ref.null eq on failure']
+  );
+
   return [
     rtToF64, rtFromF64, rtAdd, rtSub, rtMul, rtDiv, rtCmpI32, rtCmp, rtEq, rtEqBool, rtApply1, rtIsTrue, rtThrowErr,
     rtThrowStrId, rtVecNew, rtVecGet, rtVecSet, rtErrToStr,
     jsGetNil, jsGetBool, jsMakeStr, jsGetStr, jsMakeSym, jsGetSymId, jsMakeFloat, jsGetFloat,
     jsMakeCons, jsConsHd, jsConsTl, jsMakeVec, jsVecLen, jsVecGet, jsVecSet, jsMakeErr, jsGetErr, jsTag, jsStaticSym,
+    evalTrampoline, jsMakeEvalClosure, rtVecTryGet,
   ];
 }
 
@@ -1974,7 +2174,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [0x5f, 0x01, VAL.F64, 0x00],
       [0x5f, 0x01, VAL.I32, 0x00],
       [0x5f, 0x01, VAL.EXTERNREF, 0x00],
-      [0x5f, 0x02, VAL.EQREF, 0x01, VAL.EQREF, 0x01],
+      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, 0x00],
       [0x5e, VAL.EQREF, 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x60, 0x02, ...refNullType(TYPE_IDX.ENV), VAL.EQREF, 0x01, VAL.EQREF],
@@ -2128,6 +2328,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
         closures: mod.stats.closureAllocations,
         eqFastOps: mod.stats.eqFastInstructions,
         tryTables: mod.stats.tryTableCount,
+        trapBranchesInlined: mod.stats.trapBranchesInlined,
         i32Workers: mod.stats.i32WorkerCount,
         consCastsEliminated: mod.stats.consCastsEliminated,
       },
@@ -2157,7 +2358,7 @@ function renderWAT(mod: L7_WasmGCModule): string {
     '    (type $Float   (struct (field f64)))',
     '    (type $Sym     (struct (field i32)))',
     '    (type $Str     (struct (field externref)))',
-    '    (type $Cons    (struct (field (mut eqref)) (field (mut eqref))))',
+    '    (type $Cons    (struct (field eqref) (field eqref)))',
     '    (type $Vec     (array (mut eqref)))',
     '    (type $Env     (array (mut eqref)))',
     '    (type $Fn1     (func (param (ref null $Env) eqref) (result eqref)))',
@@ -2211,7 +2412,9 @@ function renderWAT(mod: L7_WasmGCModule): string {
     lines.push('');
   }
 
-  lines.push('  ;; (+ 13 inline WasmGC runtime helpers & 19 JS interop bridge exports compiled into binary)');
+  const rtCount = mod.functions.filter((f) => f.kind === 'runtime').length;
+  const brCount = mod.functions.filter((f) => f.kind === 'bridge').length;
+  lines.push(`  ;; (+ ${rtCount} inline WasmGC runtime helpers & ${brCount} JS interop bridge functions compiled into binary)`);
   lines.push(')');
   return lines.join('\n');
 }

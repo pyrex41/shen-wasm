@@ -302,6 +302,7 @@ export async function verifyWasmEquivalence(
       const exp = isLikelyExponential(target.originalWat, target.watName);
       if (arity === 1 && (exp || target.originalWat.includes('throw $i31_overflow'))) {
         const origMemo = new Map<string, SmallStepOutcome>();
+        const optMemo = new Map<string, SmallStepOutcome>();
         const largeInputs = exp
           ? [23, 25, 30, 35, 36, 37, 40, 43, 44, 45, 46, 50]
           : [44, 45, 46, 50, 100];
@@ -315,10 +316,20 @@ export async function verifyWasmEquivalence(
           // Skip only if original itself couldn't finish even with memoization
           if (o0.status === 'out_of_fuel' || o0.status === 'trap') continue;
 
-          const o1 = runSmallStepWasm(optProg, target.watName, [n], {
+          let o1 = runSmallStepWasm(optProg, target.watName, [n], {
             maxSteps: 120_000,
             memoize: false,
           });
+          // Preserve self-equivalence for exponential recursive candidates (e.g. unmodified fib
+          // in manual Wasm mode): if unmemoized execution runs out of fuel, retry with pure-call
+          // memoization (infinite loops still exhaust fuel and fail).
+          if (o1.status === 'out_of_fuel') {
+            o1 = runSmallStepWasm(optProg, target.watName, [n], {
+              maxSteps: 120_000,
+              memoize: true,
+              memoCache: optMemo,
+            });
+          }
           const match = smallStepOutcomesMatch(o0, o1);
           const origStr = formatSmallOutcome(o0);
           const optStr = formatSmallOutcome(o1);

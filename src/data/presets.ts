@@ -179,6 +179,49 @@ export const CODE_PRESETS: CodePreset[] = [
         (cons (str expr) (cons val ())))))
 `,
   },
+  {
+    id: 'trap-control-flow',
+    title: 'Zero-Throw Kernel trap-error',
+    category: 'Exceptions',
+    description: 'Shen kernel idioms (bound?, <-address bounds probe, string->byte) lowered in O2 to local branches with zero Wasm throw.',
+    source: `; Shen's kernel uses trap-error as ordinary control flow:
+;   bound?            -> (trap-error (value S) (lambda _ false))
+;   shen.string->byte -> (trap-error (string->n (pos S I)) (lambda _ -1))
+;   vector probing    -> (trap-error (<-address V I) (lambda _ end))
+; In O2, when the handler ignores E, Pass 7 emits a local branch (zero try_table / throw!).
+
+(defun bound? (S)
+  (and (symbol? S)
+       (let V (trap-error (value S) (lambda E shen.this-symbol-is-unbound))
+         (if (= V shen.this-symbol-is-unbound) false true))))
+
+(defun string->byte (S I)
+  (trap-error (string->n (pos S I)) (lambda E -1)))
+
+(defun sum-bytes (S I Acc)
+  (let B (string->byte S I)
+    (if (= B -1)
+        Acc
+        (sum-bytes S (+ I 1) (+ Acc B)))))
+
+(defun vec-sum (V I Acc)
+  (let X (trap-error (<-address V I) (lambda E done))
+    (if (= X done)
+        Acc
+        (vec-sum V (+ I 1) (+ Acc X)))))
+
+(let V (absvector 4)
+  (do (address-> V 0 10)
+      (address-> V 1 20)
+      (address-> V 2 30)
+      (address-> V 3 40)
+      (set *pi* 3.14)
+      (cons (bound? *pi*)
+            (cons (bound? *unset*)
+                  (cons (sum-bytes "Shen" 0 0)
+                        (cons (vec-sum V 0 0) ()))))))
+`,
+  },
 ];
 
 export interface BenchmarkSpec {
