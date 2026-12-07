@@ -111,10 +111,31 @@ function isBalancedShenInput(src: string): boolean {
   let brackets = 0;
   let braces = 0;
   let inString = false;
+  let blockCommentDepth = 0;
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
+    const next = src[i + 1];
+    if (blockCommentDepth > 0) {
+      if (ch === '\\' && next === '*') {
+        blockCommentDepth++;
+        i++;
+      } else if (ch === '*' && next === '\\') {
+        blockCommentDepth--;
+        i++;
+      }
+      continue;
+    }
     if (inString) {
       if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '\\' && next === '\\') {
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '\\' && next === '*') {
+      blockCommentDepth++;
+      i++;
       continue;
     }
     if (ch === '"') {
@@ -133,7 +154,7 @@ function isBalancedShenInput(src: string): boolean {
       braces--;
     }
   }
-  return !inString && parens <= 0 && brackets <= 0 && braces <= 0;
+  return !inString && blockCommentDepth === 0 && parens <= 0 && brackets <= 0 && braces <= 0;
 }
 
 export function ShenReplView() {

@@ -127,6 +127,8 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
   }
 
   function internSymbol(name: string): WasmVal {
+    if (name === 'true') return exp.$get_bool(1);
+    if (name === 'false') return exp.$get_bool(0);
     const existing = symRefByName.get(name);
     if (existing !== undefined) return existing;
     const id = symNameById.length;
@@ -213,6 +215,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
     const tag = exp.$tag(v);
     if (tag === 6) return exp.$get_str(v);
     if (tag === 5) return symNameById[exp.$get_sym_id(v)] ?? '';
+    if (tag >= 7) raiseShenError('str: cannot convert non-atom to string');
     return formatValue(v);
   }
 
@@ -544,7 +547,7 @@ export async function instantiateWasmGC(artifact: L8_WasmGCArtifact): Promise<Wa
           const m = exp.$tag(evalArgs[0]) === 5 ? getSymName(evalArgs[0]) : 'run';
           return exp.$make_float(m === 'unix' ? Date.now() / 1000 : (performance.now() - startMs) / 1000);
         }
-        if (op === 'pr') {
+        if (op === 'pr' || op === 'write-string') {
           const text = exp.$tag(evalArgs[0]) === 6 ? exp.$get_str(evalArgs[0]) : formatValue(evalArgs[0]);
           stdout.push(text);
           return evalArgs[0];

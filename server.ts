@@ -30,9 +30,11 @@ function supportsMediumThinking(model: string): boolean {
 }
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+    throw new Error(
+      'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets, or switch Model to "Skip AI (Manual Wasm)" to verify rewrites locally.'
+    );
   }
   return new GoogleGenAI({
     apiKey,
@@ -42,6 +44,14 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+// The reverse proxy intercepts 403 -> forbidden.html and 502/503/504 -> warmup.html (rewriting status to 200).
+// Map those upstream codes to proxy-safe HTTP statuses while preserving the original code in JSON.
+function safeApiErrorStatus(upstreamStatus: number): number {
+  if (upstreamStatus === 403) return 401;
+  if (upstreamStatus === 502 || upstreamStatus === 503 || upstreamStatus === 504) return 500;
+  return upstreamStatus >= 400 && upstreamStatus < 600 ? upstreamStatus : 500;
 }
 
 interface PreviousAttempt {
@@ -200,10 +210,11 @@ async function startServer() {
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
     res.json({
       ok: true,
       model: SUPEROPT_MODEL,
-      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      hasGeminiKey: Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY'),
     });
   });
 
@@ -221,8 +232,9 @@ async function startServer() {
     try {
       ai = getGeminiClient();
     } catch (e) {
-      res.status(503).json({
+      res.status(safeApiErrorStatus(503)).json({
         ok: false,
+        upstreamStatus: 503,
         error: e instanceof Error ? e.message : 'Gemini API key unavailable.',
       });
       return;
@@ -258,7 +270,7 @@ async function startServer() {
     ].join('\n');
 
     try {
-      const response = await ai.models.generateContent({
+      const requestConfig = {
         model: requestedModel,
         contents: userPrompt,
         config: {
@@ -269,25 +281,75 @@ async function startServer() {
             ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
             : {}),
         },
-      });
+      };
+
+      let response;
+      const backoffsMs = [1000, 2000];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          response = await ai.models.generateContent(requestConfig);
+          break;
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (attempt < backoffsMs.length && /\b503\b|UNAVAILABLE/i.test(errMsg)) {
+            await new Promise((r) => setTimeout(r, backoffsMs[attempt]));
+            continue;
+          }
+          throw err;
+        }
+      }
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
-        res.status(502).json({ ok: false, error: 'Model returned an empty response.' });
+        res.status(safeApiErrorStatus(502)).json({
+          ok: false,
+          upstreamStatus: 502,
+          error: 'Model returned an empty response.',
+        });
         return;
       }
 
-      const proposal = JSON.parse(rawText);
+      const cleanedJson = rawText
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+      let proposal: unknown;
+      try {
+        proposal = JSON.parse(cleanedJson);
+      } catch {
+        res.status(safeApiErrorStatus(502)).json({
+          ok: false,
+          upstreamStatus: 502,
+          error: `Model returned invalid JSON: ${cleanedJson.slice(0, 180)}`,
+        });
+        return;
+      }
       res.json({ ok: true, model: requestedModel, proposal });
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const statusMatch = msg.match(/\b(400|403|404|429|500|503)\b/);
-      const status = statusMatch ? Number(statusMatch[1]) : 502;
-      res.status(status >= 400 && status < 600 ? status : 502).json({
+      let msg = e instanceof Error ? e.message : String(e);
+      let upstreamStatus = 502;
+      try {
+        const parsedErr = JSON.parse(msg) as { error?: { message?: string; code?: number; status?: string } };
+        if (parsedErr?.error?.message) {
+          if (typeof parsedErr.error.code === 'number') upstreamStatus = parsedErr.error.code;
+          msg = `${parsedErr.error.code ?? ''} ${parsedErr.error.status ?? ''}: ${parsedErr.error.message}`.trim();
+        }
+      } catch {
+        const statusMatch = msg.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+        if (statusMatch) upstreamStatus = Number(statusMatch[1]);
+      }
+      res.status(safeApiErrorStatus(upstreamStatus)).json({
         ok: false,
+        upstreamStatus,
         error: msg,
       });
     }
+  });
+
+  // Never let unmatched /api/* routes fall through to SPA HTML (which causes confusing HTTP 200 non-JSON errors)
+  app.all('/api/*', (req: Request, res: Response) => {
+    res.status(404).json({ ok: false, error: `Unknown API route: ${req.method} ${req.path}` });
   });
 
   if (!IS_PROD) {

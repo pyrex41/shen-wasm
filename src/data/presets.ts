@@ -177,7 +177,7 @@ export const CODE_PRESETS: CodePreset[] = [
 (let expr (cons hyp-sq (cons 5 (cons 12 ())))
   (do (set *last-expr* expr)
       (let val (eval-kl (value *last-expr*))
-        (cons (str expr) (cons val ())))))
+        (cons expr (cons val ())))))
 `,
   },
   {

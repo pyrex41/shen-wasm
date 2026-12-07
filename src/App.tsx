@@ -124,7 +124,7 @@ export default function App() {
             Shen WasmGC
           </button>
 
-          {/* Zone 2: 5 clean single-line text navigation links */}
+          {/* Zone 2: 6 clean single-line text navigation links */}
           <nav aria-label="Primary navigation" className="flex items-center gap-6 overflow-x-auto">
             {navItems.map((item) => {
               const active = activeTab === item.id;

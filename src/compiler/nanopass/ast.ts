@@ -60,7 +60,7 @@ export const KL_PRIMITIVES: Record<string, PrimMeta> = {
   pos: { name: 'pos', arity: 2, pure: false, category: 'string', wasmgcLowering: 'host.str_pos (externref, i32)' },
   tlstr: { name: 'tlstr', arity: 1, pure: false, category: 'string', wasmgcLowering: 'host.str_tlstr (externref)' },
   hdstr: { name: 'hdstr', arity: 1, pure: false, category: 'string', wasmgcLowering: 'host.str_pos (externref, 0)' },
-  str: { name: 'str', arity: 1, pure: true, category: 'string', wasmgcLowering: 'host.val_to_str' },
+  str: { name: 'str', arity: 1, pure: false, category: 'string', wasmgcLowering: 'host.val_to_str' },
   'string->n': { name: 'string->n', arity: 1, pure: false, category: 'string', wasmgcLowering: 'host.str_to_n -> ref.i31' },
   'n->string': { name: 'n->string', arity: 1, pure: false, category: 'string', wasmgcLowering: 'host.n_to_str -> $Str' },
 
@@ -82,6 +82,7 @@ export const KL_PRIMITIVES: Record<string, PrimMeta> = {
   open: { name: 'open', arity: 2, pure: false, category: 'io-eval', wasmgcLowering: 'host.open_stream' },
   close: { name: 'close', arity: 1, pure: false, category: 'io-eval', wasmgcLowering: 'host.close_stream' },
   'pr': { name: 'pr', arity: 2, pure: false, category: 'io-eval', wasmgcLowering: 'host.pr' },
+  'write-string': { name: 'write-string', arity: 2, pure: false, category: 'io-eval', wasmgcLowering: 'host.io_op (bulk string write)' },
 };
 
 // ============================================================================

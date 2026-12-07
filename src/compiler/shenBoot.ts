@@ -52,8 +52,7 @@ export interface ShenReplSession {
  * in a single REPL submission.
  */
 const SHEN_BROWSER_REPL_SHIM = `
-(defun char-stream? (S) false)
-(defun write-string (S Stream) (pr S Stream))
+(defun char-stream? (S) (= S stoutput))
 (defun read-unit-string (Stream)
   (simple-error "read-unit-string is not supported in the browser REPL"))
 

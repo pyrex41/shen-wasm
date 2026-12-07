@@ -261,12 +261,32 @@ export async function runCegisSuperopt(params: {
       }),
     });
 
-    const payload = (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as {
+    const rawBody = await res.text();
+    const contentType = res.headers.get('content-type') ?? '';
+    let payload: {
       ok: boolean;
       model?: string;
       proposal?: SuperoptProposal;
       error?: string;
     };
+    try {
+      payload = JSON.parse(rawBody) as {
+        ok: boolean;
+        model?: string;
+        proposal?: SuperoptProposal;
+        error?: string;
+      };
+    } catch {
+      const looksHtml = /^\s*</.test(rawBody) || contentType.includes('text/html');
+      const titleMatch = rawBody.match(/<title[^>]*>([^<]+)<\/title>/i);
+      const htmlHint = titleMatch ? ` (${titleMatch[1].trim()})` : '';
+      payload = {
+        ok: false,
+        error: looksHtml
+          ? `The superoptimizer backend (/api/superopt/propose) returned HTML${htmlHint} instead of JSON (HTTP ${res.status}). Retry in a moment, or switch Model to "Skip AI (Manual Wasm)" to verify rewrites locally.`
+          : `Unexpected non-JSON response from /api/superopt/propose (HTTP ${res.status}${contentType ? `, ${contentType}` : ''}): ${rawBody.slice(0, 160) || '(empty body)'}`,
+      };
+    }
     const llmMs = performance.now() - tLlm;
 
     if (!res.ok || !payload.ok || !payload.proposal) {

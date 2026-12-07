@@ -1098,7 +1098,7 @@ export function makePass7LowerToWasmGC(
               emit([OP.CALL, ...uleb128(IMP.GET_TIME)], 'call $host.get_time');
               return;
             default: {
-              const ioOp = prim === 'pr' ? 1 : prim === 'write-byte' ? 2 : prim === 'read-byte' ? 3 : prim === 'open' ? 4 : 5;
+              const ioOp = (prim === 'pr' || prim === 'write-string') ? 1 : prim === 'write-byte' ? 2 : prim === 'read-byte' ? 3 : prim === 'open' ? 4 : 5;
               emit([OP.I32_CONST, ioOp], `i32.const ${ioOp}`);
               if (args[0]) emitAtom(args[0]); else emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
               if (args[1]) emitAtom(args[1]); else emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
@@ -2824,16 +2824,31 @@ function buildRuntimeFunctions(
   );
 
   const symSwitchBytes: number[] = [];
-  for (let i = 0; i < symbolCount; i++) {
-    symSwitchBytes.push(
-      OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(i), OP.I32_EQ,
-      OP.IF, 0x40, OP.GLOBAL_GET, ...uleb128(SYM_GLOBAL_BASE + i), OP.RETURN, OP.END
-    );
+  if (symbolCount > 0) {
+    const emitSymGetTree = (lo: number, hi: number) => {
+      if (lo === hi) {
+        symSwitchBytes.push(
+          OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(lo), OP.I32_EQ,
+          OP.IF, 0x40, OP.GLOBAL_GET, ...uleb128(SYM_GLOBAL_BASE + lo), OP.RETURN, OP.END
+        );
+        return;
+      }
+      const mid = (lo + hi) >> 1;
+      symSwitchBytes.push(
+        OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(mid), OP.I32_LE_S,
+        OP.IF, 0x40
+      );
+      emitSymGetTree(lo, mid);
+      symSwitchBytes.push(OP.ELSE);
+      emitSymGetTree(mid + 1, hi);
+      symSwitchBytes.push(OP.END);
+    };
+    emitSymGetTree(0, symbolCount - 1);
   }
   symSwitchBytes.push(OP.GLOBAL_GET, ...uleb128(G_NIL));
 
   const jsStaticSym = mk('$js_static_sym', 'bridge', '$static_sym', [I32], [EQ], ['(param $idx i32)'], ['(result eqref)'], [],
-    symSwitchBytes, [`;; returns canonical static $Sym global`]);
+    symSwitchBytes, [`;; returns canonical static $Sym global (binary search)`]);
 
   // Native WasmGC $Closure trampoline for eval-kl lambdas/thunks/partial applications:
   // stores closure table id in $Env[0] as i31ref and dispatches to host.eval_apply(id, arg)
