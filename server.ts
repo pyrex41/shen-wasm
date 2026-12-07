@@ -13,7 +13,9 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const SUPEROPT_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
 const RACKET_BIN = process.env.RACKET_BIN?.trim() || 'racket';
-const ROSETTE_CLI_PATH = path.resolve(__dirname, 'tools', 'rosette-superopt', 'cli.rkt');
+const ROSETTE_CLI_PATH =
+  process.env.WASM_SUPEROPT_ROSETTE_CLI ||
+  path.resolve(__dirname, '..', 'wasm-superopt', 'rosette', 'shen-wasm', 'cli.rkt');
 const ROSETTE_TIMEOUT_MS = 15_000;
 const ROSETTE_MAX_OUTPUT_BYTES = 256 * 1024;
 const ALLOWED_SKETCHES = new Set(['auto', 'parity', 'closed-form', 'peephole', 'fib-loop']);
