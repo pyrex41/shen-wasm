@@ -82,7 +82,6 @@ In the **Superoptimizer** tab:
 
 - **CEGIS Trace**: Round-by-round breakdown showing every accepted/rejected candidate, failing layer, exact counterexample, Z3 solver timing, and differential test table.
 - **Proof Obligations**: Structured domain, loop/relational invariant, 31-bit overflow preservation argument, and equational proof steps.
-- **Lean 4**: Draft Lean 4 formalization sketch (clearly labeled unchecked in-browser) exportable via **Export `.lean`**.
 - **Export `.wasm`**: Downloads the patched, validated, superoptimized `.wasm` binary.
 
 ---
@@ -152,7 +151,7 @@ Supported `--sketch` values: `auto`, `parity`, `closed-form`, `peephole`, `fib-l
 - **`GET /api/health`**
   - Returns `{ ok, model, hasGeminiKey, hasRosette }`.
 - **`POST /api/superopt/propose`**
-  - Invokes the server-side `@google/genai` client with `GEMINI_API_KEY` and structured JSON schema output (`strategy`, `explanation`, `extraLocals`, `instructions`, `proofObligations`, `lean4Theorem`).
+  - Invokes the server-side `@google/genai` client with `GEMINI_API_KEY` and structured JSON schema output (`strategy`, `explanation`, `extraLocals`, `instructions`, `proofObligations`).
 - **`POST /api/superopt/verify-smt`**
   - Body: `{ orig, opt, helperFunctions?, boundLo?, boundHi? }`
   - Spawns `cli.rkt verify --stdin --json` with `shell: false`, strict input validation, a 15s timeout, and a 256 KB output cap.

@@ -97,7 +97,7 @@ NODE_ENV=production npm start
 | **Shen 43.7 REPL** | Boots all 15 official Shen 43.7 kernel files + `init.kl` ahead-of-time to WasmGC 3.0. Supports interactive expressions, `(tc +)` T\* type checking, `defprolog`, `defcc` (Shen-YACC), live kernel function redefinition, and one-click showcase snippets. |
 | **Kernel** | Browse and compile individual `.kl` files from `vendor/shen-43.7/klambda/`. |
 | **Benchmarks** | Run warmed-up comparative benchmarks measuring `O0` vs. `O2` WasmGC performance across recursion, tail calls, exceptions, closures, and lists. |
-| **Superopt** *(Experimental)* | Experimental post-`O2` optimizer for hot `i32`-worker Wasm functions using Gemini CEGIS, offline Rosette + Z3 synthesis, or manual Wasm editing; inspect verified diffs, proof obligations, Z3 status, and export `.wasm` or draft `.lean` files. |
+| **Superopt** *(Experimental)* | Experimental post-`O2` optimizer for hot `i32`-worker Wasm functions using Gemini CEGIS, offline Rosette + Z3 synthesis, or manual Wasm editing; inspect verified diffs, proof obligations, Z3 status, and export `.wasm` files. |
 | **Architecture** | Visual reference for the Nanopass pipeline and WasmGC 3.0 heap/value representation. |
 
 ---

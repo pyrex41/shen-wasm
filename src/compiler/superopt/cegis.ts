@@ -2,7 +2,7 @@
  * Counterexample-Guided Inductive Synthesis (CEGIS) Superoptimization Loop
  *
  * Orchestrates:
- *   1. Server-side Gemini proposal of an idiosyncratic Wasm rewrite + Lean 4 proof obligations
+ *   1. Server-side Gemini proposal of an idiosyncratic Wasm rewrite + proof obligations
  *   2. Direct Wasm binary assembly, L7 module patching, and WebAssembly.validate()
  *   3. Multi-layer differential & overflow-boundary equivalence verification
  *   4. Automatic counterexample feedback to Gemini for up to 3 repair rounds
@@ -100,7 +100,6 @@ export interface SuperoptProposal {
   extraLocals: ExtraLocalSpec[];
   instructions: string[];
   proofObligations: ProofObligations;
-  lean4Theorem: string;
 }
 
 export interface SmtVerificationResult {
@@ -135,7 +134,6 @@ export interface CegisAttemptRecord {
   verification?: VerificationReport;
   smtVerification?: SmtVerificationResult;
   proofObligations: ProofObligations;
-  lean4Theorem: string;
   llmMs: number;
 }
 
@@ -412,7 +410,6 @@ export async function runCegisSuperopt(params: {
         failureStage: patched.stage === 'validate' ? 'Layer 1: WebAssembly.validate()' : 'Layer 1: Wasm Assembler',
         failureDetail: patched.error ?? 'Failed to assemble or validate Wasm bytecode.',
         proofObligations: prop.proofObligations,
-        lean4Theorem: prop.lean4Theorem,
         llmMs,
       });
       continue;
@@ -451,7 +448,6 @@ export async function runCegisSuperopt(params: {
         failureDetail: verification.counterexample?.detail ?? 'Equivalence mismatch detected.',
         verification,
         proofObligations: prop.proofObligations,
-        lean4Theorem: prop.lean4Theorem,
         llmMs,
       });
       continue;
@@ -482,7 +478,6 @@ export async function runCegisSuperopt(params: {
           verification,
           smtVerification,
           proofObligations: prop.proofObligations,
-          lean4Theorem: prop.lean4Theorem,
           llmMs,
         });
         continue;
@@ -501,7 +496,6 @@ export async function runCegisSuperopt(params: {
       verification,
       smtVerification,
       proofObligations: prop.proofObligations,
-      lean4Theorem: prop.lean4Theorem,
       llmMs,
     };
     attempts.push(winner);
@@ -599,7 +593,6 @@ export async function runManualWasmVerifyAndBenchmark(params: {
       failureStage: patched.stage === 'validate' ? 'Layer 1: WebAssembly.validate()' : 'Layer 1: Wasm Assembler',
       failureDetail: patched.error ?? 'Failed to assemble or validate Wasm bytecode.',
       proofObligations: emptyProof,
-      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by verifier.',
       llmMs: performance.now() - t0,
     };
     return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
@@ -633,7 +626,6 @@ export async function runManualWasmVerifyAndBenchmark(params: {
       failureDetail: verification.counterexample?.detail ?? 'Equivalence mismatch detected.',
       verification,
       proofObligations: emptyProof,
-      lean4Theorem: '-- Skipped AI generation; manual rewrite checked locally by verifier.',
       llmMs: performance.now() - t0,
     };
     return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
@@ -658,7 +650,6 @@ export async function runManualWasmVerifyAndBenchmark(params: {
         verification,
         smtVerification,
         proofObligations: emptyProof,
-        lean4Theorem: '-- Rejected by Z3 SMT Proof Gate.',
         llmMs: performance.now() - t0,
       };
       return { ok: true, verified: false, model: 'manual (offline)', target, attempts: [attempt] };
@@ -677,7 +668,6 @@ export async function runManualWasmVerifyAndBenchmark(params: {
     verification,
     smtVerification,
     proofObligations: emptyProof,
-    lean4Theorem: '-- Skipped AI generation; manual rewrite verified locally.',
     llmMs: performance.now() - t0,
   };
 
@@ -770,10 +760,6 @@ export async function runRosetteSmtSuperopt(params: {
     overflowPreservation: 'Verified by Z3 SMT bitvector semantics.',
     steps: ['Synthesized via Rosette + Z3 SMT.', 'Verified against original Wasm semantics.'],
   };
-  const lean4Theorem =
-    typeof data.lean4Theorem === 'string'
-      ? data.lean4Theorem
-      : '-- Synthesized and verified offline via Racket + Rosette + Z3 SMT.';
   const smtRaw = (data.verification as Record<string, unknown> | undefined) ?? undefined;
   const smtVerification: SmtVerificationResult | undefined = smtRaw
     ? {
@@ -816,7 +802,6 @@ export async function runRosetteSmtSuperopt(params: {
       failureDetail: patched.error ?? 'Failed to assemble Rosette-synthesized Wasm.',
       smtVerification,
       proofObligations,
-      lean4Theorem,
       llmMs: synthMs,
     };
     return { ok: true, verified: false, model: 'rosette+z3 (offline SMT)', target, attempts: [attempt] };
@@ -846,7 +831,6 @@ export async function runRosetteSmtSuperopt(params: {
       verification,
       smtVerification,
       proofObligations,
-      lean4Theorem,
       llmMs: synthMs,
     };
     return { ok: true, verified: false, model: 'rosette+z3 (offline SMT)', target, attempts: [attempt] };
@@ -864,7 +848,6 @@ export async function runRosetteSmtSuperopt(params: {
     verification,
     smtVerification,
     proofObligations,
-    lean4Theorem,
     llmMs: synthMs,
   };
 

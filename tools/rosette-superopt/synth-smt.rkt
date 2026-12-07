@@ -110,8 +110,7 @@
               'overflowPreservation "Z3 verified exact $i31_overflow equivalence for all N ∈ [-2^30, -1] and exact parity for all N ∈ [0, 2^30 - 1]."
               'steps (list "Synthesized mask, comparison constant, and negative guard via Rosette (synthesize #:forall N)."
                            "Discharged base case (N = 0), inductive parity step (N ∈ [1, 2^30 - 1]), and negative countdown overflow (N ∈ [-2^30, -1]) in Z3."
-                           "Result: UNSAT (total proof over all 2^31 i31ref integers)."))
-        'lean4Theorem (format "-- Synthesized & Z3-proved by Rosette (total over i31 = [-2^30, 2^30 - 1])\ntheorem parity_equiv (N : BitVec 32) (h : in_i31 N) :\n  eval_opt N = eval_orig N := by\n  -- Discharged via Z3 bitvector SMT (mask=~a, cmp=~a)\n  sorry" c-mask c-cmp)))
+                           "Result: UNSAT (total proof over all 2^31 i31ref integers)."))))
 
 ;; 2. Closed-Form Accumulator Sketch: synthesizes O(1) i64 formula + exact i31 overflow guard
 ;;    using Rosette `(synthesize #:forall (list N Acc) ...)` over candidate algebraic forms!
@@ -265,8 +264,7 @@
               'overflowPreservation "Z3 proved exact step-by-step $i31_overflow preservation at every boundary including Acc = 2^30 - 1 and negative N."
               'steps (list (format "Rosette (synthesize #:forall (N Acc)) selected formula ~a and negative guard=~a." formula-str c-neg-ov)
                            "Z3 proved base case and 1-step inductive equivalence over full 31-bit signed pairs."
-                           "Result: UNSAT (total inductive proof over [-2^30, 2^30 - 1]^2)."))
-        'lean4Theorem (format "-- Synthesized & Z3-proved by Rosette (total over i31^2)\ntheorem closed_form_equiv (N Acc : BitVec 32) (hN : in_i31 N) (hAcc : in_i31 Acc) :\n  eval_opt N Acc = eval_orig N Acc := by\n  -- Formula: ~a (i64 guarded)\n  sorry" formula-str)))
+                           "Result: UNSAT (total inductive proof over [-2^30, 2^30 - 1]^2)."))))
 
 ;; 3. Straight-line Bitvector Peephole Superoptimizer (true Rosette program synthesis!)
 ;;    Synthesizes a 1-op (x OP c) or (x OP x) Wasm sequence equivalent to any straight-line 1-arg i32 function.
@@ -345,8 +343,7 @@
               'invariant (format "Single-instruction bitvector identity using ~a." op-name)
               'overflowPreservation "Identical 32-bit two's-complement bitvector result on every i31 input."
               'steps (list "Synthesized opcode and operand via Rosette (synthesize #:forall x)."
-                           "Z3 verified bitvector equality over all 2^31 i31ref inputs (UNSAT)."))
-        'lean4Theorem (format "-- Synthesized & Z3-proved by Rosette\ntheorem peephole_equiv (x : BitVec 32) (h : in_i31 x) : eval_opt x = eval_orig x := by decide")))
+                           "Z3 verified bitvector equality over all 2^31 i31ref inputs (UNSAT)."))))
 
 ;; 4. Iterative Linear Recurrence Sketch for fib(N)-style 1-arg i32 functions (verified bounded by Z3!)
 (define (synth-fib-loop orig-fn env-fns start-ms)
@@ -460,19 +457,18 @@
   (hash 'ok #t
         'sketch "fib-loop"
         'strategy "Rosette Z3-Synthesized O(N) Iterative Fibonacci Loop"
-        'explanation (format "Offline Rosette synthesis derived O(N) register accumulator (a0=~a, b0=~a) with exact i31 overflow guard; bounded Z3 SMT verified equivalence on [-4, 10] (further checked through fib(45) overflow boundary by small-step + native oracle)." c-a0 c-b0)
+        'explanation (format "Offline Rosette synthesis derived O(N) register accumulator (a0=~a, b0=~a) with exact i31 overflow guard; bounded Z3 SMT verified equivalence on [-4, 8] (further checked through fib(45) overflow boundary by small-step + native oracle)." c-a0 c-b0)
         'extraLocals extra-locals
         'instructions instrs
         'solverMs elapsed
         'verification ver
         'proofObligations
-        (hash 'domain "Bounded Z3 SMT: N ∈ [-4, 10]; Small-Step + Differential: N ∈ [-2^30, 45]"
+        (hash 'domain "Bounded Z3 SMT: N ∈ [-4, 8]; Small-Step + Differential: N ∈ [-2^30, 45]"
               'invariant (format "At iteration i, $a = fib(i-1), $b = fib(i) starting from (~a, ~a)." c-a0 c-b0)
               'overflowPreservation "Each $a + $b checks signed 31-bit shift round-trip and throws $i31_overflow at fib(45) = 1,134,903,170."
               'steps (list "Rosette synthesized initial register state (a0=0, b0=1) matching recursive fib."
-                           "Z3 verified bounded equivalence on N ∈ [-4, 10] (UNSAT)."
-                           "Layer 2 memoized small-step + Layer 3 native differential oracle verify up to fib(45) overflow."))
-        'lean4Theorem "-- Synthesized by Rosette + Z3 (bounded SMT) & verified by small-step oracle\ntheorem fib_iter_equiv (N : Int) (h : N ≤ 45) : eval_opt N = eval_orig N := by sorry"))
+                           "Z3 verified bounded equivalence on N ∈ [-4, 8] (UNSAT)."
+                           "Layer 2 memoized small-step + Layer 3 native differential oracle verify up to fib(45) overflow."))))
 
 (define (synthesize-wasm-smt orig-fn #:env-fns [env-fns (hash)] #:sketch [sketch "auto"])
   (define start-ms (current-inexact-milliseconds))

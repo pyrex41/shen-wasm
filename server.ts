@@ -118,7 +118,7 @@ ALLOWED FLAT WASM INSTRUCTION SET (one instruction per array item in \`instructi
   \`throw $i31_overflow\`
 - Stack discipline: The final stack at function end MUST have exactly one value matching \`resultType\` (\`i32\` or \`eqref\`). Do NOT include the function's final closing \`end\` — the assembler appends it automatically. Every \`block\`, \`loop\`, and \`if\` you open MUST be closed with a matching \`end\`.
 
-Provide a genuine, aggressive, idiosyncratic Wasm optimization (e.g., recursive-to-iterative register loop, O(1) closed-form recurrence with i64 overflow check, bitvector parity reduction, dead try_table elimination, loop unrolling, or overflow-check hoisting) along with structured formal proof obligations and a clean Lean 4 equivalence theorem.`;
+Provide a genuine, aggressive, idiosyncratic Wasm optimization (e.g., recursive-to-iterative register loop, O(1) closed-form recurrence with i64 overflow check, bitvector parity reduction, dead try_table elimination, loop unrolling, or overflow-check hoisting) along with structured formal proof obligations.`;
 
 const RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -162,12 +162,8 @@ const RESPONSE_SCHEMA = {
       },
       required: ['domain', 'invariant', 'overflowPreservation', 'steps'],
     },
-    lean4Theorem: {
-      type: Type.STRING,
-      description: 'Clean Lean 4 formalization modeling the Wasm small-step semantics equivalence theorem between origFn and optFn.',
-    },
   },
-  required: ['strategy', 'explanation', 'extraLocals', 'instructions', 'proofObligations', 'lean4Theorem'],
+  required: ['strategy', 'explanation', 'extraLocals', 'instructions', 'proofObligations'],
 };
 
 function validateProposeBody(body: unknown): { ok: true; data: ProposeRequestBody } | { ok: false; error: string } {

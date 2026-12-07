@@ -181,6 +181,43 @@ async function main() {
   assert.equal(caughtShenErr.value.v, 42);
   console.log('  PASS Layer 2 try_table catch, cross-frame unwind & memoized overflow catch');
 
+  // 5. Unboxed f64 worker fallback ($i31_overflow -> $fn$f64 + direct $Float entry + TryInline)
+  console.log('\n[5/5] Verifying unboxed $fn$f64 worker fallback & direct $Float fast path...');
+  const f64Cases = [
+    {
+      label: 'sum-tail(1000000, 0) i31_overflow -> $f64 worker',
+      src: `(defun sum-tail (N Acc) (if (< N 1) Acc (sum-tail (- N 1) (+ Acc N)))) (sum-tail 1000000 0)`,
+      expected: '500000500000',
+    },
+    {
+      label: 'sum-tail(1000000, 1073741824.0) direct $Float -> $f64 worker',
+      src: `(defun sum-tail (N Acc) (if (< N 1) Acc (sum-tail (- N 1) (+ Acc N)))) (sum-tail 1000000 1073741824.0)`,
+      expected: '501074241824',
+    },
+    {
+      label: 'trap-loop(100, 1073741800) TryInline i31_overflow -> $f64 worker',
+      src: `(defun trap-loop (N Acc) (if (= N 0) Acc (trap-loop (- N 1) (trap-error (+ Acc 1) (lambda E 0))))) (trap-loop 100 1073741800)`,
+      expected: '1073741900',
+    },
+    {
+      label: 'even?(100000.0) direct $Float -> eqref-returning $f64 worker',
+      src: `(defun even? (N) (if (= N 0) true (odd? (- N 1)))) (defun odd? (N) (if (= N 0) false (even? (- N 1)))) (even? 100000.0)`,
+      expected: 'true',
+    },
+  ];
+  for (const tc of f64Cases) {
+    const c2 = compileKLambdaToWasmGC(tc.src, { optLevel: 'O2' });
+    assert.equal(c2.ok, true, `${tc.label} compile failed: ${c2.error}`);
+    assert.equal(WebAssembly.validate(c2.artifact.binary), true, `${tc.label} invalid Wasm`);
+    const hasF64Worker = c2.l7Module.functions.some((f) => f.kind === 'f64-worker');
+    assert.equal(hasF64Worker, true, `${tc.label}: expected f64-worker to be emitted`);
+    const inst = await instantiateWasmGC(c2.artifact);
+    const res = inst.runMain();
+    assert.equal(res.ok, true, `${tc.label} runtime error: ${res.error}`);
+    assert.equal(res.valueText, tc.expected, `${tc.label}: expected ${tc.expected}, got ${res.valueText}`);
+    console.log(`  PASS ${tc.label} => ${res.valueText} (${res.durationMs.toFixed(2)}ms)`);
+  }
+
   console.log(`\nALL PHASE 1 SMOKE & SOUNDNESS TESTS PASSED in ${(performance.now() - tStart).toFixed(0)}ms!`);
 }
 

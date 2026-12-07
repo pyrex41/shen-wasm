@@ -91,7 +91,7 @@ In the **Superoptimizer** tab, choose a **Program** (from 5 built-in kernels, th
 
 | Option | Requires API Key? | How It Works |
 | :--- | :---: | :--- |
-| **Default (`gemini-4-hydrogen`)** | Yes (`GEMINI_API_KEY`) | Runs a 3-round **CEGIS loop** with the server's configured `GEMINI_MODEL` (`gemini-4-hydrogen` by default). Proposes Wasm rewrites + proof obligations + draft Lean 4 theorems, repairing automatically from verifier counterexamples. |
+| **Default (`gemini-4-hydrogen`)** | Yes (`GEMINI_API_KEY`) | Runs a 3-round **CEGIS loop** with the server's configured `GEMINI_MODEL` (`gemini-4-hydrogen` by default). Proposes Wasm rewrites and proof obligations, repairing automatically from verifier counterexamples. |
 | **`gemini-4-hydrogen` / `gemini-3.1-flash-lite`** | Yes (`GEMINI_API_KEY`) | Explicitly selects a specific Gemini model for the CEGIS loop. |
 | **Rosette + Z3 (Offline SMT Synthesis)** | **No** (local Racket + Rosette + Z3) | Zero-LLM offline program synthesis via `tools/rosette-superopt/synth-smt.rkt`. Synthesizes verified rewrites using Rosette sketches (`parity`, `closed-form`, `peephole`, `fib-loop`, `auto`) and proves equivalence directly in Z3. |
 | **Custom model ID...** | Yes (`GEMINI_API_KEY`) | Lets you enter any non-deprecated Gemini model ID for CEGIS experimentation. |

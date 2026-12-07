@@ -73,7 +73,7 @@ export interface WasmFuncDef {
   name: string;
   watName: string;
   exportName?: string;
-  kind: 'runtime' | 'bridge' | 'defun' | 'lambda' | 'thunk' | 'curry-adapter' | 'entry' | 'i32-worker' | 'cont';
+  kind: 'runtime' | 'bridge' | 'defun' | 'lambda' | 'thunk' | 'curry-adapter' | 'entry' | 'i32-worker' | 'f64-worker' | 'cont';
   params: number[][];
   results: number[][];
   watParams: string[];
@@ -445,8 +445,14 @@ export function makePass7LowerToWasmGC(
         workerIdx.set(w.fnName, workerBase + i);
       });
 
-      // Auxiliary continuation / entry / catch functions emitted for deepCalls sit right after workerFuncs
-      const auxBase = workerBase + workerSpecs.length;
+      const f64WorkerBase = workerBase + workerSpecs.length;
+      const f64WorkerIdx = new Map<string, number>();
+      workerSpecs.forEach((w, i) => {
+        f64WorkerIdx.set(w.fnName, f64WorkerBase + i);
+      });
+
+      // Auxiliary continuation / entry / catch functions emitted for deepCalls sit right after f64WorkerFuncs
+      const auxBase = f64WorkerBase + workerSpecs.length;
       const auxFuncs: WasmFuncDef[] = [];
       let auxCounter = 0;
 
@@ -1965,9 +1971,10 @@ export function makePass7LowerToWasmGC(
               emit([OP.END], 'end');
             }
 
-            // 3. O2 Fast Entry Dispatch into unboxed $fn$i32 worker if this defun has one
+            // 3. O2 Fast Entry Dispatch into unboxed $fn$i32 worker (with unboxed $fn$f64 fallback on $i31_overflow or $Float args)
             if (workerSpec) {
               const wIdx = workerIdx.get(fn.name)!;
+              const f64WIdx = f64WorkerIdx.get(fn.name)!;
               for (let pi = 0; pi < fn.params.length; pi++) {
                 emit([OP.LOCAL_GET, ...uleb128(pi)], `local.get ${sanitizeWatName(fn.params[pi])}`);
                 emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
@@ -1990,7 +1997,44 @@ export function makePass7LowerToWasmGC(
               }
               emit([OP.END], '    end');
               emit([OP.RETURN], '    return');
-              emit([OP.END], '  end ;; $bail_overflow -> fall through to generic eqref path');
+              emit([OP.END], '  end ;; $bail_overflow -> dispatch to unboxed f64 worker');
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `  local.get ${sanitizeWatName(fn.params[pi])}`);
+                emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
+                emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
+                emit([OP.F64_CONVERT_I32_S], '  f64.convert_i32_s');
+              }
+              if (workerSpec.returnKind === 'eqref') {
+                tailCallInstructions++;
+                emit([OP.RETURN_CALL, ...uleb128(f64WIdx)], `  return_call ${sanitizeWatName(fn.name + '$f64')}`);
+              } else {
+                emit([OP.CALL, ...uleb128(f64WIdx)], `  call ${sanitizeWatName(fn.name + '$f64')}`);
+                emit([OP.CALL, ...uleb128(RT.FROM_F64)], '  call $rt_from_f64');
+                emit([OP.RETURN], '  return');
+              }
+              emit([OP.ELSE], 'else ;; secondary fast-path for numeric $Float/i31 args -> unboxed f64 worker');
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `  local.get ${sanitizeWatName(fn.params[pi])}`);
+                emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], '  ref.test (ref i31)');
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `  local.get ${sanitizeWatName(fn.params[pi])}`);
+                emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.FLOAT)], '  ref.test (ref $Float)');
+                emit([OP.I32_OR], '  i32.or');
+                if (pi > 0) emit([OP.I32_AND], '  i32.and');
+              }
+              emit([OP.IF, 0x40], '  if ;; all numeric args -> direct f64 worker');
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                emit([OP.LOCAL_GET, ...uleb128(pi)], `    local.get ${sanitizeWatName(fn.params[pi])}`);
+                emit([OP.CALL, ...uleb128(RT.TO_F64)], '    call $rt_to_f64');
+              }
+              if (workerSpec.returnKind === 'eqref') {
+                tailCallInstructions++;
+                emit([OP.RETURN_CALL, ...uleb128(f64WIdx)], `    return_call ${sanitizeWatName(fn.name + '$f64')}`);
+              } else {
+                emit([OP.CALL, ...uleb128(f64WIdx)], `    call ${sanitizeWatName(fn.name + '$f64')}`);
+                emit([OP.CALL, ...uleb128(RT.FROM_F64)], '    call $rt_from_f64');
+                emit([OP.RETURN], '    return');
+              }
+              emit([OP.END], '  end');
               emit([OP.END], 'end');
             }
           },
@@ -2011,6 +2055,14 @@ export function makePass7LowerToWasmGC(
           referencedAsFuncref: fn.hasEnv,
         };
       });
+
+      const hasWorkerSelfTail = (a: L6_AExpr, selfName: string): boolean => {
+        if (a.tag === 'Let') return hasWorkerSelfTail(a.body, selfName);
+        const c = a.expr;
+        if (c.tag === 'DirectCall') return c.tail && c.fn === selfName;
+        if (c.tag === 'If') return hasWorkerSelfTail(c.conseq, selfName) || hasWorkerSelfTail(c.alt, selfName);
+        return false;
+      };
 
       // Emit O2 Sound Unboxed i32 Worker Functions ($fn$i32)
       const workerFuncs: WasmFuncDef[] = workerSpecs.map((spec) => {
@@ -2115,14 +2167,7 @@ export function makePass7LowerToWasmGC(
         const retValByte = spec.returnKind === 'i32' ? VAL.I32 : VAL.EQREF;
         const retWatStr = spec.returnKind === 'i32' ? 'i32' : 'eqref';
 
-        const hasWorkerSelfTail = (a: L6_AExpr): boolean => {
-          if (a.tag === 'Let') return hasWorkerSelfTail(a.body);
-          const c = a.expr;
-          if (c.tag === 'DirectCall') return c.tail && c.fn === fn.name;
-          if (c.tag === 'If') return hasWorkerSelfTail(c.conseq) || hasWorkerSelfTail(c.alt);
-          return false;
-        };
-        const useWorkerSelfLoop = hasWorkerSelfTail(fn.body);
+        const useWorkerSelfLoop = hasWorkerSelfTail(fn.body, fn.name);
         let wLoopDepth = 0;
 
         const emitWorkerC = (c: L6_CExpr, needI32: boolean) => {
@@ -2233,6 +2278,219 @@ export function makePass7LowerToWasmGC(
         };
       });
 
+      // Emit O2 Sound Unboxed f64 Worker Functions ($fn$f64) for i31_overflow & direct $Float fallback
+      const f64WorkerFuncs: WasmFuncDef[] = workerSpecs.map((spec) => {
+        const fn = fnMap.get(spec.fnName)!;
+        const localMap = new Map<string, number>();
+        const params: number[][] = [];
+        const watParams: string[] = [];
+        fn.params.forEach((p, idx) => {
+          params.push([VAL.F64]);
+          watParams.push(`(param ${sanitizeWatName(p)} f64)`);
+          localMap.set(p, idx);
+        });
+
+        const locals: Array<{ type: number[]; watType: string; name: string }> = [];
+        const allocF64 = (name: string): number => {
+          const idx = fn.params.length + locals.length;
+          locals.push({ type: [VAL.F64], watType: 'f64', name: sanitizeWatName(name) });
+          localMap.set(name, idx);
+          return idx;
+        };
+
+        const bytes: number[] = [];
+        const wat: string[] = [];
+        const emit = (b: number[], w: string) => {
+          bytes.push(...b);
+          if (w) wat.push(w);
+          totalInstrs++;
+        };
+
+        const emitF64Atom = (a: L6_Atom) => {
+          if (a.tag === 'Num') {
+            emit([OP.F64_CONST, ...encodeF64(a.value)], `f64.const ${a.value}`);
+          } else if (a.tag === 'VarRef') {
+            const idx = localMap.get(a.name)!;
+            emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
+          } else {
+            throw new Error(`Unexpected non-f64 atom ${a.tag} in f64 worker ${spec.fnName}`);
+          }
+        };
+
+        const emitBoxedAtom = (a: L6_Atom) => {
+          if (a.tag === 'Num') {
+            emit([OP.F64_CONST, ...encodeF64(a.value)], `f64.const ${a.value}`);
+            emit([OP.CALL, ...uleb128(RT.FROM_F64)], 'call $rt_from_f64');
+          } else if (a.tag === 'VarRef') {
+            const idx = localMap.get(a.name)!;
+            emit([OP.LOCAL_GET, ...uleb128(idx)], `local.get ${sanitizeWatName(a.name)}`);
+            emit([OP.CALL, ...uleb128(RT.FROM_F64)], 'call $rt_from_f64');
+          } else if (a.tag === 'Bool') {
+            emit([OP.GLOBAL_GET, ...uleb128(a.value ? G_TRUE : G_FALSE)], `global.get ${a.value ? '$g_true' : '$g_false'}`);
+          } else if (a.tag === 'Nil') {
+            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+          } else if (a.tag === 'SymLit') {
+            emit([OP.GLOBAL_GET, ...uleb128(symGlobalIdx(a.name))], `global.get $sym_${internSym(a.name)}`);
+          } else {
+            throw new Error(`Unexpected atom ${a.tag} in eqref-returning f64 worker ${spec.fnName}`);
+          }
+        };
+
+        const emitF64Test = (t: L6_Test) => {
+          if (t.kind === 'EqFast') {
+            emitF64Atom(t.left);
+            emitF64Atom(t.right);
+            emit([OP.F64_EQ], 'f64.eq');
+            return;
+          }
+          if (t.kind === 'PrimTest') {
+            emitF64Atom(t.args[0]);
+            emitF64Atom(t.args[1]);
+            const op =
+              t.prim === '<' ? OP.F64_LT :
+              t.prim === '>' ? OP.F64_GT :
+              t.prim === '<=' ? OP.F64_LE :
+              t.prim === '>=' ? OP.F64_GE : OP.F64_EQ;
+            const opName =
+              t.prim === '<' ? 'f64.lt' :
+              t.prim === '>' ? 'f64.gt' :
+              t.prim === '<=' ? 'f64.le' :
+              t.prim === '>=' ? 'f64.ge' : 'f64.eq';
+            emit([op], opName);
+            return;
+          }
+          throw new Error(`Unexpected test kind ${t.kind} in f64 worker ${spec.fnName}`);
+        };
+
+        const retValByte = spec.returnKind === 'i32' ? VAL.F64 : VAL.EQREF;
+        const retWatStr = spec.returnKind === 'i32' ? 'f64' : 'eqref';
+        const useWorkerSelfLoop = hasWorkerSelfTail(fn.body, fn.name);
+        let wLoopDepth = 0;
+
+        const emitWorkerC = (c: L6_CExpr, needF64: boolean) => {
+          if (c.tag === 'Atom') {
+            if (needF64) emitF64Atom(c.atom);
+            else emitBoxedAtom(c.atom);
+            return;
+          }
+          if (c.tag === 'PrimCall') {
+            emitF64Atom(c.args[0]);
+            emitF64Atom(c.args[1]);
+            if (c.prim === '+') {
+              emit([OP.F64_ADD], 'f64.add');
+            } else if (c.prim === '-') {
+              emit([OP.F64_SUB], 'f64.sub');
+            } else if (c.prim === '*') {
+              emit([OP.F64_MUL], 'f64.mul');
+            } else {
+              throw new Error(`Unsupported PrimCall "${c.prim}" in f64 worker ${spec.fnName}`);
+            }
+            if (!needF64) {
+              emit([OP.CALL, ...uleb128(RT.FROM_F64)], 'call $rt_from_f64');
+            }
+            return;
+          }
+          if (c.tag === 'TryInline' && c.handlerBody) {
+            tryTableCount++;
+            emit([OP.BLOCK, VAL.F64], 'block $try_done (result f64)');
+            emit([OP.BLOCK, VAL.EQREF], '  block $try_catch (result eqref)');
+            emit(
+              [OP.TRY_TABLE, VAL.F64, 0x01, 0x00, ...uleb128(TAG_IDX.SHEN_ERR), 0x00],
+              '    try_table (result f64) (catch $shen_err $try_catch)'
+            );
+            wLoopDepth += 3;
+            emitWorkerA(c.body, true);
+            wLoopDepth -= 2;
+            emit([OP.END], '    end ;; try_table');
+            emit([OP.BR, 1], '    br $try_done');
+            emit([OP.END], '  end ;; $try_catch');
+            emit([OP.DROP], '  drop ;; unused $Err');
+            emitWorkerA(c.handlerBody, true);
+            wLoopDepth -= 1;
+            emit([OP.END], 'end ;; $try_done');
+            if (!needF64) {
+              emit([OP.CALL, ...uleb128(RT.FROM_F64)], 'call $rt_from_f64');
+            }
+            return;
+          }
+          if (c.tag === 'DirectCall') {
+            if (useWorkerSelfLoop && c.tail && c.fn === fn.name) {
+              tailCallInstructions++;
+              const updates: number[] = [];
+              for (let i = 0; i < c.args.length; i++) {
+                const a = c.args[i];
+                if (a.tag === 'VarRef' && localMap.get(a.name) === i) continue;
+                emitF64Atom(a);
+                updates.push(i);
+              }
+              for (let k = updates.length - 1; k >= 0; k--) {
+                const pIdx = updates[k];
+                emit([OP.LOCAL_SET, ...uleb128(pIdx)], `local.set ${sanitizeWatName(fn.params[pIdx])}`);
+              }
+              emit([OP.BR, ...uleb128(wLoopDepth)], 'br $self ;; unboxed f64 self-TCO loop');
+              return;
+            }
+            for (const a of c.args) emitF64Atom(a);
+            const targetIdx = f64WorkerIdx.get(c.fn)!;
+            if (c.tail) {
+              tailCallInstructions++;
+              emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(c.fn + '$f64')}`);
+            } else {
+              emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(c.fn + '$f64')}`);
+            }
+            return;
+          }
+          if (c.tag === 'If') {
+            const branchVal = needF64 ? VAL.F64 : retValByte;
+            const branchWat = needF64 ? 'f64' : retWatStr;
+            emitF64Test(c.test);
+            emit([OP.IF, branchVal], `if (result ${branchWat})`);
+            wLoopDepth++;
+            emitWorkerA(c.conseq, needF64);
+            emit([OP.ELSE], 'else');
+            emitWorkerA(c.alt, needF64);
+            wLoopDepth--;
+            emit([OP.END], 'end');
+            return;
+          }
+          throw new Error(`Unsupported CExpr ${c.tag} in f64 worker ${spec.fnName}`);
+        };
+
+        const emitWorkerA = (a: L6_AExpr, forceF64 = false) => {
+          if (a.tag === 'Halt') {
+            emitWorkerC(a.expr, forceF64 || spec.returnKind === 'i32');
+          } else {
+            emitWorkerC(a.init, true);
+            const lIdx = allocF64(a.name);
+            emit([OP.LOCAL_SET, ...uleb128(lIdx)], `local.set ${sanitizeWatName(a.name)}`);
+            emitWorkerA(a.body, forceF64);
+          }
+        };
+
+        if (useWorkerSelfLoop) {
+          emit([OP.LOOP, retValByte], `loop $self (result ${retWatStr})`);
+          emitWorkerA(fn.body);
+          emit([OP.END], 'end ;; $self');
+        } else {
+          emitWorkerA(fn.body);
+        }
+        emit([OP.END], '');
+
+        return {
+          name: `${fn.name}$f64`,
+          watName: sanitizeWatName(`${fn.name}$f64`),
+          kind: 'f64-worker',
+          params,
+          results: [spec.returnKind === 'i32' ? [VAL.F64] : EQ],
+          watParams,
+          watResults: [`(result ${retWatStr})`],
+          locals,
+          bodyBytes: bytes,
+          watLines: wat.filter((l) => l.length > 0),
+          referencedAsFuncref: false,
+        };
+      });
+
       return {
         lang: 'L7: WasmGC-IR',
         optLevel: prog.optLevel,
@@ -2242,7 +2500,7 @@ export function makePass7LowerToWasmGC(
         symbols,
         strings,
         imports,
-        functions: [...rtFuncs, ...userFuncs, ...workerFuncs, ...auxFuncs],
+        functions: [...rtFuncs, ...userFuncs, ...workerFuncs, ...f64WorkerFuncs, ...auxFuncs],
         externalFns: { ...prog.externalFns },
         stats: {
           structTypes: 10,

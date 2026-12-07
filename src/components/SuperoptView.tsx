@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Copy,
   Download,
-  FileCode2,
   Play,
   ShieldCheck,
   Upload,
@@ -84,7 +83,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   const [liveAttempts, setLiveAttempts] = useState<CegisAttemptRecord[]>([]);
   const [session, setSession] = useState<SuperoptSessionResult | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
-  const [rightTab, setRightTab] = useState<'cegis' | 'proof' | 'lean4'>('cegis');
+  const [rightTab, setRightTab] = useState<'cegis' | 'proof'>('cegis');
   const [showSource, setShowSource] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -287,18 +286,6 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     URL.revokeObjectURL(url);
   }
 
-  function handleDownloadLean() {
-    const lean = activeAttempt?.lean4Theorem;
-    if (!lean || !activeTarget) return;
-    const blob = new Blob([lean], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeTarget.name.replace(/[^a-z0-9]+/gi, '-')}-equiv.lean`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
   const attemptsToShow = session ? session.attempts : liveAttempts;
   const activeAttempt =
     session?.winningAttempt ??
@@ -332,24 +319,14 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           {session?.winningArtifact && (
-            <>
-              <button
-                type="button"
-                onClick={handleDownloadLean}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-              >
-                <FileCode2 className="w-3.5 h-3.5" />
-                Export .lean
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadWasm}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Export .wasm
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={handleDownloadWasm}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export .wasm
+            </button>
           )}
           <button
             type="button"
@@ -672,7 +649,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
             </div>
           </div>
 
-          {/* RIGHT (5 cols): CEGIS Verification Trace, Proof Obligations & Lean 4 Certificate */}
+          {/* RIGHT (5 cols): CEGIS Verification Trace & Proof Obligations */}
           <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col">
             <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-900">Equivalence Verifier &amp; Proof</span>
@@ -680,7 +657,6 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
                 {([
                   ['cegis', 'CEGIS Trace'],
                   ['proof', 'Proof Obligations'],
-                  ['lean4', 'Lean 4'],
                 ] as const).map(([id, label]) => (
                   <button
                     key={id}
@@ -848,38 +824,6 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
                 ) : (
                   <div className="text-slate-500">
                     Run the superoptimizer to inspect structured formal proof obligations.
-                  </div>
-                )
-              )}
-
-              {rightTab === 'lean4' && (
-                activeAttempt?.lean4Theorem ? (
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-slate-900">Draft Lean 4 Proof Sketch (Unchecked)</span>
-                      <button
-                        type="button"
-                        onClick={() => handleCopy('lean4', activeAttempt.lean4Theorem)}
-                        className="inline-flex items-center gap-1 text-xs text-slate-600 hover:text-slate-900"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        {copiedKey === 'lean4' ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                    <p className="text-[11px] text-slate-500 leading-relaxed">
-                      Generated by the LLM as an accompanying formalization sketch and not kernel-checked in-browser.
-                      Equivalence gating above is enforced by <code className="font-mono">WebAssembly.validate()</code>,
-                      the small-step Wasm interpreter, and native differential testing; export{' '}
-                      <code className="font-mono">.lean</code> to check externally with Lean 4.
-                    </p>
-                    <pre className="p-3 bg-slate-50 border border-slate-200 rounded-md font-mono text-[11.5px] leading-relaxed text-slate-800 overflow-x-auto whitespace-pre-wrap">
-                      {activeAttempt.lean4Theorem}
-                    </pre>
-                  </div>
-                ) : (
-                  <div className="text-slate-500">
-                    Run the superoptimizer to generate an accompanying Lean 4 proof sketch (exportable as{' '}
-                    <code className="font-mono">.lean</code>).
                   </div>
                 )
               )}
