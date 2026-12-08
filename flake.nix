@@ -24,6 +24,7 @@
           shellHook = ''
             export RACKET_BIN="${pkgs.racket}/bin/racket"
             export WASM_SUPEROPT_ROSETTE_CLI="${wasm-superopt}/rosette/shen-wasm/cli.rkt"
+            export WASM_SUPEROPT_LLM_CLI="${wasm-superopt}/llm/src/cli.ts"
             echo "shen-wasm dev shell ready (Node $(node -v), Wasmtime $(wasmtime --version | awk '{print $2}'), Racket $(racket --version | awk '{print $4}'), Z3 $(z3 --version | awk '{print $3}'))"
             echo "First-time Rosette setup: raco pkg install --auto rosette"
             echo "Verification matrix:"

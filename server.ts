@@ -4,7 +4,6 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,7 +15,11 @@ const RACKET_BIN = process.env.RACKET_BIN?.trim() || 'racket';
 const ROSETTE_CLI_PATH =
   process.env.WASM_SUPEROPT_ROSETTE_CLI ||
   path.resolve(__dirname, '..', 'wasm-superopt', 'rosette', 'shen-wasm', 'cli.rkt');
+const LLM_CLI_PATH =
+  process.env.WASM_SUPEROPT_LLM_CLI ||
+  path.resolve(__dirname, '..', 'wasm-superopt', 'llm', 'src', 'cli.ts');
 const ROSETTE_TIMEOUT_MS = 15_000;
+const LLM_TIMEOUT_MS = 90_000;
 const ROSETTE_MAX_OUTPUT_BYTES = 256 * 1024;
 const ALLOWED_SKETCHES = new Set(['auto', 'parity', 'closed-form', 'peephole', 'fib-loop']);
 const DEPRECATED_MODELS = new Set([
@@ -27,32 +30,6 @@ const DEPRECATED_MODELS = new Set([
   'gemini-2.0-pro',
   'gemini-2.0-flash-thinking',
 ]);
-
-function supportsMediumThinking(model: string): boolean {
-  return (
-    model === 'gemini-4-hydrogen' ||
-    model === 'gemini-4-neon' ||
-    model === 'gemini-4-argon' ||
-    model === 'gemini-4-carbon'
-  );
-}
-
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets, or switch Model to "Skip AI (Manual Wasm)" to verify rewrites locally.'
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
 
 // The reverse proxy intercepts 403 -> forbidden.html and 502/503/504 -> warmup.html (rewriting status to 200).
 // Map those upstream codes to proxy-safe HTTP statuses while preserving the original code in JSON.
@@ -87,86 +64,105 @@ interface ProposeRequestBody {
   previousAttempts?: PreviousAttempt[];
 }
 
-const SUPEROPT_SYSTEM_INSTRUCTION = `You are a formal-methods WebAssembly superoptimizer.
-Your goal is to optimize a SINGLE compiled WebAssembly function beyond what a general-purpose O2 compiler can do, while guaranteeing 100% bit-for-bit behavioral equivalence with the original function on ALL valid inputs (including negative integers, zero, and 31-bit signed integer overflow boundaries [-1073741824, 1073741823]).
+function runLlmSuperoptCli(
+  subcommand: 'propose' | 'cegis',
+  payload: Record<string, unknown>
+): Promise<RosetteExecResult> {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(LLM_CLI_PATH)) {
+      resolve({ ok: false, error: `wasm-superopt LLM CLI is missing at ${LLM_CLI_PATH}.` });
+      return;
+    }
 
-CRITICAL SEMANTIC RULES FOR SHEN WASMGC i32 WORKERS:
-1. Input parameters of type i32 are guaranteed to be in the 31-bit signed integer range [-1073741824, 1073741823] (i31ref range).
-2. If the original function throws \`throw $i31_overflow\` when an intermediate or final result leaves [-1073741824, 1073741823], your rewritten Wasm MUST ALSO execute \`throw $i31_overflow\` on the exact same inputs! That lets the caller wrapper bail out safely to IEEE 754 float ($Float).
-   - How to check 31-bit signed overflow on an i32 value in local $tmp:
-     \`local.get $tmp\`, \`i32.const 1\`, \`i32.shl\`, \`i32.const 1\`, \`i32.shr_s\`, \`local.get $tmp\`, \`i32.ne\`, \`if\`, \`throw $i31_overflow\`, \`end\`
-   - Or check 64-bit arithmetic in i64 (\`i64.extend_i32_s\`, compute in i64, check \`< -1073741824 || > 1073741823\`, throw \`$i31_overflow\`, else \`i32.wrap_i64\`) — which is often faster and cleaner!
-3. If the original function diverges (loops forever, e.g. \`even?(-1)\` or \`trap-loop(-1, 0)\`) OR overflows on negative inputs:
-   - Check carefully! For example, in \`even?(N)\` where \`N < 0\`, \`(- N 1)\` counts DOWN toward \`-1073741824\` and throws \`$i31_overflow\` (which bails out to float recursion or stops). If you use a fast O(1) parity formula for \`N >= 0\`, guard it with \`N >= 0\`: for \`N < 0\`, explicitly \`throw $i31_overflow\` OR execute the original loop/recursion so negative inputs match the original behavior! Wait: if the original function on \`N = -1\` throws \`$i31_overflow\` (after counting down to \`-1073741825\`), throwing \`$i31_overflow\` immediately for \`N < 0\` produces the EXACT SAME bailout to the generic \`eqref\` path, EXCEPT if the original returns immediately for \`N < 2\` (like \`fib(N)\`: for \`N < 2\`, \`fib(N) = N\`, so \`fib(-5) = -5\`!). Always read the original WAT carefully!
-4. NEVER introduce undefined behavior (no division by zero, no unguarded negative shifts).
+    const localTsx = path.resolve(__dirname, 'node_modules', '.bin', 'tsx');
+    const cmd = fs.existsSync(localTsx) ? localTsx : 'npx';
+    const args = fs.existsSync(localTsx)
+      ? [LLM_CLI_PATH, subcommand, '--profile', 'shen-wasm', '--stdin']
+      : ['tsx', LLM_CLI_PATH, subcommand, '--profile', 'shen-wasm', '--stdin'];
 
-ALLOWED FLAT WASM INSTRUCTION SET (one instruction per array item in \`instructions\`):
-- Constants: \`i32.const <int>\`, \`i64.const <int>\`
-- Locals (reference parameters by their exact name or index, and declare any new locals in \`extraLocals\`):
-  \`local.get <name>\`, \`local.set <name>\`, \`local.tee <name>\`
-- Globals (only those listed in \`availableGlobals\`):
-  \`global.get $g_true\`, \`global.get $g_false\`, \`global.get $g_nil\`
-- i32 ops: \`i32.add\`, \`i32.sub\`, \`i32.mul\`, \`i32.div_s\`, \`i32.div_u\`, \`i32.rem_s\`, \`i32.rem_u\`, \`i32.and\`, \`i32.or\`, \`i32.xor\`, \`i32.shl\`, \`i32.shr_s\`, \`i32.shr_u\`, \`i32.eqz\`, \`i32.eq\`, \`i32.ne\`, \`i32.lt_s\`, \`i32.lt_u\`, \`i32.gt_s\`, \`i32.gt_u\`, \`i32.le_s\`, \`i32.le_u\`, \`i32.ge_s\`, \`i32.ge_u\`, \`i32.clz\`, \`i32.ctz\`, \`i32.popcnt\`
-- i64 ops (great for exact overflow-safe closed forms and intermediate math!):
-  \`i64.extend_i32_s\`, \`i64.extend_i32_u\`, \`i32.wrap_i64\`,
-  \`i64.add\`, \`i64.sub\`, \`i64.mul\`, \`i64.div_s\`, \`i64.rem_s\`, \`i64.and\`, \`i64.or\`, \`i64.xor\`, \`i64.shl\`, \`i64.shr_s\`, \`i64.shr_u\`, \`i64.eqz\`, \`i64.eq\`, \`i64.ne\`, \`i64.lt_s\`, \`i64.gt_s\`, \`i64.le_s\`, \`i64.ge_s\`
-- Control flow:
-  \`block\`, \`block (result i32)\`, \`block (result eqref)\`,
-  \`loop\`, \`loop (result i32)\`, \`loop (result eqref)\`,
-  \`if\`, \`if (result i32)\`, \`if (result eqref)\`, \`else\`, \`end\`,
-  \`br <depth>\`, \`br_if <depth>\`, \`return\`, \`drop\`, \`select\`, \`nop\`, \`unreachable\`
-- Calls & Exceptions:
-  \`call <fnName>\`, \`return_call <fnName>\` (only functions in \`availableFunctions\`),
-  \`throw $i31_overflow\`
-- Stack discipline: The final stack at function end MUST have exactly one value matching \`resultType\` (\`i32\` or \`eqref\`). Do NOT include the function's final closing \`end\` — the assembler appends it automatically. Every \`block\`, \`loop\`, and \`if\` you open MUST be closed with a matching \`end\`.
-
-Provide a genuine, aggressive, idiosyncratic Wasm optimization (e.g., recursive-to-iterative register loop, O(1) closed-form recurrence with i64 overflow check, bitvector parity reduction, dead try_table elimination, loop unrolling, or overflow-check hoisting) along with structured formal proof obligations.`;
-
-const RESPONSE_SCHEMA = {
-  type: Type.OBJECT,
-  properties: {
-    strategy: {
-      type: Type.STRING,
-      description: 'Short title (4-8 words) of the idiosyncratic Wasm optimization applied.',
-    },
-    explanation: {
-      type: Type.STRING,
-      description: 'Concise technical explanation of why this rewrite is faster than O2 and preserves exact semantics including overflow/edge cases.',
-    },
-    extraLocals: {
-      type: Type.ARRAY,
-      description: 'Additional typed local variables needed beyond function parameters.',
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          name: { type: Type.STRING, description: 'Local name starting with $, e.g. $a, $b, $i, $acc64' },
-          type: { type: Type.STRING, description: 'Must be "i32" or "i64"' },
-        },
-        required: ['name', 'type'],
+    const child = spawn(cmd, args, {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: __dirname,
+      env: {
+        ...process.env,
+        WASM_SUPEROPT_ROSETTE_CLI: ROSETTE_CLI_PATH,
       },
-    },
-    instructions: {
-      type: Type.ARRAY,
-      description: 'Flat sequence of valid Wasm instructions forming the rewritten function body (without the implicit function-closing end).',
-      items: { type: Type.STRING },
-    },
-    proofObligations: {
-      type: Type.OBJECT,
-      properties: {
-        domain: { type: Type.STRING, description: 'Input domain over which equivalence holds, e.g. "∀ N ∈ [-2^30, 2^30 - 1]"' },
-        invariant: { type: Type.STRING, description: 'Loop or relational invariant connecting original and rewritten Wasm states.' },
-        overflowPreservation: { type: Type.STRING, description: 'Argument proving identical $i31_overflow behavior on all boundary inputs.' },
-        steps: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '3 to 5 concise equational/inductive proof steps.',
-        },
-      },
-      required: ['domain', 'invariant', 'overflowPreservation', 'steps'],
-    },
-  },
-  required: ['strategy', 'explanation', 'extraLocals', 'instructions', 'proofObligations'],
-};
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (res: RosetteExecResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+        setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 500);
+      } catch {
+        // ignore
+      }
+      finish({ ok: false, timedOut: true, error: `wasm-superopt LLM ${subcommand} timed out after ${LLM_TIMEOUT_MS / 1000}s.` });
+    }, LLM_TIMEOUT_MS);
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (stdout.length + chunk.length <= ROSETTE_MAX_OUTPUT_BYTES) stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      if (stderr.length + chunk.length <= ROSETTE_MAX_OUTPUT_BYTES) stderr += chunk;
+    });
+    child.on('error', (err: Error) => {
+      finish({ ok: false, error: `Failed to launch wasm-superopt LLM CLI: ${err.message}` });
+    });
+    child.on('close', (code) => {
+      if (timedOut) return;
+      const trimmed = stdout.trim();
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (code === 0 && parsed.ok !== false) {
+          finish({ ok: true, data: parsed });
+        } else {
+          finish({
+            ok: false,
+            error: typeof parsed.error === 'string' ? parsed.error : stderr.trim() || `wasm-superopt LLM exited with code ${code}`,
+          });
+        }
+      } catch {
+        let errText = stderr.trim() || trimmed.slice(0, 240) || `wasm-superopt LLM exited with code ${code}`;
+        try {
+          const parsedErr = JSON.parse(stderr.trim()) as { error?: string };
+          if (typeof parsedErr.error === 'string') errText = parsedErr.error;
+        } catch {
+          // keep raw stderr
+        }
+        finish({ ok: false, error: errText });
+      }
+    });
+
+    try {
+      child.stdin.write(JSON.stringify(payload));
+      child.stdin.end();
+    } catch (e) {
+      finish({ ok: false, error: e instanceof Error ? e.message : 'Failed writing stdin to wasm-superopt LLM CLI.' });
+    }
+  });
+}
 
 function validateProposeBody(body: unknown): { ok: true; data: ProposeRequestBody } | { ok: false; error: string } {
   if (!body || typeof body !== 'object') {
@@ -457,123 +453,44 @@ async function startServer() {
     const { programName, klambdaSource, targetFn, previousAttempts = [], model } = parsed.data;
     const requestedModel = model?.trim() || SUPEROPT_MODEL;
 
-    let ai: GoogleGenAI;
-    try {
-      ai = getGeminiClient();
-    } catch (e) {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
       res.status(safeApiErrorStatus(503)).json({
         ok: false,
         upstreamStatus: 503,
-        error: e instanceof Error ? e.message : 'Gemini API key unavailable.',
+        error:
+          'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets, or switch Model to "Skip AI (Manual Wasm)" to verify rewrites locally.',
       });
       return;
     }
 
-    const feedbackBlock =
-      previousAttempts.length > 0
-        ? `\n\nPREVIOUS REJECTED ATTEMPTS (CEGIS COUNTEREXAMPLE FEEDBACK — YOU MUST FIX EVERY ISSUE BELOW):\n${previousAttempts
-            .map(
-              (a) =>
-                `Attempt #${a.attempt} (${a.strategy}):\n  Failed at: ${a.failureStage}\n  Exact verifier counterexample / error: ${a.failureDetail}\n  Rejected Wasm:\n    ${a.instructions.slice(0, 60).join('\n    ')}`
-            )
-            .join('\n\n')}`
-        : '';
+    const out = await runLlmSuperoptCli('propose', {
+      profile: 'shen-wasm',
+      programName,
+      sourceCode: klambdaSource,
+      targetFn,
+      previousAttempts,
+      model: requestedModel,
+    });
 
-    const userPrompt = [
-      `Program: ${programName}`,
-      `Original KLambda Source:\n${klambdaSource}`,
-      ``,
-      `Target Wasm Function to Superoptimize Directly:`,
-      `- Name: ${targetFn.name} (${targetFn.watName})`,
-      `- Kind: ${targetFn.kind}`,
-      `- Parameters: ${targetFn.params.map((p) => `${p.name}: ${p.type}`).join(', ')}`,
-      `- Return Type: ${targetFn.resultType}`,
-      `- Available Globals: ${targetFn.availableGlobals.join(', ')}`,
-      `- Available Callable Functions: ${targetFn.availableFunctions.map((f) => `${f.name}(${f.params.join(', ')}) -> ${f.result}`).join(', ')}`,
-      ``,
-      `Current O2-Compiled Wasm Body:`,
-      targetFn.originalWat,
-      feedbackBlock,
-      ``,
-      `Propose a faster, provably equivalent Wasm instruction body for ${targetFn.watName}. Double-check stack heights, block/if/loop matching \`end\`s, and exact behavior on negative inputs, 0, 1, and 31-bit signed overflow boundaries [-1073741824, 1073741823].`,
-    ].join('\n');
-
-    try {
-      const requestConfig = {
-        model: requestedModel,
-        contents: userPrompt,
-        config: {
-          systemInstruction: SUPEROPT_SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema: RESPONSE_SCHEMA,
-          ...(supportsMediumThinking(requestedModel)
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
-            : {}),
-        },
-      };
-
-      let response;
-      const backoffsMs = [1000, 2000];
-      for (let attempt = 0; ; attempt++) {
-        try {
-          response = await ai.models.generateContent(requestConfig);
-          break;
-        } catch (err: unknown) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          if (attempt < backoffsMs.length && /\b503\b|UNAVAILABLE/i.test(errMsg)) {
-            await new Promise((r) => setTimeout(r, backoffsMs[attempt]));
-            continue;
-          }
-          throw err;
-        }
-      }
-
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        res.status(safeApiErrorStatus(502)).json({
-          ok: false,
-          upstreamStatus: 502,
-          error: 'Model returned an empty response.',
-        });
-        return;
-      }
-
-      const cleanedJson = rawText
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-
-      let proposal: unknown;
-      try {
-        proposal = JSON.parse(cleanedJson);
-      } catch {
-        res.status(safeApiErrorStatus(502)).json({
-          ok: false,
-          upstreamStatus: 502,
-          error: `Model returned invalid JSON: ${cleanedJson.slice(0, 180)}`,
-        });
-        return;
-      }
-      res.json({ ok: true, model: requestedModel, proposal });
-    } catch (e: unknown) {
-      let msg = e instanceof Error ? e.message : String(e);
-      let upstreamStatus = 502;
-      try {
-        const parsedErr = JSON.parse(msg) as { error?: { message?: string; code?: number; status?: string } };
-        if (parsedErr?.error?.message) {
-          if (typeof parsedErr.error.code === 'number') upstreamStatus = parsedErr.error.code;
-          msg = `${parsedErr.error.code ?? ''} ${parsedErr.error.status ?? ''}: ${parsedErr.error.message}`.trim();
-        }
-      } catch {
-        const statusMatch = msg.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
-        if (statusMatch) upstreamStatus = Number(statusMatch[1]);
-      }
+    if (!out.ok || !out.data) {
+      let msg = out.error ?? 'wasm-superopt LLM proposal failed.';
+      let upstreamStatus = out.timedOut ? 504 : 502;
+      const statusMatch = msg.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+      if (statusMatch) upstreamStatus = Number(statusMatch[1]);
       res.status(safeApiErrorStatus(upstreamStatus)).json({
         ok: false,
         upstreamStatus,
         error: msg,
       });
+      return;
     }
+
+    res.json({
+      ok: true,
+      model: typeof out.data.model === 'string' ? out.data.model : requestedModel,
+      proposal: out.data.proposal,
+    });
   });
 
   // Never let unmatched /api/* routes fall through to SPA HTML (which causes confusing HTTP 200 non-JSON errors)
