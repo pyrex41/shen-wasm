@@ -41,6 +41,7 @@ type ModelMode =
   | 'gemini-3.1-flash-lite'
   | '__custom__'
   | '__rosette__'
+  | '__z3_wasm__'
   | '__skip__';
 
 function formatProofBadge(smt?: SmtVerificationResult): { label: string; isTotal: boolean; isBounded: boolean } {
@@ -192,13 +193,14 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   }, [activeTarget]);
 
   const effectiveModel = useMemo(() => {
-    if (modelMode === '__skip__' || modelMode === '__rosette__') return undefined;
+    if (modelMode === '__skip__' || modelMode === '__rosette__' || modelMode === '__z3_wasm__') return undefined;
     if (modelMode === '__default__') return undefined;
     if (modelMode === '__custom__') return customModelId.trim() || undefined;
     return modelMode;
   }, [modelMode, customModelId]);
 
-  const isSkipAi = modelMode === '__skip__';
+  const isSkipAi = modelMode === '__skip__' || modelMode === '__z3_wasm__';
+  const isZ3WasmMode = modelMode === '__z3_wasm__';
   const isRosetteMode = modelMode === '__rosette__';
 
   function handleSelectProgram(id: string) {
@@ -242,10 +244,13 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     }
 
     if (isSkipAi) {
+      const runZ3Browser = !hasRosette && (isZ3WasmMode || useBrowserZ3);
       setProgressText(
         hasRosette
           ? 'Assembling manual Wasm & running small-step + Z3 SMT + differential verifier...'
-          : 'Assembling manual Wasm & running 3-layer verifier...'
+          : runZ3Browser
+            ? 'Assembling manual Wasm & running Z3 Wasm (Browser SMT) + differential verifier...'
+            : 'Assembling manual Wasm & running 3-layer verifier...'
       );
       try {
         const result = await runManualWasmVerifyAndBenchmark({
@@ -253,6 +258,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
           targetFnName: activeTarget.name,
           rawBodyText: manualWasmBody,
           useRosetteSmt: hasRosette,
+          useBrowserZ3: runZ3Browser,
         });
         setSession(result);
         setLiveAttempts(result.attempts);
@@ -579,6 +585,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
             <option value="__rosette__" disabled={!hasRosette}>
               Rosette + Z3 (Offline SMT Synthesis){!hasRosette ? ' — local server only' : ''}
             </option>
+            <option value="__z3_wasm__">Z3 Wasm (Browser SMT Verifier — Manual Wasm)</option>
             <option value="__custom__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
               Custom model ID...{!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
             </option>

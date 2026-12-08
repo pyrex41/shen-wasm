@@ -588,9 +588,17 @@ export async function runManualWasmVerifyAndBenchmark(params: {
   targetFnName?: string;
   rawBodyText: string;
   useRosetteSmt?: boolean;
+  useBrowserZ3?: boolean;
   apiBaseUrl?: string;
 }): Promise<SuperoptSessionResult> {
-  const { klambdaSource, targetFnName, rawBodyText, useRosetteSmt = false, apiBaseUrl = '' } = params;
+  const {
+    klambdaSource,
+    targetFnName,
+    rawBodyText,
+    useRosetteSmt = false,
+    useBrowserZ3 = false,
+    apiBaseUrl = '',
+  } = params;
   const compiled = compileKLambdaToWasmGC(klambdaSource, { optLevel: 'O2' });
   if (!compiled.ok || !compiled.artifact || !compiled.l7Module) {
     throw new Error(`O2 compilation failed: ${compiled.error ?? 'unknown error'}`);
@@ -677,9 +685,18 @@ export async function runManualWasmVerifyAndBenchmark(params: {
   }
 
   let smtVerification: SmtVerificationResult | undefined;
-  if (useRosetteSmt) {
-    const helperWats = extractHelperWatsForTarget(compiled.l7Module, target.name);
-    smtVerification = await callSmtVerify(apiBaseUrl, target.originalWat, patched.rewrittenWat, helperWats);
+  if (useRosetteSmt || useBrowserZ3) {
+    if (useRosetteSmt) {
+      const helperWats = extractHelperWatsForTarget(compiled.l7Module, target.name);
+      smtVerification = await callSmtVerify(apiBaseUrl, target.originalWat, patched.rewrittenWat, helperWats);
+    } else {
+      smtVerification = await verifyWithZ3Wasm({
+        origWat: target.originalWat,
+        optInstructions: instructions,
+        paramNames: target.params.map((p) => p.name),
+        extraLocals,
+      });
+    }
     if (smtVerification.status === 'sat' && !smtVerification.verified) {
       const attempt: CegisAttemptRecord = {
         attempt: 1,
