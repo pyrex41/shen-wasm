@@ -4,12 +4,20 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  KeyRound,
   Play,
   ShieldCheck,
   Upload,
   XCircle,
 } from 'lucide-react';
 import { compileKLambdaToWasmGC } from '../compiler/pipeline';
+import {
+  type ByokConfig,
+  type ByokProvider,
+  isByokActive,
+  loadByokConfig,
+  saveByokConfig,
+} from '../compiler/superopt/byok';
 import {
   type CegisAttemptRecord,
   runCegisSuperopt,
@@ -76,7 +84,10 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   const [modelMode, setModelMode] = useState<ModelMode>('__default__');
   const [customModelId, setCustomModelId] = useState<string>('');
   const [serverDefaultModel, setServerDefaultModel] = useState<string>('gemini-4-hydrogen');
+  const [hasServerKey, setHasServerKey] = useState<boolean>(false);
   const [hasRosette, setHasRosette] = useState<boolean>(false);
+  const [byokConfig, setByokConfig] = useState<ByokConfig>(() => loadByokConfig());
+  const [showByokPanel, setShowByokPanel] = useState<boolean>(false);
   const [manualWasmBody, setManualWasmBody] = useState<string>('');
   const [isRunning, setIsRunning] = useState(false);
   const [progressText, setProgressText] = useState<string>('');
@@ -88,20 +99,35 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const proxyBase = (
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_SUPEROPT_PROXY_URL ?? ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
   useEffect(() => {
     let active = true;
-    fetch('/api/health')
+    fetch(`${proxyBase}/api/health`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { model?: string; hasRosette?: boolean } | null) => {
+      .then((data: { model?: string; hasRosette?: boolean; hasGeminiKey?: boolean } | null) => {
         if (!active || !data) return;
         if (data.model) setServerDefaultModel(data.model);
         if (typeof data.hasRosette === 'boolean') setHasRosette(data.hasRosette);
+        if (typeof data.hasGeminiKey === 'boolean') setHasServerKey(data.hasGeminiKey);
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, []);
+  }, [proxyBase]);
+
+  function updateByok(patch: Partial<ByokConfig>) {
+    setByokConfig((prev) => {
+      const next = { ...prev, ...patch };
+      saveByokConfig(next);
+      return next;
+    });
+  }
 
   async function handleFileUpload(file: File | null | undefined) {
     if (!file) return;
@@ -247,7 +273,9 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         targetFnName: activeTarget.name,
         model: effectiveModel,
         maxAttempts: 3,
+        apiBaseUrl: proxyBase,
         useRosetteSmt: hasRosette,
+        byok: byokConfig,
         onProgress: (status, attemptsSoFar) => {
           setProgressText(status);
           setLiveAttempts(attemptsSoFar);
@@ -318,6 +346,18 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowByokPanel((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+              isByokActive(byokConfig)
+                ? 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
+                : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            {isByokActive(byokConfig) ? `BYOK (${byokConfig.provider})` : 'AI Compute (BYOK)'}
+          </button>
           {session?.winningArtifact && (
             <button
               type="button"
@@ -349,6 +389,86 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
           </button>
         </div>
       </div>
+
+      {/* Collapsible BYOK / AI Compute Settings */}
+      {showByokPanel && (
+        <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-semibold text-slate-900">Bring Your Own AI Compute (Stored Locally in Browser)</div>
+              <div className="text-slate-600">
+                Calls your chosen provider directly from the browser — keys never touch any third-party server.
+                {hasServerKey
+                  ? ' A server/free-tier proxy is also available when set to None.'
+                  : ' No server proxy is configured on this deployment; use BYOK or "Skip AI (Manual Wasm)".'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowByokPanel(false)}
+              className="px-2.5 py-1 text-slate-600 hover:text-slate-900 bg-white border border-slate-200 rounded-md"
+            >
+              Done
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <label className="space-y-1">
+              <span className="block font-medium text-slate-700">Provider</span>
+              <select
+                value={byokConfig.provider}
+                onChange={(e) => updateByok({ provider: e.target.value as ByokProvider })}
+                className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-slate-900"
+              >
+                <option value="none">{hasServerKey ? 'None (Use Server / Free Proxy)' : 'None (Manual Wasm Only)'}</option>
+                <option value="gemini">Google Gemini API (AI Studio)</option>
+                <option value="openai-compat">OpenAI-Compatible / OpenRouter / Ollama</option>
+              </select>
+            </label>
+
+            {byokConfig.provider !== 'none' && (
+              <>
+                <label className="space-y-1">
+                  <span className="block font-medium text-slate-700">
+                    API Key {byokConfig.provider === 'openai-compat' ? '(optional for Ollama)' : ''}
+                  </span>
+                  <input
+                    type="password"
+                    value={byokConfig.apiKey}
+                    onChange={(e) => updateByok({ apiKey: e.target.value })}
+                    placeholder={byokConfig.provider === 'gemini' ? 'AIza...' : 'sk-...'}
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-md font-mono text-slate-900"
+                  />
+                </label>
+
+                {byokConfig.provider === 'openai-compat' && (
+                  <label className="space-y-1">
+                    <span className="block font-medium text-slate-700">Base URL</span>
+                    <input
+                      type="text"
+                      value={byokConfig.baseUrl ?? ''}
+                      onChange={(e) => updateByok({ baseUrl: e.target.value })}
+                      placeholder="https://openrouter.ai/api/v1 or http://localhost:11434/v1"
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-md font-mono text-slate-900"
+                    />
+                  </label>
+                )}
+
+                <label className="space-y-1">
+                  <span className="block font-medium text-slate-700">Model</span>
+                  <input
+                    type="text"
+                    value={byokConfig.model ?? ''}
+                    onChange={(e) => updateByok({ model: e.target.value })}
+                    placeholder={byokConfig.provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini / qwen2.5-coder'}
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-md font-mono text-slate-900"
+                  />
+                </label>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Contextual Target Selector Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">

@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shen-wasm-superopt-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "GEMINI_MODEL": "gemini-2.5-flash",
+    "DAILY_IP_CAP": "10",
+    "DAILY_GLOBAL_CAP": "200",
+    "ALLOWED_ORIGIN": "*"
+  }
+  // Optional: attach a KV namespace for persistent daily caps, then set your free-tier key:
+  //   wrangler kv namespace create RATE_LIMIT_KV
+  //   wrangler secret put GEMINI_API_KEY
+}

@@ -10,6 +10,7 @@
  */
 
 import { compileKLambdaToWasmGC } from '../pipeline';
+import { isByokActive, proposeViaByok, type ByokConfig } from './byok';
 import type { L7_WasmGCModule, L8_WasmGCArtifact } from '../wasmgc/lower';
 import { instantiateWasmGC } from '../wasmgc/runtime';
 import { verifyWasmEquivalence, type VerificationReport } from './verifier';
@@ -291,16 +292,23 @@ export async function runCegisSuperopt(params: {
   maxAttempts?: number;
   apiBaseUrl?: string;
   useRosetteSmt?: boolean;
+  byok?: ByokConfig;
   onProgress?: (statusText: string, attemptsSoFar: CegisAttemptRecord[]) => void;
 }): Promise<SuperoptSessionResult> {
+  const envProxy = (
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_SUPEROPT_PROXY_URL ?? ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
   const {
     programName,
     klambdaSource,
     targetFnName,
     model,
     maxAttempts = 3,
-    apiBaseUrl = '',
+    apiBaseUrl = envProxy,
     useRosetteSmt = false,
+    byok,
     onProgress,
   } = params;
 
@@ -329,14 +337,22 @@ export async function runCegisSuperopt(params: {
     );
 
     const tLlm = performance.now();
-    const res = await fetch(`${apiBaseUrl}/api/superopt/propose`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    let payload: {
+      ok: boolean;
+      model?: string;
+      proposal?: SuperoptProposal;
+      error?: string;
+    };
+    let httpOk = true;
+    let httpStatus = 200;
+
+    if (isByokActive(byok)) {
+      const byokRes = await proposeViaByok({
+        config: byok!,
         programName,
         klambdaSource,
-        ...(model?.trim() ? { model: model.trim() } : {}),
         targetFn: target,
+        modelOverride: model?.trim() || undefined,
         previousAttempts: attempts.map((a) => ({
           attempt: a.attempt,
           strategy: a.strategy,
@@ -344,44 +360,59 @@ export async function runCegisSuperopt(params: {
           failureStage: a.failureStage ?? 'Verification',
           failureDetail: a.failureDetail ?? 'Unknown failure',
         })),
-      }),
-    });
+      });
+      payload = byokRes.ok
+        ? { ok: true, model: byokRes.model, proposal: byokRes.proposal }
+        : { ok: false, error: byokRes.error };
+    } else {
+      const res = await fetch(`${apiBaseUrl}/api/superopt/propose`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          programName,
+          klambdaSource,
+          ...(model?.trim() ? { model: model.trim() } : {}),
+          targetFn: target,
+          previousAttempts: attempts.map((a) => ({
+            attempt: a.attempt,
+            strategy: a.strategy,
+            instructions: a.instructions,
+            failureStage: a.failureStage ?? 'Verification',
+            failureDetail: a.failureDetail ?? 'Unknown failure',
+          })),
+        }),
+      });
+      httpOk = res.ok;
+      httpStatus = res.status;
 
-    const rawBody = await res.text();
-    const contentType = res.headers.get('content-type') ?? '';
-    let payload: {
-      ok: boolean;
-      model?: string;
-      proposal?: SuperoptProposal;
-      error?: string;
-    };
-    try {
-      payload = JSON.parse(rawBody) as {
-        ok: boolean;
-        model?: string;
-        proposal?: SuperoptProposal;
-        error?: string;
-      };
-    } catch {
-      const looksHtml = /^\s*</.test(rawBody) || contentType.includes('text/html');
-      const titleMatch = rawBody.match(/<title[^>]*>([^<]+)<\/title>/i);
-      const htmlHint = titleMatch ? ` (${titleMatch[1].trim()})` : '';
-      payload = {
-        ok: false,
-        error: looksHtml
-          ? `The superoptimizer backend (/api/superopt/propose) returned HTML${htmlHint} instead of JSON (HTTP ${res.status}). Retry in a moment, or switch Model to "Skip AI (Manual Wasm)" to verify rewrites locally.`
-          : `Unexpected non-JSON response from /api/superopt/propose (HTTP ${res.status}${contentType ? `, ${contentType}` : ''}): ${rawBody.slice(0, 160) || '(empty body)'}`,
-      };
+      const rawBody = await res.text();
+      const contentType = res.headers.get('content-type') ?? '';
+      try {
+        payload = JSON.parse(rawBody) as {
+          ok: boolean;
+          model?: string;
+          proposal?: SuperoptProposal;
+          error?: string;
+        };
+      } catch {
+        const looksHtml = /^\s*</.test(rawBody) || contentType.includes('text/html');
+        payload = {
+          ok: false,
+          error: looksHtml
+            ? `No AI backend is configured on this static deployment. Open "AI Compute (BYOK)" to use your own Gemini / OpenAI-compatible / Ollama key, or switch Model to "Skip AI (Manual Wasm)".`
+            : `Unexpected non-JSON response from /api/superopt/propose (HTTP ${res.status}${contentType ? `, ${contentType}` : ''}): ${rawBody.slice(0, 160) || '(empty body)'}`,
+        };
+      }
     }
     const llmMs = performance.now() - tLlm;
 
-    if (!res.ok || !payload.ok || !payload.proposal) {
+    if (!httpOk || !payload.ok || !payload.proposal) {
       return {
         ok: false,
         verified: false,
         target,
         attempts,
-        error: payload.error ?? `Superopt API request failed with HTTP ${res.status}`,
+        error: payload.error ?? `Superopt API request failed with HTTP ${httpStatus}`,
       };
     }
 
