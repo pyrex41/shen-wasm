@@ -87,6 +87,8 @@ export const OP = {
   REF_IS_NULL: 0xd1,
   REF_FUNC: 0xd2,
   REF_EQ: 0xd3,
+  SELECT: 0x1b,
+  SELECT_T: 0x1c,
   GC_PREFIX: 0xfb,
 } as const;
 

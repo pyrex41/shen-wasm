@@ -1769,10 +1769,427 @@ export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Pro
         return optimizeLet(a.name, init, body);
       }
 
-      const functions: L6_Function[] = prog.functions.map((f) => ({
-        ...f,
-        body: optA(f.body),
-      }));
+      interface FlowEnv {
+        knownTrue: Set<string>;
+        knownFalse: Set<string>;
+        consHead: Map<string, string>;
+        consTail: Map<string, string>;
+        alias: Map<string, L6_Atom>;
+      }
+
+      const PURE_PRED_PRIMS = new Set(['cons?', 'number?', 'string?', 'symbol?', 'absvector?', 'empty?']);
+      const PURE_CMP_PRIMS = new Set(['<', '>', '<=', '>=', '=']);
+
+      function resolveAtom(a: L6_Atom, env: FlowEnv): L6_Atom {
+        let cur = a;
+        for (let i = 0; i < 8 && cur.tag === 'VarRef'; i++) {
+          const next = env.alias.get(cur.name);
+          if (!next) break;
+          cur = next;
+        }
+        return cur;
+      }
+
+      function atomKey(a: L6_Atom): string {
+        switch (a.tag) {
+          case 'VarRef': return `V:${a.name}`;
+          case 'EnvRef': return `E:${a.index}`;
+          case 'Nil': return 'Nil';
+          case 'Bool': return `B:${a.value}`;
+          case 'Num': return `N:${a.value}`;
+          case 'SymLit': return `S:${a.name}`;
+          case 'Str': return `Str:${JSON.stringify(a.value)}`;
+        }
+      }
+
+      function canonicalTestKey(t: L6_Test): string | null {
+        if (t.kind === 'EqFast') {
+          const k0 = atomKey(t.left);
+          const k1 = atomKey(t.right);
+          return k0 <= k1 ? `eq:${k0}:${k1}` : `eq:${k1}:${k0}`;
+        }
+        if (t.kind === 'PrimTest') {
+          if (t.args.length === 1 && PURE_PRED_PRIMS.has(t.prim)) {
+            return `${t.prim}:${atomKey(t.args[0])}`;
+          }
+          if (t.args.length === 2 && PURE_CMP_PRIMS.has(t.prim)) {
+            const k0 = atomKey(t.args[0]);
+            const k1 = atomKey(t.args[1]);
+            if (t.prim === '=') return k0 <= k1 ? `eq:${k0}:${k1}` : `eq:${k1}:${k0}`;
+            return `${t.prim}:${k0}:${k1}`;
+          }
+        }
+        if (t.kind === 'Atom' && t.atom.tag === 'VarRef') {
+          return `var:${t.atom.name}`;
+        }
+        return null;
+      }
+
+      function resolveTest(t: L6_Test, env: FlowEnv): L6_Test {
+        if (t.kind === 'Atom') return { kind: 'Atom', atom: resolveAtom(t.atom, env) };
+        if (t.kind === 'EqFast') {
+          return { kind: 'EqFast', left: resolveAtom(t.left, env), right: resolveAtom(t.right, env), reason: t.reason };
+        }
+        return { kind: 'PrimTest', prim: t.prim, args: t.args.map((a) => resolveAtom(a, env)) };
+      }
+
+      function cloneEnv(env: FlowEnv): FlowEnv {
+        return {
+          knownTrue: new Set(env.knownTrue),
+          knownFalse: new Set(env.knownFalse),
+          consHead: new Map(env.consHead),
+          consTail: new Map(env.consTail),
+          alias: new Map(env.alias),
+        };
+      }
+
+      function flowOptC(c: L6_CExpr, env: FlowEnv): L6_CExpr {
+        switch (c.tag) {
+          case 'Atom':
+            return { tag: 'Atom', atom: resolveAtom(c.atom, env) };
+          case 'MakeClosure':
+            return { tag: 'MakeClosure', fnId: c.fnId, captures: c.captures.map((a) => resolveAtom(a, env)) };
+          case 'TrapCall':
+            return { tag: 'TrapCall', thunk: resolveAtom(c.thunk, env), handler: resolveAtom(c.handler, env) };
+          case 'TryInline':
+            return {
+              tag: 'TryInline',
+              body: flowOptA(c.body, cloneEnv(env)),
+              errVar: c.errVar,
+              handlerBody: c.handlerBody ? flowOptA(c.handlerBody, cloneEnv(env)) : undefined,
+              handlerExpr: c.handlerExpr ? resolveAtom(c.handlerExpr, env) : undefined,
+            };
+          case 'EqFast':
+            return { tag: 'EqFast', left: resolveAtom(c.left, env), right: resolveAtom(c.right, env), reason: c.reason };
+          case 'PrimCall':
+            return { tag: 'PrimCall', prim: c.prim, args: c.args.map((a) => resolveAtom(a, env)) };
+          case 'DirectCall':
+            return { tag: 'DirectCall', fn: c.fn, args: c.args.map((a) => resolveAtom(a, env)), tail: c.tail };
+          case 'ClosureCall':
+            return {
+              tag: 'ClosureCall',
+              callee: resolveAtom(c.callee, env),
+              arg: resolveAtom(c.arg, env),
+              tail: c.tail,
+            };
+          case 'If': {
+            const test = resolveTest(c.test, env);
+            const key = canonicalTestKey(test);
+            const tEnv = cloneEnv(env);
+            const fEnv = cloneEnv(env);
+            if (key) {
+              tEnv.knownTrue.add(key);
+              fEnv.knownFalse.add(key);
+              if (test.kind === 'PrimTest' && test.prim === 'cons?' && test.args.length === 1) {
+                const ak = atomKey(test.args[0]);
+                tEnv.knownFalse.add(ak <= 'Nil' ? `eq:${ak}:Nil` : `eq:Nil:${ak}`);
+              } else if (test.kind === 'EqFast' && (test.left.tag === 'Nil' || test.right.tag === 'Nil')) {
+                const other = test.left.tag === 'Nil' ? test.right : test.left;
+                tEnv.knownFalse.add(`cons?:${atomKey(other)}`);
+              }
+            }
+            return {
+              tag: 'If',
+              test,
+              conseq: flowOptA(c.conseq, tEnv),
+              alt: flowOptA(c.alt, fEnv),
+            };
+          }
+        }
+      }
+
+      function flowOptA(a: L6_AExpr, env: FlowEnv): L6_AExpr {
+        if (a.tag === 'Halt') {
+          if (a.expr.tag === 'If') {
+            const test = resolveTest(a.expr.test, env);
+            const key = canonicalTestKey(test);
+            if (key && env.knownTrue.has(key)) {
+              constFolded++;
+              return flowOptA(a.expr.conseq, env);
+            }
+            if (key && env.knownFalse.has(key)) {
+              constFolded++;
+              return flowOptA(a.expr.alt, env);
+            }
+          }
+          return { tag: 'Halt', expr: flowOptC(a.expr, env) };
+        }
+
+        // Let binding
+        if (a.init.tag === 'If') {
+          const test = resolveTest(a.init.test, env);
+          const key = canonicalTestKey(test);
+          if (key && (env.knownTrue.has(key) || env.knownFalse.has(key))) {
+            const chosen = flowOptA(env.knownTrue.has(key) ? a.init.conseq : a.init.alt, cloneEnv(env));
+            const rest = flowOptA(a.body, cloneEnv(env));
+            if (!wouldCapture(chosen, rest)) {
+              constFolded++;
+              return spliceLetContinuation(chosen, a.name, rest);
+            }
+          }
+        }
+
+        const init = flowOptC(a.init, env);
+
+        // CSE for hd/tl on the same VarRef in a dominated region
+        if (
+          init.tag === 'PrimCall' &&
+          (init.prim === 'hd' || init.prim === 'tl') &&
+          init.args.length === 1 &&
+          init.args[0].tag === 'VarRef'
+        ) {
+          const targetVar = init.args[0].name;
+          const map = init.prim === 'hd' ? env.consHead : env.consTail;
+          const existing = map.get(targetVar);
+          if (existing) {
+            deadLetsEliminated++;
+            const nextEnv = cloneEnv(env);
+            nextEnv.alias.set(a.name, { tag: 'VarRef', name: existing });
+            return flowOptA(a.body, nextEnv);
+          }
+          const nextEnv = cloneEnv(env);
+          (init.prim === 'hd' ? nextEnv.consHead : nextEnv.consTail).set(targetVar, a.name);
+          return optimizeLet(a.name, init, flowOptA(a.body, nextEnv));
+        }
+
+        const body = flowOptA(a.body, env);
+        return optimizeLet(a.name, init, body);
+      }
+
+      const emptyFlowEnv = (): FlowEnv => ({
+        knownTrue: new Set(),
+        knownFalse: new Set(),
+        consHead: new Map(),
+        consTail: new Map(),
+        alias: new Map(),
+      });
+
+      const functions: L6_Function[] = prog.functions.map((f) => {
+        const body1 = optA(f.body);
+        const body2 = optLevel === 'O2' ? flowOptA(body1, emptyFlowEnv()) : body1;
+        return { ...f, body: body2 };
+      });
+
+      // O2 Optimization: Tail-Recursion Modulo Cons (TRMC) for simple list builders
+      // Transforms (cons head (self args...)) in tail position into an O(1)-stack
+      // tail-recursive accumulator worker + $trmc_revappend (preserving immutable $Cons
+      // and exact left-to-right evaluation order).
+      if (optLevel === 'O2') {
+        const TRMC_REVAPPEND = '$trmc_revappend';
+        let trmcTmpId = 0;
+        const trmcWorkers: L6_Function[] = [];
+
+        const cExprContainsSelfOrTrap = (c: L6_CExpr, fnName: string): boolean => {
+          if (c.tag === 'TryInline' || c.tag === 'TrapCall') return true;
+          if (c.tag === 'DirectCall') return c.fn === fnName;
+          if (c.tag === 'If') {
+            return aExprContainsSelfOrTrap(c.conseq, fnName) || aExprContainsSelfOrTrap(c.alt, fnName);
+          }
+          return false;
+        };
+
+        const aExprContainsSelfOrTrap = (a: L6_AExpr, fnName: string): boolean => {
+          if (a.tag === 'Halt') return cExprContainsSelfOrTrap(a.expr, fnName);
+          return cExprContainsSelfOrTrap(a.init, fnName) || aExprContainsSelfOrTrap(a.body, fnName);
+        };
+
+        const checkTrmc = (a: L6_AExpr, fnName: string): { ok: boolean; sites: number } => {
+          if (a.tag === 'Let') {
+            if (a.init.tag === 'DirectCall' && a.init.fn === fnName) {
+              if (
+                !a.init.tail &&
+                a.body.tag === 'Halt' &&
+                a.body.expr.tag === 'PrimCall' &&
+                a.body.expr.prim === 'cons' &&
+                a.body.expr.args.length === 2 &&
+                a.body.expr.args[1].tag === 'VarRef' &&
+                a.body.expr.args[1].name === a.name &&
+                !(a.body.expr.args[0].tag === 'VarRef' && a.body.expr.args[0].name === a.name)
+              ) {
+                return { ok: true, sites: 1 };
+              }
+              return { ok: false, sites: 0 };
+            }
+            if (cExprContainsSelfOrTrap(a.init, fnName)) return { ok: false, sites: 0 };
+            return checkTrmc(a.body, fnName);
+          }
+          // Halt
+          if (a.expr.tag === 'If') {
+            const cRes = checkTrmc(a.expr.conseq, fnName);
+            if (!cRes.ok) return { ok: false, sites: 0 };
+            const aRes = checkTrmc(a.expr.alt, fnName);
+            if (!aRes.ok) return { ok: false, sites: 0 };
+            return { ok: true, sites: cRes.sites + aRes.sites };
+          }
+          if (a.expr.tag === 'DirectCall' && a.expr.fn === fnName) {
+            return a.expr.tail ? { ok: true, sites: 0 } : { ok: false, sites: 0 };
+          }
+          if (cExprContainsSelfOrTrap(a.expr, fnName)) return { ok: false, sites: 0 };
+          return { ok: true, sites: 0 };
+        };
+
+        const rewriteTrmc = (a: L6_AExpr, fnName: string, workerName: string, accName: string): L6_AExpr => {
+          if (a.tag === 'Let') {
+            if (
+              a.init.tag === 'DirectCall' &&
+              a.init.fn === fnName &&
+              a.body.tag === 'Halt' &&
+              a.body.expr.tag === 'PrimCall' &&
+              a.body.expr.prim === 'cons'
+            ) {
+              const headAtom = a.body.expr.args[0];
+              const nextAcc = `$trmc_acc_${trmcTmpId++}`;
+              return {
+                tag: 'Let',
+                name: nextAcc,
+                init: { tag: 'PrimCall', prim: 'cons', args: [headAtom, { tag: 'VarRef', name: accName }] },
+                body: {
+                  tag: 'Halt',
+                  expr: {
+                    tag: 'DirectCall',
+                    fn: workerName,
+                    args: [...a.init.args, { tag: 'VarRef', name: nextAcc }],
+                    tail: true,
+                  },
+                },
+              };
+            }
+            return {
+              tag: 'Let',
+              name: a.name,
+              init: a.init,
+              body: rewriteTrmc(a.body, fnName, workerName, accName),
+            };
+          }
+          // Halt
+          if (a.expr.tag === 'If') {
+            return {
+              tag: 'Halt',
+              expr: {
+                tag: 'If',
+                test: a.expr.test,
+                conseq: rewriteTrmc(a.expr.conseq, fnName, workerName, accName),
+                alt: rewriteTrmc(a.expr.alt, fnName, workerName, accName),
+              },
+            };
+          }
+          if (a.expr.tag === 'DirectCall' && a.expr.fn === fnName) {
+            return {
+              tag: 'Halt',
+              expr: {
+                tag: 'DirectCall',
+                fn: workerName,
+                args: [...a.expr.args, { tag: 'VarRef', name: accName }],
+                tail: true,
+              },
+            };
+          }
+          if (a.expr.tag === 'Atom') {
+            return {
+              tag: 'Halt',
+              expr: {
+                tag: 'DirectCall',
+                fn: TRMC_REVAPPEND,
+                args: [{ tag: 'VarRef', name: accName }, a.expr.atom],
+                tail: true,
+              },
+            };
+          }
+          const baseVar = `$trmc_base_${trmcTmpId++}`;
+          return {
+            tag: 'Let',
+            name: baseVar,
+            init: a.expr,
+            body: {
+              tag: 'Halt',
+              expr: {
+                tag: 'DirectCall',
+                fn: TRMC_REVAPPEND,
+                args: [{ tag: 'VarRef', name: accName }, { tag: 'VarRef', name: baseVar }],
+                tail: true,
+              },
+            },
+          };
+        };
+
+        for (let i = 0; i < functions.length; i++) {
+          const fn = functions[i];
+          if (fn.kind !== 'defun' || fn.hasEnv || fn.name.startsWith('$')) continue;
+          const res = checkTrmc(fn.body, fn.name);
+          if (!res.ok || res.sites === 0) continue;
+
+          const workerName = `${fn.name}$trmc`;
+          const accName = '$trmc_acc';
+          const workerBody = rewriteTrmc(fn.body, fn.name, workerName, accName);
+          trmcWorkers.push({
+            tag: 'Fn',
+            name: workerName,
+            kind: 'defun',
+            hasEnv: false,
+            params: [...fn.params, accName],
+            body: workerBody,
+          });
+          functions[i] = {
+            ...fn,
+            body: {
+              tag: 'Halt',
+              expr: {
+                tag: 'DirectCall',
+                fn: workerName,
+                args: [...fn.params.map((p): L6_Atom => ({ tag: 'VarRef', name: p })), { tag: 'Nil' }],
+                tail: true,
+              },
+            },
+          };
+        }
+
+        if (trmcWorkers.length > 0) {
+          functions.push({
+            tag: 'Fn',
+            name: TRMC_REVAPPEND,
+            kind: 'defun',
+            hasEnv: false,
+            params: ['$ra_acc', '$ra_tail'],
+            body: {
+              tag: 'Halt',
+              expr: {
+                tag: 'If',
+                test: { kind: 'PrimTest', prim: 'cons?', args: [{ tag: 'VarRef', name: '$ra_acc' }] },
+                conseq: {
+                  tag: 'Let',
+                  name: '$ra_h',
+                  init: { tag: 'PrimCall', prim: 'hd', args: [{ tag: 'VarRef', name: '$ra_acc' }] },
+                  body: {
+                    tag: 'Let',
+                    name: '$ra_t',
+                    init: { tag: 'PrimCall', prim: 'tl', args: [{ tag: 'VarRef', name: '$ra_acc' }] },
+                    body: {
+                      tag: 'Let',
+                      name: '$ra_next',
+                      init: {
+                        tag: 'PrimCall',
+                        prim: 'cons',
+                        args: [{ tag: 'VarRef', name: '$ra_h' }, { tag: 'VarRef', name: '$ra_tail' }],
+                      },
+                      body: {
+                        tag: 'Halt',
+                        expr: {
+                          tag: 'DirectCall',
+                          fn: TRMC_REVAPPEND,
+                          args: [{ tag: 'VarRef', name: '$ra_t' }, { tag: 'VarRef', name: '$ra_next' }],
+                          tail: true,
+                        },
+                      },
+                    },
+                  },
+                },
+                alt: { tag: 'Halt', expr: { tag: 'Atom', atom: { tag: 'VarRef', name: '$ra_tail' } } },
+              },
+            },
+          });
+          functions.push(...trmcWorkers);
+        }
+      }
 
       const i32Workers = optLevel === 'O2' ? analyzeI32Workers(functions) : {};
 

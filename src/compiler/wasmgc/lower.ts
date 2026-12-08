@@ -631,6 +631,14 @@ export function makePass7LowerToWasmGC(
           return undefined;
         };
 
+        const knownConsStack: Array<Set<string>> = [new Set()];
+        const isKnownCons = (varName: string): boolean => {
+          for (let i = knownConsStack.length - 1; i >= 0; i--) {
+            if (knownConsStack[i].has(varName)) return true;
+          }
+          return false;
+        };
+
         const bytes: number[] = [];
         const wat: string[] = [];
 
@@ -804,6 +812,14 @@ export function makePass7LowerToWasmGC(
             }
             const cLoc = allocLocal(`$cons_${arg.name}_${locals.length}`, refNullType(TYPE_IDX.CONS), '(ref null $Cons)');
             consCacheStack[consCacheStack.length - 1].set(arg.name, cLoc);
+            if (isKnownCons(arg.name)) {
+              consCastsEliminated++;
+              emitAtom(arg);
+              emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], 'ref.cast (ref $Cons) ;; flow-proven cons');
+              emit([OP.LOCAL_TEE, ...uleb128(cLoc)], `local.tee $cons_${sanitizeWatName(arg.name).slice(1)}`);
+              emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
+              return;
+            }
             emitAtom(arg);
             emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
             emit([OP.I32_EQZ], 'i32.eqz');
@@ -1709,20 +1725,85 @@ export function makePass7LowerToWasmGC(
               }
               break;
             }
-            case 'If':
+            case 'If': {
+              // O2: Unboxed i31 fast-path with branchless select for untyped 2-arg comparisons
+              // e.g. (if (> X Y) X Y) -> returns original eqref without re-boxing!
+              if (
+                isO2 &&
+                c.test.kind === 'PrimTest' &&
+                (c.test.prim === '<' || c.test.prim === '>' || c.test.prim === '<=' || c.test.prim === '>=') &&
+                c.test.args.length === 2 &&
+                c.conseq.tag === 'Halt' &&
+                c.conseq.expr.tag === 'Atom' &&
+                c.alt.tag === 'Halt' &&
+                c.alt.expr.tag === 'Atom' &&
+                (c.test.args[0].tag === 'VarRef' || (c.test.args[0].tag === 'Num' && Number.isInteger(c.test.args[0].value))) &&
+                (c.test.args[1].tag === 'VarRef' || (c.test.args[1].tag === 'Num' && Number.isInteger(c.test.args[1].value)))
+              ) {
+                const a0 = c.test.args[0];
+                const a1 = c.test.args[1];
+                const cmpOp =
+                  c.test.prim === '<' ? OP.I32_LT_S :
+                  c.test.prim === '>' ? OP.I32_GT_S :
+                  c.test.prim === '<=' ? OP.I32_LE_S : OP.I32_GE_S;
+                const cmpWat =
+                  c.test.prim === '<' ? 'i32.lt_s' :
+                  c.test.prim === '>' ? 'i32.gt_s' :
+                  c.test.prim === '<=' ? 'i32.le_s' : 'i32.ge_s';
+
+                emitAtom(a0);
+                emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+                emitAtom(a1);
+                emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+                emit([OP.I32_AND], 'i32.and');
+                emit([OP.IF, VAL.EQREF], 'if (result eqref) ;; i31 branchless select fast-path');
+                emitAtom(c.conseq.expr.atom);
+                emitAtom(c.alt.expr.atom);
+                emitAtom(a0);
+                emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
+                emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
+                emitAtom(a1);
+                emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
+                emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
+                emit([cmpOp], `  ${cmpWat}`);
+                emit([OP.SELECT_T, 0x01, VAL.EQREF], '  select (result eqref)');
+                emit([OP.ELSE], 'else');
+                emitTestI32(c.test);
+                emit([OP.IF, VAL.EQREF], '  if (result eqref)');
+                emitAtom(c.conseq.expr.atom);
+                emit([OP.ELSE], '  else');
+                emitAtom(c.alt.expr.atom);
+                emit([OP.END], '  end');
+                emit([OP.END], 'end');
+                break;
+              }
+
               emitTestI32(c.test);
               emit([OP.IF, VAL.EQREF], 'if (result eqref)');
               loopDepth++;
               consCacheStack.push(new Map());
+              const provenCons =
+                isO2 &&
+                c.test.kind === 'PrimTest' &&
+                c.test.prim === 'cons?' &&
+                c.test.args.length === 1 &&
+                c.test.args[0].tag === 'VarRef'
+                  ? new Set([c.test.args[0].name])
+                  : new Set<string>();
+              knownConsStack.push(provenCons);
               emitAExpr(c.conseq, tailPos);
+              knownConsStack.pop();
               consCacheStack.pop();
               emit([OP.ELSE], 'else');
               consCacheStack.push(new Map());
+              knownConsStack.push(new Set());
               emitAExpr(c.alt, tailPos);
+              knownConsStack.pop();
               consCacheStack.pop();
               loopDepth--;
               emit([OP.END], 'end');
               break;
+            }
           }
         };
 
