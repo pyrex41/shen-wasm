@@ -460,7 +460,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
                     type="text"
                     value={byokConfig.model ?? ''}
                     onChange={(e) => updateByok({ model: e.target.value })}
-                    placeholder={byokConfig.provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini / qwen2.5-coder'}
+                    placeholder={byokConfig.provider === 'gemini' ? 'gemini-3.5-flash-lite' : 'gpt-4o-mini / qwen2.5-coder'}
                     className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-md font-mono text-slate-900"
                   />
                 </label>

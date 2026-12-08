@@ -81,10 +81,10 @@ export default {
     }
 
     const apiKey = env.GEMINI_API_KEY?.trim();
-    const model = env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+    const defaultModel = env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 
     if (url.pathname === '/api/health' && request.method === 'GET') {
-      return json({ ok: true, model, hasGeminiKey: Boolean(apiKey), hasRosette: false, cappedFreeTier: true }, 200, headers);
+      return json({ ok: true, model: defaultModel, hasGeminiKey: Boolean(apiKey), hasRosette: false, cappedFreeTier: true }, 200, headers);
     }
 
     if (url.pathname === '/api/superopt/propose' && request.method === 'POST') {
@@ -105,14 +105,20 @@ export default {
       const body = (await request.json().catch(() => null)) as {
         programName?: string;
         klambdaSource?: string;
+        model?: string;
         targetFn?: { name: string; watName: string; originalWat: string };
       } | null;
       if (!body?.targetFn?.originalWat) {
         return json({ ok: false, error: 'Invalid propose payload.' }, 400, headers);
       }
 
+      const requestedModel =
+        typeof body.model === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(body.model.trim())
+          ? body.model.trim()
+          : defaultModel;
+
       const prompt = `Program: ${body.programName ?? 'unnamed'}\nOriginal KLambda:\n${body.klambdaSource ?? ''}\n\nTarget WAT (${body.targetFn.watName}):\n${body.targetFn.originalWat}`;
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(requestedModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const upstream = await fetch(geminiUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -133,7 +139,7 @@ export default {
       const text = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
       try {
         const proposal = JSON.parse(text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, ''));
-        return json({ ok: true, model, proposal }, 200, headers);
+        return json({ ok: true, model: requestedModel, proposal }, 200, headers);
       } catch {
         return json({ ok: false, error: 'Model returned invalid JSON.' }, 502, headers);
       }

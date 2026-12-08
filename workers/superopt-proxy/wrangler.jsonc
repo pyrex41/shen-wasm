@@ -4,7 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-01-01",
   "vars": {
-    "GEMINI_MODEL": "gemini-2.5-flash",
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
     "DAILY_IP_CAP": "10",
     "DAILY_GLOBAL_CAP": "200",
     "ALLOWED_ORIGIN": "*"
