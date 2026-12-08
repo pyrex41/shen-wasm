@@ -246,7 +246,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
           const result = await runManualWasmVerifyAndBenchmark({
             klambdaSource: activeProgram.source,
             targetFnName: hitTarget.name,
-            manualBody,
+            rawBodyText: manualBody,
             useBrowserZ3: false,
             onProgress: (status, attemptsSoFar) => {
               setProgressText(status);

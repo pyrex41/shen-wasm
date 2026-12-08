@@ -37,9 +37,10 @@ function getParamName(target: TargetFuncDescriptor, idx: number): string {
  * Pattern #1: 2nd-order linear recurrence f(n) = (n < 2) ? n : f(n-1) + f(n-2)
  */
 function matchFibRecurrence(target: TargetFuncDescriptor): SuperoptProposal | null {
-  if (target.paramCount !== 1) return null;
+  if (target.params.length !== 1) return null;
   const wat = target.originalWat;
-  const selfCallRe = new RegExp(`call\\s+\\$${target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g');
+  const selfName = target.watName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const selfCallRe = new RegExp(`call\\s+${selfName}\\b`, 'g');
   const calls = wat.match(selfCallRe);
   if (!calls || calls.length !== 2) return null;
   if (!wat.includes('i32.const 2') || !wat.includes('i32.lt_s') || !wat.includes('i32.add')) {
@@ -119,9 +120,10 @@ function matchFibRecurrence(target: TargetFuncDescriptor): SuperoptProposal | nu
  * Pattern #1: 3rd-order linear recurrence f(n) = (n < 2) ? 0 : (n == 2) ? 1 : f(n-1) + f(n-2) + f(n-3)
  */
 function matchTribRecurrence(target: TargetFuncDescriptor): SuperoptProposal | null {
-  if (target.paramCount !== 1) return null;
+  if (target.params.length !== 1) return null;
   const wat = target.originalWat;
-  const selfCallRe = new RegExp(`call\\s+\\$${target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g');
+  const selfName = target.watName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const selfCallRe = new RegExp(`call\\s+${selfName}\\b`, 'g');
   const calls = wat.match(selfCallRe);
   if (!calls || calls.length !== 3) return null;
   if (!wat.includes('i32.const 3') || !wat.includes('i32.add')) return null;
@@ -226,7 +228,7 @@ function matchTribRecurrence(target: TargetFuncDescriptor): SuperoptProposal | n
  * Pattern #4: Arithmetic series accumulator sum-to(n, acc) = (n < 1) ? acc : sum-to(n - 1, acc + n)
  */
 function matchSumToLoop(target: TargetFuncDescriptor): SuperoptProposal | null {
-  if (target.paramCount !== 2) return null;
+  if (target.params.length !== 2) return null;
   const wat = target.originalWat;
   if (!wat.includes('loop') || !wat.includes('i32.add') || !wat.includes('i32.sub')) return null;
   if (!wat.includes('i32.const 1') || !wat.includes('i32.lt_s')) return null;
@@ -289,7 +291,7 @@ function matchSumToLoop(target: TargetFuncDescriptor): SuperoptProposal | null {
  * Pattern #5: Mutual tail-call parity even?(n) / odd?(n) -> O(1) bitmask
  */
 function matchParityMutualRecursion(target: TargetFuncDescriptor): SuperoptProposal | null {
-  if (target.paramCount !== 1) return null;
+  if (target.params.length !== 1) return null;
   const wat = target.originalWat;
   if (!wat.includes('return_call') && !wat.includes('call ')) return null;
   if (!wat.includes('i32.eqz') && !wat.includes('i32.eq')) return null;
@@ -298,16 +300,34 @@ function matchParityMutualRecursion(target: TargetFuncDescriptor): SuperoptPropo
 
   const isOdd = /odd/i.test(target.name);
   const p0 = getParamName(target, 0);
+  const isBoxedBool = target.resultType !== 'i32';
+  const parityInstrs = isBoxedBool
+    ? [
+        `local.get ${p0}`,
+        'i32.const 1',
+        'i32.and',
+        ...(isOdd ? [] : ['i32.eqz']),
+        'if (result eqref)',
+        '  global.get $g_true',
+        'else',
+        '  global.get $g_false',
+        'end',
+      ]
+    : [`local.get ${p0}`, 'i32.const 1', 'i32.and', ...(isOdd ? [] : ['i32.eqz'])];
+
   return {
     strategy: 'Pattern #5: Mutual Tail-Call Parity → O(1) Bitmask',
     explanation:
-      'Detected mutual tail-call parity recursion decrementing N by 1 until 0. Replaced O(N) tail calls with O(1) bitmask (N & 1) for N >= 0.',
+      'Detected mutual tail-call parity recursion decrementing N by 1 until 0. Replaced O(N) tail calls with O(1) bitmask (N & 1) with negative-input overflow guard.',
     extraLocals: [],
     instructions: [
       `local.get ${p0}`,
-      'i32.const 1',
-      'i32.and',
-      ...(isOdd ? [] : ['i32.eqz']),
+      'i32.const 0',
+      'i32.lt_s',
+      'if',
+      '  throw $i31_overflow',
+      'end',
+      ...parityInstrs,
     ],
     proofObligations: {
       domain: 'N >= 0 (non-negative i32)',
@@ -325,7 +345,7 @@ function matchParityMutualRecursion(target: TargetFuncDescriptor): SuperoptPropo
  * Pattern #7: Dead try_table + constant-step (+1) accumulator loop -> O(1) closed form
  */
 function matchTrapLoop(target: TargetFuncDescriptor): SuperoptProposal | null {
-  if (target.paramCount !== 2) return null;
+  if (target.params.length !== 2) return null;
   const wat = target.originalWat;
   if (!wat.includes('try_table') || !wat.includes('loop')) return null;
   if (!wat.includes('i32.const 1') || !wat.includes('i32.add') || !wat.includes('i32.sub')) return null;
@@ -340,7 +360,12 @@ function matchTrapLoop(target: TargetFuncDescriptor): SuperoptProposal | null {
     instructions: [
       `local.get ${p0}`,
       'i32.const 0',
-      'i32.le_s',
+      'i32.lt_s',
+      'if',
+      '  throw $i31_overflow',
+      'end',
+      `local.get ${p0}`,
+      'i32.eqz',
       'if (result i32)',
       `  local.get ${p1}`,
       'else',
@@ -379,7 +404,7 @@ function matchTrapLoop(target: TargetFuncDescriptor): SuperoptProposal | null {
  * Pattern #9: Bit-counting loop -> single hardware i32.popcnt instruction
  */
 function matchPopcountLoop(target: TargetFuncDescriptor): SuperoptProposal | null {
-  if (target.paramCount !== 1) return null;
+  if (target.params.length !== 1) return null;
   const wat = target.originalWat;
   if (!wat.includes('loop') || !wat.includes('i32.and') || !wat.includes('i32.shr_u')) return null;
   if (!/popc|bits|hamming/i.test(target.name)) return null;
@@ -404,7 +429,7 @@ function matchPopcountLoop(target: TargetFuncDescriptor): SuperoptProposal | nul
  * Pattern #11: Recursive Euclidean GCD -> tight iterative i32.rem_s loop
  */
 function matchGcdRecursion(target: TargetFuncDescriptor): SuperoptProposal | null {
-  if (target.paramCount !== 2) return null;
+  if (target.params.length !== 2) return null;
   const wat = target.originalWat;
   if (!wat.includes('i32.rem_s') && !wat.includes('i32.rem_u')) return null;
   if (!/gcd/i.test(target.name)) return null;
