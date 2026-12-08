@@ -32,7 +32,9 @@ import {
   type BrowserWasmSuperoptResult,
   runInBrowserWasmSuperopt,
 } from '../compiler/superopt/wasmSuperopt';
-import { synthesizeByPattern } from '../compiler/superopt/patternSynthesizer';
+import {
+  scanModuleForPatterns,
+} from '../compiler/superopt/patternSynthesizer';
 
 interface SuperoptViewProps {
   workbenchSource: string;
@@ -40,15 +42,13 @@ interface SuperoptViewProps {
   onUploadProgram: (filename: string, code: string) => void;
 }
 
+type OptimizerMode = 'wasm' | 'ai' | 'manual' | 'rosette';
+
 type ModelMode =
-  | '__wasm_superopt__'
   | '__default__'
   | 'gemini-4-hydrogen'
   | 'gemini-3.1-flash-lite'
-  | '__custom__'
-  | '__rosette__'
-  | '__z3_wasm__'
-  | '__skip__';
+  | '__custom__';
 
 function formatProofBadge(smt?: SmtVerificationResult): { label: string; isTotal: boolean; isBounded: boolean } {
   if (smt?.verified && smt.proofKind === 'total') {
@@ -88,7 +88,9 @@ function extractEditableBodyFromWat(originalWat: string): string {
 export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram }: SuperoptViewProps) {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(SUPEROPT_PRESETS[0].id);
   const [selectedTargetFn, setSelectedTargetFn] = useState<string>('');
-  const [modelMode, setModelMode] = useState<ModelMode>('__wasm_superopt__');
+  const [optimizerMode, setOptimizerMode] = useState<OptimizerMode>('wasm');
+  const [modelMode, setModelMode] = useState<ModelMode>('__default__');
+  const [useManualZ3, setUseManualZ3] = useState<boolean>(false);
   const [customModelId, setCustomModelId] = useState<string>('');
   const [serverDefaultModel, setServerDefaultModel] = useState<string>('gemini-4-hydrogen');
   const [hasServerKey, setHasServerKey] = useState<boolean>(false);
@@ -199,22 +201,16 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   }, [activeTarget]);
 
   const effectiveModel = useMemo(() => {
-    if (
-      modelMode === '__wasm_superopt__' ||
-      modelMode === '__skip__' ||
-      modelMode === '__rosette__' ||
-      modelMode === '__z3_wasm__'
-    )
-      return undefined;
+    if (optimizerMode !== 'ai') return undefined;
     if (modelMode === '__default__') return undefined;
     if (modelMode === '__custom__') return customModelId.trim() || undefined;
     return modelMode;
-  }, [modelMode, customModelId]);
+  }, [optimizerMode, modelMode, customModelId]);
 
-  const isWasmSuperoptMode = modelMode === '__wasm_superopt__';
-  const isSkipAi = modelMode === '__skip__' || modelMode === '__z3_wasm__';
-  const isZ3WasmMode = modelMode === '__z3_wasm__';
-  const isRosetteMode = modelMode === '__rosette__';
+  const isWasmSuperoptMode = optimizerMode === 'wasm';
+  const isSkipAi = optimizerMode === 'manual';
+  const isZ3WasmMode = optimizerMode === 'manual' && useManualZ3;
+  const isRosetteMode = optimizerMode === 'rosette';
 
   function handleSelectProgram(id: string) {
     setSelectedPresetId(id);
@@ -234,20 +230,22 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     setFatalError(null);
 
     if (isWasmSuperoptMode) {
-      setProgressText('Matching algorithmic patterns & running 134 Z3-certified Wasm rules...');
+      setProgressText('Auto-scanning whole module for algorithmic patterns & 134 Z3-certified rules...');
       try {
-        const proposal = synthesizeByPattern(activeTarget);
+        const hits = scanModuleForPatterns(compiledBaseline.targets);
         let binaryToOptimize = compiledBaseline.res.artifact?.binary;
 
-        if (proposal) {
-          setProgressText(`Synthesized ${proposal.strategy} — verifying & benchmarking...`);
+        if (hits.length > 0) {
+          const { target: hitTarget, proposal } = hits[0];
+          setSelectedTargetFn(hitTarget.name);
+          setProgressText(`Matched ${hitTarget.watName}: ${proposal.strategy} — verifying & benchmarking...`);
           const localDecls = proposal.extraLocals
             .map((l) => `(local ${l.name} ${l.type})`)
             .join('\n');
           const manualBody = [localDecls, ...proposal.instructions].filter(Boolean).join('\n');
           const result = await runManualWasmVerifyAndBenchmark({
             klambdaSource: activeProgram.source,
-            targetFnName: activeTarget.name,
+            targetFnName: hitTarget.name,
             manualBody,
             useBrowserZ3: false,
             onProgress: (status, attemptsSoFar) => {
@@ -411,18 +409,20 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowByokPanel((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-              isByokActive(byokConfig)
-                ? 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
-                : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-            {isByokActive(byokConfig) ? `BYOK (${byokConfig.provider})` : 'AI Compute (BYOK)'}
-          </button>
+          {optimizerMode === 'ai' && (
+            <button
+              type="button"
+              onClick={() => setShowByokPanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                isByokActive(byokConfig)
+                  ? 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
+                  : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              {isByokActive(byokConfig) ? `BYOK (${byokConfig.provider})` : 'AI Compute (BYOK)'}
+            </button>
+          )}
           {session?.winningArtifact && (
             <button
               type="button"
@@ -581,10 +581,10 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
             Upload .kl
           </button>
 
-          {compiledBaseline.targets.length > 0 && activeTarget && (
+          {optimizerMode !== 'wasm' && compiledBaseline.targets.length > 0 && activeTarget && (
             <>
               <label htmlFor="superopt-fn" className="text-xs font-medium text-slate-600 pl-2">
-                Target Wasm Function
+                Target
               </label>
               <select
                 id="superopt-fn"
@@ -606,51 +606,78 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
             </>
           )}
 
-          <label htmlFor="superopt-model" className="text-xs font-medium text-slate-600 pl-2">
-            Model
+          <label htmlFor="superopt-optimizer" className="text-xs font-medium text-slate-600 pl-2">
+            Optimizer
           </label>
           <select
-            id="superopt-model"
-            value={modelMode}
+            id="superopt-optimizer"
+            value={optimizerMode}
             onChange={(e) => {
-              setModelMode(e.target.value as ModelMode);
+              setOptimizerMode(e.target.value as OptimizerMode);
               setFatalError(null);
             }}
             disabled={isRunning}
-            className="px-3 py-1.5 text-xs font-mono font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+            className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
           >
-            <option value="__wasm_superopt__">
-              Wasm Superopt (134 Z3-certified rules — In-Browser)
-            </option>
-            <option value="__default__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
-              Default ({serverDefaultModel}){!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
-            </option>
-            <option value="gemini-4-hydrogen" disabled={!hasServerKey && !isByokActive(byokConfig)}>
-              gemini-4-hydrogen{!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
-            </option>
-            <option value="gemini-3.1-flash-lite" disabled={!hasServerKey && !isByokActive(byokConfig)}>
-              gemini-3.1-flash-lite{!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
-            </option>
-            <option value="__rosette__" disabled={!hasRosette}>
-              Rosette + Z3 (Offline SMT Synthesis){!hasRosette ? ' — local server only' : ''}
-            </option>
-            <option value="__z3_wasm__">Z3 Wasm (Browser SMT Verifier — Manual Wasm)</option>
-            <option value="__custom__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
-              Custom model ID...{!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
-            </option>
-            <option value="__skip__">Skip AI (Manual Wasm)</option>
+            <option value="wasm">Wasm Superopt (In-Browser — Auto-Scan)</option>
+            <option value="ai">AI CEGIS (LLM)</option>
+            <option value="manual">Manual Wasm</option>
+            {hasRosette && <option value="rosette">Rosette + Z3 (Local Server)</option>}
           </select>
 
-          {modelMode === '__custom__' && (
-            <input
-              type="text"
-              aria-label="Custom Gemini model ID"
-              placeholder="e.g. gemini-4-hydrogen"
-              value={customModelId}
-              onChange={(e) => setCustomModelId(e.target.value)}
-              disabled={isRunning}
-              className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 w-48 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-            />
+          {optimizerMode === 'ai' && (
+            <>
+              <label htmlFor="superopt-model" className="text-xs font-medium text-slate-600 pl-1">
+                Model
+              </label>
+              <select
+                id="superopt-model"
+                value={modelMode}
+                onChange={(e) => {
+                  setModelMode(e.target.value as ModelMode);
+                  setFatalError(null);
+                }}
+                disabled={isRunning}
+                className="px-3 py-1.5 text-xs font-mono font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              >
+                <option value="__default__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+                  Default ({serverDefaultModel}){!hasServerKey && !isByokActive(byokConfig) ? ' — set BYOK' : ''}
+                </option>
+                <option value="gemini-4-hydrogen" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+                  gemini-4-hydrogen
+                </option>
+                <option value="gemini-3.1-flash-lite" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+                  gemini-3.1-flash-lite
+                </option>
+                <option value="__custom__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+                  Custom model ID...
+                </option>
+              </select>
+
+              {modelMode === '__custom__' && (
+                <input
+                  type="text"
+                  aria-label="Custom model ID"
+                  placeholder="e.g. gemini-3.5-flash-lite"
+                  value={customModelId}
+                  onChange={(e) => setCustomModelId(e.target.value)}
+                  disabled={isRunning}
+                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 w-44 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              )}
+            </>
+          )}
+
+          {optimizerMode === 'manual' && !hasRosette && (
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 pl-1 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={useManualZ3}
+                onChange={(e) => setUseManualZ3(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              Z3 Wasm SMT
+            </label>
           )}
 
           <button
