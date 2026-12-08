@@ -32,6 +32,7 @@ import {
   type BrowserWasmSuperoptResult,
   runInBrowserWasmSuperopt,
 } from '../compiler/superopt/wasmSuperopt';
+import { synthesizeByPattern } from '../compiler/superopt/patternSynthesizer';
 
 interface SuperoptViewProps {
   workbenchSource: string;
@@ -233,15 +234,39 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     setFatalError(null);
 
     if (isWasmSuperoptMode) {
-      setProgressText('Running in-browser wasm-superopt (134 Z3-certified rules)...');
+      setProgressText('Matching algorithmic patterns & running 134 Z3-certified Wasm rules...');
       try {
-        const binary = compiledBaseline.res.artifact?.binary;
-        if (!binary) {
-          setFatalError('Baseline Wasm binary is unavailable for this program.');
-          return;
+        const proposal = synthesizeByPattern(activeTarget);
+        let binaryToOptimize = compiledBaseline.res.artifact?.binary;
+
+        if (proposal) {
+          setProgressText(`Synthesized ${proposal.strategy} — verifying & benchmarking...`);
+          const localDecls = proposal.extraLocals
+            .map((l) => `(local ${l.name} ${l.type})`)
+            .join('\n');
+          const manualBody = [localDecls, ...proposal.instructions].filter(Boolean).join('\n');
+          const result = await runManualWasmVerifyAndBenchmark({
+            klambdaSource: activeProgram.source,
+            targetFnName: activeTarget.name,
+            manualBody,
+            useBrowserZ3: false,
+            onProgress: (status, attemptsSoFar) => {
+              setProgressText(status);
+              setLiveAttempts(attemptsSoFar);
+            },
+          });
+          setSession(result);
+          setLiveAttempts(result.attempts);
+          if (result.winningArtifact?.binary) {
+            binaryToOptimize = result.winningArtifact.binary;
+          }
+          if (!result.ok && result.error) setFatalError(result.error);
         }
-        const res = await runInBrowserWasmSuperopt(binary);
-        setWasmSuperoptResult(res);
+
+        if (binaryToOptimize) {
+          const res = await runInBrowserWasmSuperopt(binaryToOptimize);
+          setWasmSuperoptResult(res);
+        }
       } catch (e) {
         setFatalError(e instanceof Error ? e.message : String(e));
       } finally {
