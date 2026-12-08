@@ -157,20 +157,20 @@
 (define l.collect-free-a
   AExpr Bound ->
     (let Seen (shen.dict 32)
-      (let Out (vb.new 8)
-        (let EnvFlag (absvector 1)
-          (do (address-> EnvFlag 0 false)
+         Out (vb.new 8)
+         EnvFlag (absvector 1)
+      (do (address-> EnvFlag 0 false)
               (l.cf-a AExpr Bound Seen Out EnvFlag)
-              [(<-address EnvFlag 0) (vb.to-list Out)])))))
+              [(<-address EnvFlag 0) (vb.to-list Out)])))
 
 (define l.collect-free-atom
   Atom ->
     (let Seen (shen.dict 16)
-      (let Out (vb.new 4)
-        (let EnvFlag (absvector 1)
-          (do (address-> EnvFlag 0 false)
+         Out (vb.new 4)
+         EnvFlag (absvector 1)
+      (do (address-> EnvFlag 0 false)
               (l.cf-atom Atom [] Seen Out EnvFlag)
-              [(<-address EnvFlag 0) (vb.to-list Out)])))))
+              [(<-address EnvFlag 0) (vb.to-list Out)])))
 
 \\ ============================================================================
 \\ Function Lowering State:
@@ -210,12 +210,12 @@
 (define l.alloc-local
   F Name Ty ->
     (let Locs (l.fst-locs F)
-      (let Idx (+ (l.fst-pcount F) (vb.len Locs))
-        (do (vb.push Locs Ty)
+         Idx (+ (l.fst-pcount F) (vb.len Locs))
+      (do (vb.push Locs Ty)
             (if (not (= Name *none*))
                 (shen.dict-> (l.fst-lmap F) Name Idx)
                 true)
-            Idx))))
+            Idx)))
 
 (define l.get-local
   F Name ->
@@ -262,9 +262,9 @@
 (define l.emit-cons-access
   F Arg Field ->
     (let B (l.fst-bb F)
-      (let Ctx (l.fst-ctx F)
-        (let Tmp (l.alloc-local F *none* eqref)
-          (do (l.emit-atom F Arg)
+         Ctx (l.fst-ctx F)
+         Tmp (l.alloc-local F *none* eqref)
+      (do (l.emit-atom F Arg)
               (w.emit-u B (w.op-local-tee) Tmp)
               (w.emit-gc-s B (w.gc-ref-test) (w.ty-cons))
               (w.emit2 B (w.op-if) (w.val-eqref))
@@ -274,16 +274,16 @@
               (w.emit1 B (w.op-else))
                 (w.emit-s B (w.op-i32-const) (l.err-id Ctx (if (= Field 0) 7 8)))
                 (w.emit-u B (w.op-call) (l.rt-idx Ctx 13))
-              (w.emit1 B (w.op-end)))))))
+              (w.emit1 B (w.op-end)))))
 
 (define l.emit-inline-addsub
   F IsAdd? A0 A1 ->
     (let B (l.fst-bb F)
-      (let Ctx (l.fst-ctx F)
-        (let La (l.alloc-local F *none* eqref)
-          (let Lb (l.alloc-local F *none* eqref)
-            (let Lr (l.alloc-local F *none* i32)
-              (do (l.emit-atom F A0)
+         Ctx (l.fst-ctx F)
+         La (l.alloc-local F *none* eqref)
+         Lb (l.alloc-local F *none* eqref)
+         Lr (l.alloc-local F *none* i32)
+      (do (l.emit-atom F A0)
                   (w.emit-u B (w.op-local-tee) La)
                   (w.emit-gc-s B (w.gc-ref-test) (w.heap-i31))
                   (l.emit-atom F A1)
@@ -314,7 +314,7 @@
                     (w.emit-u B (w.op-local-get) La)
                     (w.emit-u B (w.op-local-get) Lb)
                     (w.emit-u B (w.op-call) (l.rt-idx Ctx (if IsAdd? 2 3)))
-                  (w.emit1 B (w.op-end)))))))))
+                  (w.emit1 B (w.op-end)))))
 
 (define l.emit-prim-p1
   F + [A0 A1] -> (l.emit-inline-addsub F true A0 A1)
@@ -339,14 +339,14 @@
 (define l.emit-prim-p2
   F number? [A0] ->
     (let B (l.fst-bb F)
-      (let Tmp (l.alloc-local F *none* eqref)
-        (do (l.emit-atom F A0)
+         Tmp (l.alloc-local F *none* eqref)
+      (do (l.emit-atom F A0)
             (w.emit-u B (w.op-local-tee) Tmp)
             (w.emit-gc-s B (w.gc-ref-test) (w.heap-i31))
             (w.emit-u B (w.op-local-get) Tmp)
             (w.emit-gc-s B (w.gc-ref-test) (w.ty-float))
             (w.emit1 B (w.op-i32-or))
-            (w.emit-u B (w.op-call) (l.rt-idx (l.fst-ctx F) 19)))))
+            (w.emit-u B (w.op-call) (l.rt-idx (l.fst-ctx F) 19))))
   F string? [A0] -> (do (l.emit-atom F A0) (w.emit-gc-s (l.fst-bb F) (w.gc-ref-test) (w.ty-str)) (w.emit-u (l.fst-bb F) (w.op-call) (l.rt-idx (l.fst-ctx F) 19)))
   F cn [A0 A1] -> (do (l.emit-atom F A0) (l.emit-atom F A1) (w.emit-u (l.fst-bb F) (w.op-call) (w.imp-str-cn)))
   F pos [A0 A1] -> (do (l.emit-atom F A0) (l.emit-atom F A1) (w.emit-u (l.fst-bb F) (w.op-call) (w.imp-str-pos)))
@@ -399,21 +399,21 @@
     (do (l.emit-atom F A0) (w.emit-gc-s (l.fst-bb F) (w.gc-ref-test) (w.ty-str)))
   F [test-prim number? [A0]] ->
     (let B (l.fst-bb F)
-      (let Tmp (l.alloc-local F *none* eqref)
-        (do (l.emit-atom F A0)
+         Tmp (l.alloc-local F *none* eqref)
+      (do (l.emit-atom F A0)
             (w.emit-u B (w.op-local-tee) Tmp)
             (w.emit-gc-s B (w.gc-ref-test) (w.heap-i31))
             (w.emit-u B (w.op-local-get) Tmp)
             (w.emit-gc-s B (w.gc-ref-test) (w.ty-float))
-            (w.emit1 B (w.op-i32-or))))))
+            (w.emit1 B (w.op-i32-or)))))
 
 \\ ---- Zero-Throw Local-Branch trap-error Shortcut ----
 
 (define l.emit-null-branch
   F HBody Tail? ->
     (let B (l.fst-bb F)
-      (let ResLoc (l.alloc-local F *none* eqref)
-        (do (w.emit-u B (w.op-local-tee) ResLoc)
+         ResLoc (l.alloc-local F *none* eqref)
+      (do (w.emit-u B (w.op-local-tee) ResLoc)
             (w.emit1 B (w.op-ref-is-null))
             (w.emit2 B (w.op-if) (w.val-eqref))
               (l.fst-inc-ldepth F)
@@ -421,7 +421,7 @@
               (l.fst-dec-ldepth F)
             (w.emit1 B (w.op-else))
               (w.emit-u B (w.op-local-get) ResLoc)
-            (w.emit1 B (w.op-end))))))
+            (w.emit1 B (w.op-end)))))
 
 (define l.try-zero-throw?
   F Body ErrVar HBody Tail? ->
@@ -473,8 +473,8 @@
 (define l.emit-cons-zero-throw
   F X Field HBody Tail? ->
     (let B (l.fst-bb F)
-      (let Tmp (l.alloc-local F *none* eqref)
-        (do (l.emit-atom F X)
+         Tmp (l.alloc-local F *none* eqref)
+      (do (l.emit-atom F X)
             (w.emit-u B (w.op-local-tee) Tmp)
             (w.emit-gc-s B (w.gc-ref-test) (w.ty-cons))
             (w.emit2 B (w.op-if) (w.val-eqref))
@@ -486,7 +486,7 @@
               (l.emit-a F HBody Tail?)
               (l.fst-dec-ldepth F)
             (w.emit1 B (w.op-end))
-            true))))
+            true)))
 
 \\ ============================================================================
 \\ Deep-Call Fuel + $UNWIND Continuation & Join Factoring (O(N) Linear Size)
@@ -495,14 +495,14 @@
 (define l.emit-pack-env
   F NeedsEnv? CapVars ->
     (let B (l.fst-bb F)
-      (let Total (+ (if NeedsEnv? 1 0) (p.len CapVars))
-        (if (= Total 0)
+         Total (+ (if NeedsEnv? 1 0) (p.len CapVars))
+      (if (= Total 0)
             (w.emit-s B (w.op-ref-null) (w.ty-env))
             (do (if NeedsEnv?
                     (w.emit-u B (w.op-local-get) (l.get-local F $env))
                     true)
                 (l.emit-pack-vars F CapVars)
-                (w.emit-gc-uu B (w.gc-array-new-fixed) (w.ty-env) Total))))))
+                (w.emit-gc-uu B (w.gc-array-new-fixed) (w.ty-env) Total)))))
 
 (define l.emit-pack-vars
   _ [] -> true
@@ -537,27 +537,27 @@
 (define l.build-join-and-cont
   Ctx ResumeVar NeedsEnv? CapVars ContBody ->
     (let JoinSlot (l.alloc-aux-slot Ctx)
-      (let JoinFnIdx (+ (l.ctx-aux-base Ctx) JoinSlot)
-        (let JMap (shen.dict 32)
-          (let P0 (if NeedsEnv? (do (shen.dict-> JMap $env 0) 1) 0)
-            (let _ (l.bind-params-map CapVars P0 JMap)
-              (let P1 (+ P0 (p.len CapVars))
-                (let PCount (if (= ResumeVar *none*)
+         JoinFnIdx (+ (l.ctx-aux-base Ctx) JoinSlot)
+         JMap (shen.dict 32)
+         P0 (if NeedsEnv? (do (shen.dict-> JMap $env 0) 1) 0)
+         _ (l.bind-params-map CapVars P0 JMap)
+         P1 (+ P0 (p.len CapVars))
+         PCount (if (= ResumeVar *none*)
                                 P1
                                 (do (shen.dict-> JMap ResumeVar P1) (+ P1 1)))
-                  (let JParams (let Base (l.repeat (+ (p.len CapVars)
+         JParams (let Base (l.repeat (+ (p.len CapVars)
                                                       (if (= ResumeVar *none*) 0 1))
                                                    eqref)
                                  (if NeedsEnv? [[ref-null (w.ty-env)] | Base] Base))
-                    (let JF (l.mk-fst Ctx *join* PCount JMap false)
-                      (do (l.emit-a JF ContBody true)
+         JF (l.mk-fst Ctx *join* PCount JMap false)
+      (do (l.emit-a JF ContBody true)
                           (w.emit1 (l.fst-bb JF) (w.op-end))
                           (l.set-aux-fn Ctx JoinSlot
                             (l.mk-wfunc "" JParams [eqref] (vb.to-list (l.fst-locs JF)) (l.fst-bb JF) false))
                           (let ContSlot (l.alloc-aux-slot Ctx)
-                            (let ContFnIdx (+ (l.ctx-aux-base Ctx) ContSlot)
-                              (let KB (bb.new 48)
-                                (do (if NeedsEnv?
+                               ContFnIdx (+ (l.ctx-aux-base Ctx) ContSlot)
+                               KB (bb.new 48)
+                            (do (if NeedsEnv?
                                         (do (w.emit-u KB (w.op-local-get) 0)
                                             (w.emit-s KB (w.op-i32-const) 0)
                                             (w.emit-gc-u KB (w.gc-array-get) (w.ty-env))
@@ -571,17 +571,17 @@
                                     (w.emit1 KB (w.op-end))
                                     (l.set-aux-fn Ctx ContSlot
                                       (l.mk-wfunc "" [[ref-null (w.ty-env)] eqref] [eqref] [] KB true))
-                                    [JoinFnIdx ContFnIdx])))))))))))))))
+                                    [JoinFnIdx ContFnIdx])))))
 
 (define l.build-leaf-cont
   Ctx ResumeVar NeedsEnv? CapVars ContBody ->
     (let Slot (l.alloc-aux-slot Ctx)
-      (let FnIdx (+ (l.ctx-aux-base Ctx) Slot)
-        (let KMap (shen.dict 32)
-          (do (if (not (= ResumeVar *none*)) (shen.dict-> KMap ResumeVar 1) true)
+         FnIdx (+ (l.ctx-aux-base Ctx) Slot)
+         KMap (shen.dict 32)
+      (do (if (not (= ResumeVar *none*)) (shen.dict-> KMap ResumeVar 1) true)
               (let KF (l.mk-fst Ctx *cont* 2 KMap false)
-                (let KB (l.fst-bb KF)
-                  (do (if NeedsEnv?
+                   KB (l.fst-bb KF)
+                (do (if NeedsEnv?
                           (let PLoc (l.alloc-local KF $env [ref-null (w.ty-env)])
                             (do (w.emit-u KB (w.op-local-get) 0)
                                 (w.emit-s KB (w.op-i32-const) 0)
@@ -594,15 +594,15 @@
                       (w.emit1 KB (w.op-end))
                       (l.set-aux-fn Ctx Slot
                         (l.mk-wfunc "" [[ref-null (w.ty-env)] eqref] [eqref] (vb.to-list (l.fst-locs KF)) KB true))
-                      FnIdx))))))))
+                      FnIdx)))))
 
 (define l.build-catch-expr-cont
   Ctx NeedsEnv? CapVars HAtom ->
     (let Slot (l.alloc-aux-slot Ctx)
-      (let FnIdx (+ (l.ctx-aux-base Ctx) Slot)
-        (let KF (l.mk-fst Ctx *catch* 2 (shen.dict 16) false)
-          (let KB (l.fst-bb KF)
-            (do (if NeedsEnv?
+         FnIdx (+ (l.ctx-aux-base Ctx) Slot)
+         KF (l.mk-fst Ctx *catch* 2 (shen.dict 16) false)
+         KB (l.fst-bb KF)
+      (do (if NeedsEnv?
                     (let PLoc (l.alloc-local KF $env [ref-null (w.ty-env)])
                       (do (w.emit-u KB (w.op-local-get) 0)
                           (w.emit-s KB (w.op-i32-const) 0)
@@ -617,7 +617,7 @@
                 (w.emit1 KB (w.op-end))
                 (l.set-aux-fn Ctx Slot
                   (l.mk-wfunc "" [[ref-null (w.ty-env)] eqref] [eqref] (vb.to-list (l.fst-locs KF)) KB true))
-                FnIdx))))))
+                FnIdx)))
 
 \\ ============================================================================
 \\ CExpr & AExpr Emission
@@ -641,12 +641,12 @@
 (define l.emit-fuel-bounce
   F TargetIdx Args ->
     (let B (l.fst-bb F)
-      (let Ctx (l.fst-ctx F)
-        (let NArgs (p.len Args)
-          (let TrampSlot (l.alloc-aux-slot Ctx)
-            (let TrampIdx (+ (l.ctx-aux-base Ctx) TrampSlot)
-              (let TB (bb.new 32)
-                (do (l.emit-push-env-slots TB 0 Args 0)
+         Ctx (l.fst-ctx F)
+         NArgs (p.len Args)
+         TrampSlot (l.alloc-aux-slot Ctx)
+         TrampIdx (+ (l.ctx-aux-base Ctx) TrampSlot)
+         TB (bb.new 32)
+      (do (l.emit-push-env-slots TB 0 Args 0)
                     (w.emit-u TB (w.op-return-call) TargetIdx)
                     (w.emit1 TB (w.op-end))
                     (l.set-aux-fn Ctx TrampSlot
@@ -672,14 +672,14 @@
                     (w.emit1 B (w.op-else))
                       (l.emit-atoms F Args)
                       (w.emit-u B (w.op-call) TargetIdx)
-                    (w.emit1 B (w.op-end))))))))))
+                    (w.emit1 B (w.op-end)))))
 
 (define l.emit-direct-call
   F Name Args Tail? ->
     (let B (l.fst-bb F)
-      (let Ctx (l.fst-ctx F)
-        (let UIdx (d.get (l.ctx-user-idx Ctx) Name -1)
-          (if (>= UIdx 0)
+         Ctx (l.fst-ctx F)
+         UIdx (d.get (l.ctx-user-idx Ctx) Name -1)
+      (if (>= UIdx 0)
               (let DynSlot (d.get (l.ctx-dyn-map Ctx) Name -1)
                 (cond
                   ((and Tail?
@@ -702,13 +702,13 @@
                 (if (>= EIdx 0)
                     (do (l.emit-atoms F Args)
                         (w.emit-u B (if Tail? (w.op-return-call) (w.op-call)) EIdx))
-                    (simple-error (cn "lower: unknown call target " (str Name))))))))))
+                    (simple-error (cn "lower: unknown call target " (str Name))))))))
 
 (define l.emit-closure-call
   F Callee Arg Tail? ->
     (let B (l.fst-bb F)
-      (let Ctx (l.fst-ctx F)
-        (if Tail?
+         Ctx (l.fst-ctx F)
+      (if Tail?
             (do (l.emit-atom F Callee)
                 (l.emit-atom F Arg)
                 (w.emit-u B (w.op-return-call) (l.rt-idx Ctx 10)))
@@ -716,16 +716,16 @@
                 (l.emit-fuel-bounce F (l.rt-idx Ctx 10) [Callee Arg])
                 (do (l.emit-atom F Callee)
                     (l.emit-atom F Arg)
-                    (w.emit-u B (w.op-call) (l.rt-idx Ctx 10))))))))
+                    (w.emit-u B (w.op-call) (l.rt-idx Ctx 10)))))))
 
 (define l.emit-try-inline
   F Body ErrVar HBody HExpr Tail? ->
     (if (l.try-zero-throw? F Body ErrVar HBody Tail?)
         true
         (let B (l.fst-bb F)
-          (let Ctx (l.fst-ctx F)
-            (let HasHBody? (not (= HBody *none*))
-              (do
+             Ctx (l.fst-ctx F)
+             HasHBody? (not (= HBody *none*))
+          (do
                 (w.emit2 B (w.op-block) (w.val-eqref))
                   (w.emit2 B (w.op-block) (w.val-eqref))
                     (w.emit2 B (w.op-try-table) (w.val-eqref))
@@ -738,18 +738,17 @@
                       (l.fst-dec-ldepth F) (l.fst-dec-ldepth F) (l.fst-dec-ldepth F)
                     (w.emit1 B (w.op-end))
                     (if (and (l.ctx-deep? Ctx) (l.a-can-unwind? Body))
-                        (let CatchInfo
-                              (if HasHBody?
+                        (let CatchInfo (if HasHBody?
                                   (let FV (l.collect-free-a HBody (if (= ErrVar *none*) [] [ErrVar]))
-                                    (let NeedsEnv? (hd FV)
-                                      (let CapVars (hd (tl FV))
-                                        [NeedsEnv? CapVars (l.build-leaf-cont Ctx ErrVar NeedsEnv? CapVars HBody)])))
+                                       NeedsEnv? (hd FV)
+                                       CapVars (hd (tl FV))
+                                    [NeedsEnv? CapVars (l.build-leaf-cont Ctx ErrVar NeedsEnv? CapVars HBody)])
                                   (let FV (l.collect-free-atom HExpr)
-                                    (let NeedsEnv? (hd FV)
-                                      (let CapVars (hd (tl FV))
-                                        [NeedsEnv? CapVars (l.build-catch-expr-cont Ctx NeedsEnv? CapVars HExpr)]))))
-                          (let TryRes (l.alloc-local F *none* eqref)
-                            (do (w.emit-u B (w.op-local-tee) TryRes)
+                                       NeedsEnv? (hd FV)
+                                       CapVars (hd (tl FV))
+                                    [NeedsEnv? CapVars (l.build-catch-expr-cont Ctx NeedsEnv? CapVars HExpr)]))
+                             TryRes (l.alloc-local F *none* eqref)
+                          (do (w.emit-u B (w.op-local-tee) TryRes)
                                 (w.emit-u B (w.op-global-get) (w.g-unwind))
                                 (w.emit1 B (w.op-ref-eq))
                                 (w.emit2 B (w.op-if) (w.val-void))
@@ -758,7 +757,7 @@
                                   (w.emit-s B (w.op-i32-const) 1)
                                   (w.emit-u B (w.op-call) (l.rt-idx Ctx 40))
                                 (w.emit1 B (w.op-end))
-                                (w.emit-u B (w.op-local-get) TryRes))))
+                                (w.emit-u B (w.op-local-get) TryRes)))
                         true)
                     (w.emit-u B (w.op-br) 1)
                   (w.emit1 B (w.op-end))
@@ -775,7 +774,7 @@
                             (l.emit-atom F HExpr)
                             (w.emit-u B (w.op-local-get) ErrLoc)
                             (w.emit-u B (if Tail? (w.op-return-call) (w.op-call)) (l.rt-idx Ctx 10)))))
-                (w.emit1 B (w.op-end))))))))
+                (w.emit1 B (w.op-end))))))
 
 (define l.emit-c
   F [atom A] _ -> (l.emit-atom F A)
@@ -786,14 +785,14 @@
         (w.emit-u (l.fst-bb F) (w.op-call) (l.rt-idx (l.fst-ctx F) 19)))
   F [make-closure FnId Caps] _ ->
     (let B (l.fst-bb F)
-      (let TargetIdx (d.get (l.ctx-user-idx (l.fst-ctx F)) FnId -1)
-        (let NCaps (p.len Caps)
-          (do (w.emit-u B (w.op-ref-func) TargetIdx)
+         TargetIdx (d.get (l.ctx-user-idx (l.fst-ctx F)) FnId -1)
+         NCaps (p.len Caps)
+      (do (w.emit-u B (w.op-ref-func) TargetIdx)
               (if (= NCaps 0)
                   (w.emit-s B (w.op-ref-null) (w.ty-env))
                   (do (l.emit-atoms F Caps)
                       (w.emit-gc-uu B (w.gc-array-new-fixed) (w.ty-env) NCaps)))
-              (w.emit-gc-u B (w.gc-struct-new) (w.ty-closure))))))
+              (w.emit-gc-u B (w.gc-struct-new) (w.ty-closure))))
   F [prim-call Name Args] _ -> (l.emit-prim F Name Args)
   F [direct-call Name Args CExprTail?] Tail? ->
     (l.emit-direct-call F Name Args (and Tail? CExprTail?))
@@ -818,16 +817,16 @@
   F [halt C] Tail? -> (l.emit-c F C Tail?)
   F [anf-let Name Init Body] Tail? ->
     (let Ctx (l.fst-ctx F)
-      (let B (l.fst-bb F)
-        (if (and (l.ctx-deep? Ctx) (l.c-can-unwind? Init))
+         B (l.fst-bb F)
+      (if (and (l.ctx-deep? Ctx) (l.c-can-unwind? Init))
             (let FV (l.collect-free-a Body [Name])
-              (let NeedsEnv? (hd FV)
-                (let CapVars (hd (tl FV))
-                  (if (l.a-can-unwind? Body)
+                 NeedsEnv? (hd FV)
+                 CapVars (hd (tl FV))
+              (if (l.a-can-unwind? Body)
                       (let JC (l.build-join-and-cont Ctx Name NeedsEnv? CapVars Body)
-                        (let JoinIdx (hd JC)
-                          (let ContIdx (hd (tl JC))
-                            (do (l.emit-c F Init false)
+                           JoinIdx (hd JC)
+                           ContIdx (hd (tl JC))
+                        (do (l.emit-c F Init false)
                                 (let LIdx (l.alloc-local F Name eqref)
                                   (do (w.emit-u B (w.op-local-tee) LIdx)
                                       (w.emit-u B (w.op-global-get) (w.g-unwind))
@@ -845,7 +844,7 @@
                                         (l.emit-pack-vars F CapVars)
                                         (w.emit-u B (w.op-local-get) LIdx)
                                         (w.emit-u B (if Tail? (w.op-return-call) (w.op-call)) JoinIdx)
-                                      (w.emit1 B (w.op-end))))))))
+                                      (w.emit1 B (w.op-end))))))
                       (let ContIdx (l.build-leaf-cont Ctx Name NeedsEnv? CapVars Body)
                         (do (l.emit-c F Init false)
                             (let LIdx (l.alloc-local F Name eqref)
@@ -862,11 +861,11 @@
                                     (l.fst-inc-ldepth F)
                                     (l.emit-a F Body Tail?)
                                     (l.fst-dec-ldepth F)
-                                  (w.emit1 B (w.op-end))))))))))
+                                  (w.emit1 B (w.op-end))))))))
             (do (l.emit-c F Init false)
                 (let LIdx (l.alloc-local F Name eqref)
                   (do (w.emit-u B (w.op-local-set) LIdx)
-                      (l.emit-a F Body Tail?))))))))
+                      (l.emit-a F Body Tail?)))))))
 
 \\ ============================================================================
 \\ User Function Lowering
@@ -880,23 +879,23 @@
 (define l.lower-user-fn
   Ctx [fn Name Kind Params HasEnv? Body] ->
     (let PCount (p.len Params)
-      (let PTypes (if HasEnv?
+         PTypes (if HasEnv?
                       [[ref-null (w.ty-env)] | (l.repeat (- PCount 1) eqref)]
                       (l.repeat PCount eqref))
-        (let LMap (shen.dict 32)
-          (let _ (l.bind-params-map Params 0 LMap)
-            (let DynSlot (if (= Kind defun) (d.get (l.ctx-dyn-map Ctx) Name -1) -1)
-              (let AllowSelf? (and (not HasEnv?)
+         LMap (shen.dict 32)
+         _ (l.bind-params-map Params 0 LMap)
+         DynSlot (if (= Kind defun) (d.get (l.ctx-dyn-map Ctx) Name -1) -1)
+         AllowSelf? (and (not HasEnv?)
                                    (and (> PCount 0)
                                         (and (< DynSlot 0)
                                              (l.has-self-tail? Name Body))))
-                (let F (l.mk-fst Ctx Name PCount LMap AllowSelf?)
-                  (let B (l.fst-bb F)
-                    (let ExpName (cond
+         F (l.mk-fst Ctx Name PCount LMap AllowSelf?)
+         B (l.fst-bb F)
+         ExpName (cond
                                    ((= Kind main) "main")
                                    ((= Kind defun) (cn "fn:" (str Name)))
                                    (true ""))
-                      (do
+      (do
                         (if (>= DynSlot 0)
                             (let GIdx (+ (w.g-base-count) (+ (tbl.len (l.ctx-sym-tbl Ctx)) DynSlot))
                               (do (w.emit-u B (w.op-global-get) GIdx)
@@ -927,7 +926,7 @@
                                     (w.emit1 B (w.op-end)))
                                 (l.emit-a F Body true)))
                         (w.emit1 B (w.op-end))
-                        (l.mk-wfunc ExpName PTypes [eqref] (vb.to-list (l.fst-locs F)) B (= Kind closure)))))))))))))
+                        (l.mk-wfunc ExpName PTypes [eqref] (vb.to-list (l.fst-locs F)) B (= Kind closure)))))
 
 (define l.lower-user-fns
   _ [] Out -> Out
@@ -1447,9 +1446,9 @@
 (define l.build-rt-p4
   Ctx Out ->
     (let SymCount (tbl.len (l.ctx-sym-tbl Ctx))
-      (let DynCount (vb.len (l.ctx-dyn-names Ctx))
-        (let DynGBase (+ (w.g-base-count) SymCount)
-          (do
+         DynCount (vb.len (l.ctx-dyn-names Ctx))
+         DynGBase (+ (w.g-base-count) SymCount)
+      (do
             (vb.push Out (l.build-rt-tag))
             (let B (bb.new 256)
               (do (if (> SymCount 0) (l.emit-sym-tree B 0 (- SymCount 1)) true)
@@ -1526,7 +1525,7 @@
               (do (if (> DynCount 0) (l.emit-dyn-set-tree B DynGBase 0 (- DynCount 1)) true)
                   (w.emit1 B (w.op-end))
                   (vb.push Out (l.mk-wfunc "$set_dyn_fn" [i32 i32] [] [] B false))))
-            true)))))
+            true)))
 
 (define l.build-runtime-funcs
   Ctx Out ->
@@ -1556,13 +1555,13 @@
 (define l.intern-func-type
   TyDict ExtraTypes Params Results ->
     (let Key (l.sig-key Params Results)
-      (let Hit (d.get TyDict Key -1)
-        (if (>= Hit 0)
+         Hit (d.get TyDict Key -1)
+      (if (>= Hit 0)
             Hit
             (let Idx (+ 13 (vb.len ExtraTypes))
               (do (shen.dict-> TyDict Key Idx)
                   (vb.push ExtraTypes [Params Results])
-                  Idx))))))
+                  Idx)))))
 
 (define l.emit-val-types
   _ [] -> true
@@ -1584,8 +1583,8 @@
 (define l.build-type-section
   ExtraTys ->
     (let S (bb.new 512)
-      (let ExtraN (vb.len ExtraTys)
-        (do
+         ExtraN (vb.len ExtraTys)
+      (do
           (bb.uleb128 S (+ 1 ExtraN))
           (bb.push S (w.ty-tag-rec)) (bb.uleb128 S 13)
           (bb.push S (w.ty-tag-struct)) (bb.uleb128 S 0)
@@ -1606,7 +1605,7 @@
             (bb.push S (w.val-i32)) (bb.push S 0)
             (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1)
           (l.emit-extra-types-h S ExtraTys 0 ExtraN)
-          S))))
+          S)))
 
 (define l.base-imports
   -> [["host" "const_str" [i32] [eqref]]
@@ -1697,14 +1696,14 @@
   _ _ I N ExpVB DeclVB -> true where (>= I N)
   AllFns ImpCount I N ExpVB DeclVB ->
     (let F (vb.get AllFns I)
-      (let FIdx (+ ImpCount I)
-        (do (if (not (= (l.wf-exp F) ""))
+         FIdx (+ ImpCount I)
+      (do (if (not (= (l.wf-exp F) ""))
                 (vb.push ExpVB [(l.wf-exp F) 0 FIdx])
                 true)
             (if (l.wf-decl? F)
                 (vb.push DeclVB FIdx)
                 true)
-            (l.collect-exports-and-decls AllFns ImpCount (+ I 1) N ExpVB DeclVB)))))
+            (l.collect-exports-and-decls AllFns ImpCount (+ I 1) N ExpVB DeclVB))))
 
 (define l.emit-exports-h
   _ _ I N -> true where (>= I N)
@@ -1725,15 +1724,15 @@
   _ _ I N -> true where (>= I N)
   S AllFns I N ->
     (let F (vb.get AllFns I)
-      (let Locs (l.wf-locals F)
-        (let Body (l.wf-body F)
-          (let FnB (bb.new (+ (bb.len Body) 16))
-            (do (bb.uleb128 FnB (p.len Locs))
+         Locs (l.wf-locals F)
+         Body (l.wf-body F)
+         FnB (bb.new (+ (bb.len Body) 16))
+      (do (bb.uleb128 FnB (p.len Locs))
                 (l.emit-locals-list FnB Locs)
                 (bb.append-bb FnB Body)
                 (bb.uleb128 S (bb.len FnB))
                 (bb.append-bb S FnB)
-                (l.emit-code-bodies S AllFns (+ I 1) N)))))))
+                (l.emit-code-bodies S AllFns (+ I 1) N))))
 
 \\ ---- Custom Section: "shen-wasm-meta" (Deterministic JSON) ----
 
@@ -1884,20 +1883,20 @@
 (define lower.compile-l6
   L6Prog DeepCalls? Redef? ->
     (let Fns (hd L6Prog)
-      (let ExtPairs (hd (tl L6Prog))
-        (let SymTbl (tbl.new 1024)
-          (let StrTbl (tbl.new 512)
-            (let DynMap (shen.dict 1024)
-              (let DynNames (vb.new 256)
-                (let ExtIdx (shen.dict 64)
-                  (let ImpCount (+ (w.imp-base-count) (p.len ExtPairs))
-                    (let UserIdx (shen.dict 2048)
-                      (let UserBase (+ ImpCount 46)
-                        (let AuxBase (+ UserBase (p.len Fns))
-                          (let AuxFuncs (vb.new 256)
-                            (let ErrIds (l.preintern-errors StrTbl)
-                              (let Ctx (absvector 14)
-                                (do
+         ExtPairs (hd (tl L6Prog))
+         SymTbl (tbl.new 1024)
+         StrTbl (tbl.new 512)
+         DynMap (shen.dict 1024)
+         DynNames (vb.new 256)
+         ExtIdx (shen.dict 64)
+         ImpCount (+ (w.imp-base-count) (p.len ExtPairs))
+         UserIdx (shen.dict 2048)
+         UserBase (+ ImpCount 46)
+         AuxBase (+ UserBase (p.len Fns))
+         AuxFuncs (vb.new 256)
+         ErrIds (l.preintern-errors StrTbl)
+         Ctx (absvector 14)
+      (do
                                   (address-> Ctx 0 DeepCalls?)
                                   (address-> Ctx 1 Redef?)
                                   (address-> Ctx 2 SymTbl)
@@ -1920,24 +1919,24 @@
                                       (l.build-runtime-funcs Ctx AllFns)
                                       (l.lower-user-fns Ctx Fns AllFns)
                                       (l.append-vb AllFns AuxFuncs 0 (vb.len AuxFuncs))
-                                      (lower.serialize Ctx ExtPairs AllFns)))))))))))))))))))
+                                      (lower.serialize Ctx ExtPairs AllFns))))))
 
 (define lower.serialize
   Ctx ExtPairs AllFns ->
     (let AllImports (p.rev-append (p.rev (l.base-imports)) (l.ext-imports-h ExtPairs []))
-      (let ImpCount (p.len AllImports)
-        (let FnCount (vb.len AllFns)
-          (let TyDict (shen.dict 128)
-            (let ExtraTys (vb.new 64)
-              (do
+         ImpCount (p.len AllImports)
+         FnCount (vb.len AllFns)
+         TyDict (shen.dict 128)
+         ExtraTys (vb.new 64)
+      (do
                 (shen.dict-> TyDict (l.sig-key [[ref-null (w.ty-env)] eqref] [eqref]) (w.ty-fn1))
                 (let ErrTagTy (l.intern-func-type TyDict ExtraTys [eqref] [])
-                  (let OvTagTy (l.intern-func-type TyDict ExtraTys [] [])
-                    (let ImpTys (l.register-imp-types AllImports TyDict ExtraTys (vb.new ImpCount))
-                      (let FnTys (l.register-fn-types AllFns TyDict ExtraTys 0 FnCount (vb.new FnCount))
-                        (let ExpVB (vb.new 256)
-                          (let DeclVB (vb.new 256)
-                            (do
+                     OvTagTy (l.intern-func-type TyDict ExtraTys [] [])
+                     ImpTys (l.register-imp-types AllImports TyDict ExtraTys (vb.new ImpCount))
+                     FnTys (l.register-fn-types AllFns TyDict ExtraTys 0 FnCount (vb.new FnCount))
+                     ExpVB (vb.new 256)
+                     DeclVB (vb.new 256)
+                  (do
                               (vb.push ExpVB ["$err_tag" 4 (w.tag-shen-err)])
                               (l.collect-exports-and-decls AllFns ImpCount 0 FnCount ExpVB DeclVB)
                               (let Out (bb.new 65536)
@@ -1977,4 +1976,4 @@
                                         (l.emit-code-bodies CodeSec AllFns 0 FnCount)
                                         (bb.section Out (w.sec-code) CodeSec)))
                                   (bb.section Out (w.sec-custom) (l.build-meta-section Ctx ExtPairs))
-                                  Out))))))))))))))))
+                                  Out)))))))

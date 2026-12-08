@@ -32,15 +32,15 @@
   X -> (if (< X 1)
            0
            (let Lo (bb.floor-pos-step X 0 1)
-             (let Hi (if (= Lo 0) 1 (* Lo 2))
-               (bb.floor-pos-bin X Lo Hi)))))
+                Hi (if (= Lo 0) 1 (* Lo 2))
+             (bb.floor-pos-bin X Lo Hi))))
 
 (define bb.floor
   X -> (if (>= X 0)
            (bb.floor-pos X)
            (let Ax (- 0 X)
-             (let F (bb.floor-pos Ax)
-               (if (= F Ax) (- 0 F) (- (- 0 F) 1))))))
+                F (bb.floor-pos Ax)
+             (if (= F Ax) (- 0 F) (- (- 0 F) 1)))))
 
 (define bb.idiv
   A B -> (bb.floor (/ A B)))
@@ -52,11 +52,11 @@
 
 (define bb.new
   Cap -> (let C (if (< Cap 16) 16 Cap)
-           (let B (absvector 3)
-             (do (address-> B 0 C)
+              B (absvector 3)
+           (do (address-> B 0 C)
                  (address-> B 1 0)
                  (address-> B 2 (absvector C))
-                 B))))
+                 B)))
 
 (define bb.len
   B -> (<-address B 1))
@@ -75,12 +75,12 @@
               (if (<= Need Cap)
                   B
                   (let NewCap (if (> (* Cap 2) Need) (* Cap 2) Need)
-                    (let OldData (<-address B 2)
-                      (let NewData (absvector NewCap)
-                        (do (bb.copy-loop NewData OldData 0 (<-address B 1))
+                       OldData (<-address B 2)
+                       NewData (absvector NewCap)
+                    (do (bb.copy-loop NewData OldData 0 (<-address B 1))
                             (address-> B 0 NewCap)
                             (address-> B 2 NewData)
-                            B)))))))
+                            B)))))
 
 (define bb.push
   B Byte -> (let Len (<-address B 1)
@@ -102,34 +102,34 @@
 
 (define bb.append-bb
   Dst Src -> (let DL (<-address Dst 1)
-               (let SL (<-address Src 1)
-                 (do (bb.ensure Dst (+ DL SL))
+                  SL (<-address Src 1)
+               (do (bb.ensure Dst (+ DL SL))
                      (bb.append-loop (<-address Dst 2) (<-address Src 2) DL 0 SL)
                      (address-> Dst 1 (+ DL SL))
-                     Dst))))
+                     Dst)))
 
 \\ ---- LEB128 Encoders ----
 
 (define bb.uleb128-loop
   B V -> (let Byte (bb.imod V 128)
-           (let Next (bb.idiv V 128)
-             (if (= Next 0)
+              Next (bb.idiv V 128)
+           (if (= Next 0)
                  (bb.push B Byte)
                  (do (bb.push B (+ Byte 128))
-                     (bb.uleb128-loop B Next))))))
+                     (bb.uleb128-loop B Next)))))
 
 (define bb.uleb128
   B V -> (bb.uleb128-loop B V))
 
 (define bb.sleb128-loop
   B V -> (let Byte (bb.imod V 128)
-           (let Next (bb.idiv (- V Byte) 128)
-             (let SignSet (>= Byte 64)
-               (if (or (and (= Next 0) (not SignSet))
+              Next (bb.idiv (- V Byte) 128)
+              SignSet (>= Byte 64)
+           (if (or (and (= Next 0) (not SignSet))
                        (and (= Next -1) SignSet))
                    (bb.push B Byte)
                    (do (bb.push B (+ Byte 128))
-                       (bb.sleb128-loop B Next)))))))
+                       (bb.sleb128-loop B Next)))))
 
 (define bb.sleb128
   B V -> (bb.sleb128-loop B V))
@@ -139,8 +139,8 @@
 (define bb.f64-pow2-pos
   0 -> 1
   N -> (let Half (bb.f64-pow2-pos (bb.idiv N 2))
-         (let Sq (* Half Half)
-           (if (= (bb.imod N 2) 1) (* Sq 2) Sq))))
+            Sq (* Half Half)
+         (if (= (bb.imod N 2) 1) (* Sq 2) Sq)))
 
 (define bb.f64-norm-hi
   X E -> (if (< X 2)
@@ -167,20 +167,20 @@
 (define bb.f64-emit-parts
   B Sign BiasedExp Mant52 ->
     (let Hi20 (bb.idiv Mant52 4294967296)
-      (let Lo32 (- Mant52 (* Hi20 4294967296))
-        (let B0 (bb.imod Lo32 256)
-          (let Lo24 (bb.idiv Lo32 256)
-            (let B1 (bb.imod Lo24 256)
-              (let Lo16 (bb.idiv Lo24 256)
-                (let B2 (bb.imod Lo16 256)
-                  (let B3 (bb.idiv Lo16 256)
-                    (let B4 (bb.imod Hi20 256)
-                      (let Hi12 (bb.idiv Hi20 256)
-                        (let B5 (bb.imod Hi12 256)
-                          (let Top4 (bb.idiv Hi12 256)
-                            (let B6 (+ (* (bb.imod BiasedExp 16) 16) Top4)
-                              (let B7 (+ (* Sign 128) (bb.idiv BiasedExp 16))
-                                (bb.push-bytes B [B0 B1 B2 B3 B4 B5 B6 B7]))))))))))))))))
+         Lo32 (- Mant52 (* Hi20 4294967296))
+         B0 (bb.imod Lo32 256)
+         Lo24 (bb.idiv Lo32 256)
+         B1 (bb.imod Lo24 256)
+         Lo16 (bb.idiv Lo24 256)
+         B2 (bb.imod Lo16 256)
+         B3 (bb.idiv Lo16 256)
+         B4 (bb.imod Hi20 256)
+         Hi12 (bb.idiv Hi20 256)
+         B5 (bb.imod Hi12 256)
+         Top4 (bb.idiv Hi12 256)
+         B6 (+ (* (bb.imod BiasedExp 16) 16) Top4)
+         B7 (+ (* Sign 128) (bb.idiv BiasedExp 16))
+      (bb.push-bytes B [B0 B1 B2 B3 B4 B5 B6 B7])))
 
 (define bb.f64-finite
   B Sign Ax ->
@@ -189,9 +189,9 @@
                   (if (< Ax 1)
                       (bb.f64-norm-lo Ax 0)
                       [Ax 0]))
-      (let M (hd Pair)
-        (let E (hd (tl Pair))
-          (if (< M 1)
+         M (hd Pair)
+         E (hd (tl Pair))
+      (if (< M 1)
               (let Mant (bb.floor (+ (* M 4503599627370496) 0.5))
                 (if (>= Mant 4503599627370496)
                     (bb.f64-emit-parts B Sign 1 0)
@@ -199,7 +199,7 @@
               (let Mant (bb.floor (+ (* (- M 1) 4503599627370496) 0.5))
                 (if (>= Mant 4503599627370496)
                     (bb.f64-emit-parts B Sign (+ E 1024) 0)
-                    (bb.f64-emit-parts B Sign (+ E 1023) Mant))))))))
+                    (bb.f64-emit-parts B Sign (+ E 1023) Mant))))))
 
 (define bb.f64-le
   B X ->
@@ -270,11 +270,11 @@
 
 (define vb.new
   Cap -> (let C (if (< Cap 8) 8 Cap)
-           (let V (absvector 3)
-             (do (address-> V 0 C)
+              V (absvector 3)
+           (do (address-> V 0 C)
                  (address-> V 1 0)
                  (address-> V 2 (absvector C))
-                 V))))
+                 V)))
 
 (define vb.len
   V -> (<-address V 1))
@@ -290,12 +290,12 @@
               (if (<= Need Cap)
                   V
                   (let NewCap (if (> (* Cap 2) Need) (* Cap 2) Need)
-                    (let OldData (<-address V 2)
-                      (let NewData (absvector NewCap)
-                        (do (bb.copy-loop NewData OldData 0 (<-address V 1))
+                       OldData (<-address V 2)
+                       NewData (absvector NewCap)
+                    (do (bb.copy-loop NewData OldData 0 (<-address V 1))
                             (address-> V 0 NewCap)
                             (address-> V 2 NewData)
-                            V)))))))
+                            V)))))
 
 (define vb.push
   V Item -> (let Len (<-address V 1)
@@ -328,12 +328,12 @@
 
 (define tbl.intern
   T Key -> (let D (<-address T 0)
-             (let Hit (d.get D Key -1)
-               (if (>= Hit 0)
+                Hit (d.get D Key -1)
+             (if (>= Hit 0)
                    Hit
                    (let Id (vb.push (<-address T 1) Key)
                      (do (shen.dict-> D Key Id)
-                         Id))))))
+                         Id)))))
 
 (define tbl.lookup
   T Key -> (d.get (<-address T 0) Key -1))

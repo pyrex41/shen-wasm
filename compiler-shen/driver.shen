@@ -13,24 +13,24 @@
 (define wasmgc.read-chunks-loop
   Stream Acc ->
     (let Res (wasmgc.read-bytes-chunk Stream 256 [])
-      (let Tag (hd Res)
-        (let Chunk (hd (tl Res))
-          (if (= Tag eof)
+         Tag (hd Res)
+         Chunk (hd (tl Res))
+      (if (= Tag eof)
               (kl.join-strs (p.rev [Chunk | Acc]))
-              (wasmgc.read-chunks-loop Stream [Chunk | Acc]))))))
+              (wasmgc.read-chunks-loop Stream [Chunk | Acc]))))
 
 (define wasmgc.read-file-str
   Path -> (let S (open Path in)
-            (let Content (trap-error (wasmgc.read-chunks-loop S [])
+               Content (trap-error (wasmgc.read-chunks-loop S [])
                            (/. E (do (close S) (simple-error (error-to-string E)))))
-              (do (close S) Content))))
+            (do (close S) Content)))
 
 (define wasmgc.read-kl-files-h
   [] Acc -> (p.rev Acc)
   [Path | Rest] Acc ->
     (let Src (wasmgc.read-file-str Path)
-      (let Forms (kl.read-all-str Src)
-        (wasmgc.read-kl-files-h Rest (p.rev-append Forms Acc)))))
+         Forms (kl.read-all-str Src)
+      (wasmgc.read-kl-files-h Rest (p.rev-append Forms Acc))))
 
 (define wasmgc.compile-kl-forms
   Forms DeepCalls? Redef? ->
@@ -44,12 +44,12 @@
 (define wasmgc.compile-files
   InPaths OutPath DeepCalls? Redef? ->
     (let Forms (wasmgc.read-kl-files-h InPaths [])
-      (let Bin (wasmgc.compile-kl-forms Forms DeepCalls? Redef?)
-        (let Out (open OutPath out)
-          (do (trap-error (bb.write-stream Bin Out)
+         Bin (wasmgc.compile-kl-forms Forms DeepCalls? Redef?)
+         Out (open OutPath out)
+      (do (trap-error (bb.write-stream Bin Out)
                 (/. E (do (close Out) (simple-error (error-to-string E)))))
               (close Out)
-              (bb.len Bin))))))
+              (bb.len Bin))))
 
 (define wasmgc.f64-bytes-h
   B I Acc -> (if (< I 0) Acc (wasmgc.f64-bytes-h B (- I 1) [(bb.get B I) | Acc])))
