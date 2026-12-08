@@ -26,6 +26,16 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Copy z3-solver browser Wasm assets for lazy-loaded client-side SMT verification
+          const z3SrcDir = path.resolve(__dirname, 'node_modules/z3-solver/build');
+          const z3DistDir = path.resolve(distDir, 'z3');
+          if (fs.existsSync(distDir) && fs.existsSync(z3SrcDir)) {
+            fs.mkdirSync(z3DistDir, {recursive: true});
+            for (const f of ['z3-built.js', 'z3-built.wasm']) {
+              const src = path.join(z3SrcDir, f);
+              if (fs.existsSync(src)) fs.copyFileSync(src, path.join(z3DistDir, f));
+            }
+          }
         },
       },
     ],

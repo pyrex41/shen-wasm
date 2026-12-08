@@ -24,6 +24,11 @@
   </head>
   <body class="bg-slate-50 text-slate-900 antialiased selection:bg-blue-100 selection:text-blue-900">
     <div id="root"></div>
+    <script>
+      if ('serviceWorker' in navigator && !window.crossOriginIsolated) {
+        navigator.serviceWorker.register('./coi-serviceworker.js').catch(() => {});
+      }
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

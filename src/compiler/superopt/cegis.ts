@@ -11,6 +11,7 @@
 
 import { compileKLambdaToWasmGC } from '../pipeline';
 import { isByokActive, proposeViaByok, type ByokConfig } from './byok';
+import { verifyWithZ3Wasm } from './z3Wasm';
 import type { L7_WasmGCModule, L8_WasmGCArtifact } from '../wasmgc/lower';
 import { instantiateWasmGC } from '../wasmgc/runtime';
 import { verifyWasmEquivalence, type VerificationReport } from './verifier';
@@ -292,6 +293,7 @@ export async function runCegisSuperopt(params: {
   maxAttempts?: number;
   apiBaseUrl?: string;
   useRosetteSmt?: boolean;
+  useBrowserZ3?: boolean;
   byok?: ByokConfig;
   onProgress?: (statusText: string, attemptsSoFar: CegisAttemptRecord[]) => void;
 }): Promise<SuperoptSessionResult> {
@@ -308,6 +310,7 @@ export async function runCegisSuperopt(params: {
     maxAttempts = 3,
     apiBaseUrl = envProxy,
     useRosetteSmt = false,
+    useBrowserZ3 = false,
     byok,
     onProgress,
   } = params;
@@ -485,13 +488,24 @@ export async function runCegisSuperopt(params: {
     }
 
     let smtVerification: SmtVerificationResult | undefined;
-    if (useRosetteSmt) {
+    if (useRosetteSmt || useBrowserZ3) {
       onProgress?.(
-        `Round ${attempt}/${maxAttempts}: Running Layer 2.5 Z3 SMT equivalence proof (Rosette)...`,
+        useRosetteSmt
+          ? `Round ${attempt}/${maxAttempts}: Running Layer 2.5 Z3 SMT equivalence proof (Rosette)...`
+          : `Round ${attempt}/${maxAttempts}: Running Layer 2.5 Z3 Wasm equivalence proof in browser...`,
         [...attempts]
       );
-      const helperWats = extractHelperWatsForTarget(compiled.l7Module, target.name);
-      smtVerification = await callSmtVerify(apiBaseUrl, target.originalWat, patched.rewrittenWat, helperWats);
+      if (useRosetteSmt) {
+        const helperWats = extractHelperWatsForTarget(compiled.l7Module, target.name);
+        smtVerification = await callSmtVerify(apiBaseUrl, target.originalWat, patched.rewrittenWat, helperWats);
+      } else {
+        smtVerification = await verifyWithZ3Wasm({
+          origWat: target.originalWat,
+          optInstructions: prop.instructions ?? [],
+          paramNames: target.params.map((p) => p.name),
+          extraLocals: prop.extraLocals ?? [],
+        });
+      }
       if (smtVerification.status === 'sat' && !smtVerification.verified) {
         attempts.push({
           attempt,

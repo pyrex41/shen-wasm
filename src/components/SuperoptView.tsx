@@ -86,6 +86,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   const [serverDefaultModel, setServerDefaultModel] = useState<string>('gemini-4-hydrogen');
   const [hasServerKey, setHasServerKey] = useState<boolean>(false);
   const [hasRosette, setHasRosette] = useState<boolean>(false);
+  const [useBrowserZ3, setUseBrowserZ3] = useState<boolean>(false);
   const [byokConfig, setByokConfig] = useState<ByokConfig>(() => loadByokConfig());
   const [showByokPanel, setShowByokPanel] = useState<boolean>(false);
   const [manualWasmBody, setManualWasmBody] = useState<string>('');
@@ -275,6 +276,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         maxAttempts: 3,
         apiBaseUrl: proxyBase,
         useRosetteSmt: hasRosette,
+        useBrowserZ3: !hasRosette && useBrowserZ3,
         byok: byokConfig,
         onProgress: (status, attemptsSoFar) => {
           setProgressText(status);
@@ -346,6 +348,21 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {!hasRosette && (
+            <button
+              type="button"
+              onClick={() => setUseBrowserZ3((v) => !v)}
+              title="Lazy-load Z3 Wasm in the browser for Layer 2.5 bitvector SMT equivalence proofs"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                useBrowserZ3
+                  ? 'text-indigo-800 bg-indigo-50 border-indigo-200 hover:bg-indigo-100'
+                  : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              {useBrowserZ3 ? 'Z3 Wasm: On' : 'Z3 Wasm (Browser SMT)'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowByokPanel((v) => !v)}
