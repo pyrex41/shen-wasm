@@ -28,6 +28,10 @@ import {
   type SuperoptSessionResult,
 } from '../compiler/superopt/cegis';
 import { extractSuperoptTargets } from '../compiler/superopt/wasmAsm';
+import {
+  type BrowserWasmSuperoptResult,
+  runInBrowserWasmSuperopt,
+} from '../compiler/superopt/wasmSuperopt';
 
 interface SuperoptViewProps {
   workbenchSource: string;
@@ -36,6 +40,7 @@ interface SuperoptViewProps {
 }
 
 type ModelMode =
+  | '__wasm_superopt__'
   | '__default__'
   | 'gemini-4-hydrogen'
   | 'gemini-3.1-flash-lite'
@@ -82,12 +87,11 @@ function extractEditableBodyFromWat(originalWat: string): string {
 export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram }: SuperoptViewProps) {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(SUPEROPT_PRESETS[0].id);
   const [selectedTargetFn, setSelectedTargetFn] = useState<string>('');
-  const [modelMode, setModelMode] = useState<ModelMode>('__default__');
+  const [modelMode, setModelMode] = useState<ModelMode>('__wasm_superopt__');
   const [customModelId, setCustomModelId] = useState<string>('');
   const [serverDefaultModel, setServerDefaultModel] = useState<string>('gemini-4-hydrogen');
   const [hasServerKey, setHasServerKey] = useState<boolean>(false);
   const [hasRosette, setHasRosette] = useState<boolean>(false);
-  const [useBrowserZ3, setUseBrowserZ3] = useState<boolean>(false);
   const [byokConfig, setByokConfig] = useState<ByokConfig>(() => loadByokConfig());
   const [showByokPanel, setShowByokPanel] = useState<boolean>(false);
   const [manualWasmBody, setManualWasmBody] = useState<string>('');
@@ -95,6 +99,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   const [progressText, setProgressText] = useState<string>('');
   const [liveAttempts, setLiveAttempts] = useState<CegisAttemptRecord[]>([]);
   const [session, setSession] = useState<SuperoptSessionResult | null>(null);
+  const [wasmSuperoptResult, setWasmSuperoptResult] = useState<BrowserWasmSuperoptResult | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [rightTab, setRightTab] = useState<'cegis' | 'proof'>('cegis');
   const [showSource, setShowSource] = useState(false);
@@ -193,12 +198,19 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
   }, [activeTarget]);
 
   const effectiveModel = useMemo(() => {
-    if (modelMode === '__skip__' || modelMode === '__rosette__' || modelMode === '__z3_wasm__') return undefined;
+    if (
+      modelMode === '__wasm_superopt__' ||
+      modelMode === '__skip__' ||
+      modelMode === '__rosette__' ||
+      modelMode === '__z3_wasm__'
+    )
+      return undefined;
     if (modelMode === '__default__') return undefined;
     if (modelMode === '__custom__') return customModelId.trim() || undefined;
     return modelMode;
   }, [modelMode, customModelId]);
 
+  const isWasmSuperoptMode = modelMode === '__wasm_superopt__';
   const isSkipAi = modelMode === '__skip__' || modelMode === '__z3_wasm__';
   const isZ3WasmMode = modelMode === '__z3_wasm__';
   const isRosetteMode = modelMode === '__rosette__';
@@ -216,8 +228,28 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     if (!activeTarget) return;
     setIsRunning(true);
     setSession(null);
+    setWasmSuperoptResult(null);
     setLiveAttempts([]);
     setFatalError(null);
+
+    if (isWasmSuperoptMode) {
+      setProgressText('Running in-browser wasm-superopt (134 Z3-certified rules)...');
+      try {
+        const binary = compiledBaseline.res.artifact?.binary;
+        if (!binary) {
+          setFatalError('Baseline Wasm binary is unavailable for this program.');
+          return;
+        }
+        const res = await runInBrowserWasmSuperopt(binary);
+        setWasmSuperoptResult(res);
+      } catch (e) {
+        setFatalError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setIsRunning(false);
+        setProgressText('');
+      }
+      return;
+    }
 
     if (isRosetteMode) {
       setProgressText('Synthesizing equivalent Wasm via Rosette + Z3 SMT...');
@@ -244,7 +276,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
     }
 
     if (isSkipAi) {
-      const runZ3Browser = !hasRosette && (isZ3WasmMode || useBrowserZ3);
+      const runZ3Browser = !hasRosette && isZ3WasmMode;
       setProgressText(
         hasRosette
           ? 'Assembling manual Wasm & running small-step + Z3 SMT + differential verifier...'
@@ -282,7 +314,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         maxAttempts: 3,
         apiBaseUrl: proxyBase,
         useRosetteSmt: hasRosette,
-        useBrowserZ3: !hasRosette && useBrowserZ3,
+        useBrowserZ3: false,
         byok: byokConfig,
         onProgress: (status, attemptsSoFar) => {
           setProgressText(status);
@@ -354,21 +386,6 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {!hasRosette && (
-            <button
-              type="button"
-              onClick={() => setUseBrowserZ3((v) => !v)}
-              title="Lazy-load Z3 Wasm in the browser for Layer 2.5 bitvector SMT equivalence proofs"
-              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                useBrowserZ3
-                  ? 'text-indigo-800 bg-indigo-50 border-indigo-200 hover:bg-indigo-100'
-                  : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              {useBrowserZ3 ? 'Z3 Wasm: On' : 'Z3 Wasm (Browser SMT)'}
-            </button>
-          )}
           <button
             type="button"
             onClick={() => setShowByokPanel((v) => !v)}
@@ -399,16 +416,20 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
           >
             <Play className="w-3.5 h-3.5" />
             {isRunning
-              ? isRosetteMode
-                ? 'Running Rosette + Z3...'
-                : isSkipAi
-                  ? 'Verifying Wasm...'
-                  : 'Running CEGIS Loop...'
-              : isRosetteMode
-                ? 'Synthesize with Rosette + Z3'
-                : isSkipAi
-                  ? 'Verify & Benchmark Manual Wasm'
-                  : 'Run Verified Superopt'}
+              ? isWasmSuperoptMode
+                ? 'Running Wasm Superopt...'
+                : isRosetteMode
+                  ? 'Running Rosette + Z3...'
+                  : isSkipAi
+                    ? 'Verifying Wasm...'
+                    : 'Running CEGIS Loop...'
+              : isWasmSuperoptMode
+                ? 'Run Wasm Superopt (In-Browser)'
+                : isRosetteMode
+                  ? 'Synthesize with Rosette + Z3'
+                  : isSkipAi
+                    ? 'Verify & Benchmark Manual Wasm'
+                    : 'Run Verified Superopt'}
           </button>
         </div>
       </div>
@@ -573,6 +594,9 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
             disabled={isRunning}
             className="px-3 py-1.5 text-xs font-mono font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
           >
+            <option value="__wasm_superopt__">
+              Wasm Superopt (134 Z3-certified rules — In-Browser)
+            </option>
             <option value="__default__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
               Default ({serverDefaultModel}){!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
             </option>
@@ -613,9 +637,55 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
           </button>
         </div>
 
+        {/* In-Browser Wasm Superopt Result Strip */}
+        {wasmSuperoptResult && (
+          <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+              <ShieldCheck className="w-4 h-4" />
+              {wasmSuperoptResult.rulesCount} Z3-certified rules ({wasmSuperoptResult.elapsedMs.toFixed(1)} ms)
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="text-slate-600 font-mono">
+              {wasmSuperoptResult.functionsChanged}/{wasmSuperoptResult.functions} fns changed
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="text-slate-600 font-mono">
+              {wasmSuperoptResult.windowsRewritten} windows rewritten
+              {wasmSuperoptResult.loopsCollapsed > 0 ? `, ${wasmSuperoptResult.loopsCollapsed} loops collapsed` : ''}
+              {wasmSuperoptResult.branchesFolded > 0 ? `, ${wasmSuperoptResult.branchesFolded} branches folded` : ''}
+            </span>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className={`font-mono font-semibold ${wasmSuperoptResult.moduleBytesAfter < wasmSuperoptResult.moduleBytesBefore ? 'text-emerald-700' : 'text-slate-500'}`}>
+              {wasmSuperoptResult.moduleBytesBefore} → {wasmSuperoptResult.moduleBytesAfter} B
+              {wasmSuperoptResult.moduleBytesAfter === wasmSuperoptResult.moduleBytesBefore ? ' (unchanged)' : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const copy = new Uint8Array(wasmSuperoptResult.wasm.length);
+                copy.set(wasmSuperoptResult.wasm);
+                const blob = new Blob([copy.buffer], { type: 'application/wasm' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${(activeTarget?.name ?? 'module').replace(/[^a-z0-9]+/gi, '-')}-superopt.wasm`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-50"
+            >
+              <Download className="w-3 h-3" />
+              Export .wasm
+            </button>
+          </div>
+        )}
+
         {/* Unboxed Verified Speedup Strip */}
         {session?.verified && session.benchmark && session.winningAttempt?.verification && (() => {
           const badge = formatProofBadge(session.winningAttempt.smtVerification);
+          const isUnchanged =
+            session.benchmark.o2Ops === session.benchmark.superoptOps &&
+            Math.abs(session.benchmark.speedup - 1) < 0.05;
           return (
           <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
             <span className={`inline-flex items-center gap-1 font-semibold ${badge.isTotal ? 'text-emerald-700' : badge.isBounded ? 'text-blue-700' : 'text-emerald-700'}`}>
@@ -635,10 +705,12 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
               Superopt: {session.benchmark.superoptBestMs < 0.01 ? `${(session.benchmark.superoptBestMs * 1000).toFixed(2)} µs` : `${session.benchmark.superoptBestMs.toFixed(3)} ms`}
             </span>
             <span aria-hidden="true" className="text-slate-300">·</span>
-            <span className="font-mono font-bold text-emerald-700">
-              {session.benchmark.speedup >= 10
-                ? `${session.benchmark.speedup.toFixed(0)}× faster`
-                : `${session.benchmark.speedup.toFixed(2)}× faster`}
+            <span className={`font-mono font-bold ${isUnchanged ? 'text-slate-500' : 'text-emerald-700'}`}>
+              {isUnchanged
+                ? 'unchanged (1.00×)'
+                : session.benchmark.speedup >= 10
+                  ? `${session.benchmark.speedup.toFixed(0)}× faster`
+                  : `${session.benchmark.speedup.toFixed(2)}× faster`}
             </span>
             <span aria-hidden="true" className="text-slate-300">·</span>
             <span className="text-slate-500 font-mono">
