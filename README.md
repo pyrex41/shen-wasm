@@ -89,13 +89,13 @@ If any layer finds a discrepancy, it extracts a **concrete counterexample** (exa
 
 In the **Superoptimizer** tab, choose a **Program** (from 5 built-in kernels, the current Compiler Workbench, or an uploaded `.kl`/`.shen` file), pick a **Target Wasm Function**, and choose a **Model / Mode**:
 
-| Option | Requires API Key? | How It Works |
-| :--- | :---: | :--- |
-| **Default (`gemini-4-hydrogen`)** | Yes (`GEMINI_API_KEY`) | Runs a 3-round **CEGIS loop** with the server's configured `GEMINI_MODEL` (`gemini-4-hydrogen` by default). Proposes Wasm rewrites and proof obligations, repairing automatically from verifier counterexamples. |
-| **`gemini-4-hydrogen` / `gemini-3.1-flash-lite`** | Yes (`GEMINI_API_KEY`) | Explicitly selects a specific Gemini model for the CEGIS loop. |
-| **Rosette + Z3 (Offline SMT Synthesis)** | **No** (local Racket + Rosette + Z3) | Zero-LLM offline program synthesis via `tools/rosette-superopt/synth-smt.rkt`. Synthesizes verified rewrites using Rosette sketches (`parity`, `closed-form`, `peephole`, `fib-loop`, `auto`) and proves equivalence directly in Z3. |
-| **Custom model ID...** | Yes (`GEMINI_API_KEY`) | Lets you enter any non-deprecated Gemini model ID for CEGIS experimentation. |
-| **Skip AI (Manual Wasm)** | **No** (fully offline) | Turns the right-hand diff pane into an editable flat Wasm assembler so you can hand-write or tweak instructions (plus `(local $x i32\|i64)` declarations) and run the exact same verifier and live speedup benchmark locally. |
+| Option | Availability | How It Works |
+| :--- | :--- | :--- |
+| **Default / Gemini models / Custom model ID** | **Static (BYOK)**, **Capped Free Proxy**, or **Local Server** | Runs a 3-round **CEGIS loop** proposing Wasm rewrites and proof obligations, repairing automatically from verifier counterexamples. On static deployments, configure your own key via **AI Compute (BYOK)** (Gemini API or OpenAI-compatible / OpenRouter / local Ollama) or use the optional capped Cloudflare Worker proxy (`workers/superopt-proxy/`). |
+| **Rosette + Z3 (Offline SMT Synthesis)** | **Local server only** (`npm run dev` + Racket/Rosette/Z3) | Zero-LLM offline program synthesis via [`pyrex41/wasm-superopt`](https://github.com/pyrex41/wasm-superopt). Automatically disabled in static browser deployments (GitHub Pages). |
+| **Skip AI (Manual Wasm)** | **Always available** (100% client-side) | Turns the right-hand diff pane into an editable flat Wasm assembler so you can hand-write or tweak instructions (plus `(local $x i32\|i64)` declarations) and run the exact same verifier and live speedup benchmark locally in the browser. |
+
+> **Live Demo:** [`https://pyrex41.github.io/shen-wasm/`](https://pyrex41.github.io/shen-wasm/) runs the entire Shen 43.7 WasmGC REPL, Nanopass compiler, and client-side Wasm verifier statically in the browser, with optional BYOK AI compute and a rate-limited free-tier Cloudflare Worker proxy. Server-only features (Racket + Rosette Z3 SMT) are automatically disabled on static hosting.
 
 ### Verification Stack & Honest Proof Badges
 

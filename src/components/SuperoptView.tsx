@@ -371,7 +371,7 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
           <button
             type="button"
             onClick={handleRunSuperopt}
-            disabled={isRunning || !activeTarget}
+            disabled={isRunning || !activeTarget || (isRosetteMode && !hasRosette)}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
@@ -550,13 +550,21 @@ export function SuperoptView({ workbenchSource, workbenchLabel, onUploadProgram 
             disabled={isRunning}
             className="px-3 py-1.5 text-xs font-mono font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
           >
-            <option value="__default__">Default ({serverDefaultModel})</option>
-            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
-            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
-            <option value="__rosette__">
-              Rosette + Z3 (Offline SMT Synthesis){!hasRosette ? ' — unavailable' : ''}
+            <option value="__default__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+              Default ({serverDefaultModel}){!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
             </option>
-            <option value="__custom__">Custom model ID...</option>
+            <option value="gemini-4-hydrogen" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+              gemini-4-hydrogen{!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
+            </option>
+            <option value="gemini-3.1-flash-lite" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+              gemini-3.1-flash-lite{!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
+            </option>
+            <option value="__rosette__" disabled={!hasRosette}>
+              Rosette + Z3 (Offline SMT Synthesis){!hasRosette ? ' — local server only' : ''}
+            </option>
+            <option value="__custom__" disabled={!hasServerKey && !isByokActive(byokConfig)}>
+              Custom model ID...{!hasServerKey && !isByokActive(byokConfig) ? ' — requires server or BYOK' : ''}
+            </option>
             <option value="__skip__">Skip AI (Manual Wasm)</option>
           </select>
 
