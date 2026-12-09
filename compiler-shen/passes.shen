@@ -333,6 +333,8 @@
   [do | Exprs] -> (p1.desugar-do Exprs)
   [lambda X Body] -> [lam X (p1.desugar Body)]
   [freeze Body] -> [lam $_thunk (p1.desugar Body)]
+  [thaw [freeze Body]] -> (p1.desugar Body)
+  [[lambda X Body] Arg] -> [let X (p1.desugar Arg) (p1.desugar Body)]
   [trap-error Body Handler] -> [trap (p1.desugar Body) (p1.desugar Handler)]
   [Fn | Args] -> [app (p1.desugar Fn) (p1.desugar-list Args)])
 
