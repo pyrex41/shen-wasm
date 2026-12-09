@@ -1000,9 +1000,18 @@ function inlineL2Program(prog: L2_Program): L2_Program {
       case 'Let': {
         const init = rewrite(e.init, depth, active);
         const body = rewrite(e.body, depth, active);
-        // inline-frozen: if init is a Lambda used at most once, substitute directly
-        if (init.tag === 'Lambda' && countVarUses(body, e.name) === 1) {
-          return substVar(body, e.name, init);
+        // inline-frozen / let-lambda (from tizoc/shen-jit normalise.shen):
+        // substitute small Lambda/freeze bindings used <= 3 times (alpha-cloning each copy)
+        if (init.tag === 'Lambda') {
+          const uses = countVarUses(body, e.name);
+          if (uses === 1 || (uses > 1 && uses <= 3 && countNodes(init).nodes <= 25)) {
+            const subAll = (node: L2_Expr): L2_Expr => {
+              if (uses === 1) return substVar(node, e.name, init);
+              // Alpha-clone init at each use site
+              return substVar(node, e.name, alphaClone(init, new Map()));
+            };
+            return rewrite(subAll(body), depth, active);
+          }
         }
         return { tag: 'Let', name: e.name, init, body };
       }
