@@ -3602,8 +3602,14 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
     const importTypeIdxs = mod.imports.map((imp) => getFuncTypeIdx(imp.params, imp.results));
     const funcTypeIdxs = mod.functions.map((f) => getFuncTypeIdx(f.params, f.results));
 
-    const allRecTypes = [...coreTypes, ...extraTypes];
-    const typeSecPayload = [0x01, 0x4e, ...encodeVec(allRecTypes)];
+    // Emit core WasmGC struct/array types in a single rec group, and keep
+    // function/import/tag signatures as standalone singleton types so cross-module
+    // WasmGC linking (e.g. Wasmtime --preload) matches standard func types.
+    const typeEntries: number[][] = [
+      [0x4e, ...encodeVec(coreTypes)],
+      ...extraTypes,
+    ];
+    const typeSecPayload = encodeVec(typeEntries);
 
     // Import Section (id = 2)
     const importEntries = mod.imports.map((imp, i) => [
