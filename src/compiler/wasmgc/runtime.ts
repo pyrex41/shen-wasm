@@ -330,6 +330,193 @@ export async function instantiateWasmGC(
     params: string[];
     body: WasmVal;
     ast: DynAst;
+    compiled?: (...args: WasmVal[]) => WasmVal;
+  }
+
+  function compileDynDefun(fnName: string, params: string[], ast: DynAst): ((...args: WasmVal[]) => WasmVal) | undefined {
+    const lits: WasmVal[] = [];
+    const addLit = (v: WasmVal): string => {
+      const idx = lits.length;
+      lits.push(v);
+      return `lits[${idx}]`;
+    };
+    let nextVar = 0;
+    const fresh = (p: string) => `${p}${nextVar++}`;
+
+    // Check if AST has any 'raw' nodes; if so, fall back to evalDynAst
+    const hasRaw = (a: DynAst): boolean => {
+      switch (a.k) {
+        case 'raw': return true;
+        case 'lit': case 'var': return false;
+        case 'if': return hasRaw(a.c) || hasRaw(a.t) || hasRaw(a.e);
+        case 'cond': return a.clauses.some(([c, b]) => hasRaw(c) || hasRaw(b));
+        case 'let': return hasRaw(a.i) || hasRaw(a.b);
+        case 'lam': return hasRaw(a.b);
+        case 'frz': return hasRaw(a.b);
+        case 'and': case 'or': case 'do': return hasRaw(a.a) || hasRaw(a.b);
+        case 'call': return a.args.some(hasRaw);
+      }
+    };
+    if (hasRaw(ast)) return undefined;
+
+    const paramVars = params.map((_, i) => `p${i}`);
+    const initScope = new Map<string, string>();
+    params.forEach((p, i) => initScope.set(p, paramVars[i]));
+
+    const emitExpr = (a: DynAst, scope: Map<string, string>): string => {
+      switch (a.k) {
+        case 'lit': return addLit(a.v);
+        case 'var': {
+          const v = scope.get(a.n);
+          return v !== undefined ? v : addLit(internSymbol(a.n));
+        }
+        case 'if':
+          return `(rt.tag(${emitExpr(a.c, scope)})===1?${emitExpr(a.t, scope)}:${emitExpr(a.e, scope)})`;
+        case 'cond': {
+          let expr = `rt.err("cond: no matching clause")`;
+          for (let i = a.clauses.length - 1; i >= 0; i--) {
+            const [c, b] = a.clauses[i];
+            expr = `(rt.tag(${emitExpr(c, scope)})===1?${emitExpr(b, scope)}:${expr})`;
+          }
+          return expr;
+        }
+        case 'let': {
+          const vn = fresh('v');
+          const next = new Map(scope);
+          next.set(a.n, vn);
+          return `((${vn})=>${emitExpr(a.b, next)})(${emitExpr(a.i, scope)})`;
+        }
+        case 'lam': {
+          const vn = fresh('a');
+          const next = new Map(scope);
+          next.set(a.p, vn);
+          return `rt.mkClos((${vn})=>${emitExpr(a.b, next)})`;
+        }
+        case 'frz':
+          return `rt.mkClos(()=>${emitExpr(a.b, scope)})`;
+        case 'and':
+          return `(rt.tag(${emitExpr(a.a, scope)})===1?${emitExpr(a.b, scope)}:rt.f)`;
+        case 'or':
+          return `(rt.tag(${emitExpr(a.a, scope)})===1?rt.t:${emitExpr(a.b, scope)})`;
+        case 'do':
+          return `(${emitExpr(a.a, scope)},${emitExpr(a.b, scope)})`;
+        case 'call': {
+          const op = a.op;
+          const args = a.args.map((x) => emitExpr(x, scope));
+          if (scope.has(op)) {
+            let acc = scope.get(op)!;
+            for (const arg of args) acc = `rt.app(${acc},${arg})`;
+            return acc;
+          }
+          if (op === 'cons' && args.length === 2) return `rt.cons(${args[0]},${args[1]})`;
+          if (op === 'hd' && args.length === 1) return `rt.hd(${args[0]})`;
+          if (op === 'tl' && args.length === 1) return `rt.tl(${args[0]})`;
+          if (op === 'cons?' && args.length === 1) return `(rt.tag(${args[0]})===7?rt.t:rt.f)`;
+          if (op === '=' && args.length === 2) return `(rt.eq(${args[0]},${args[1]})?rt.t:rt.f)`;
+          if (op === 'thaw' && args.length === 1) return `rt.app(${args[0]},rt.nil)`;
+          if (op === '+' && args.length === 2) return `rt.mkF(rt.num(${args[0]})+rt.num(${args[1]}))`;
+          if (op === '-' && args.length === 2) return `rt.mkF(rt.num(${args[0]})-rt.num(${args[1]}))`;
+          if (op === '*' && args.length === 2) return `rt.mkF(rt.num(${args[0]})*rt.num(${args[1]}))`;
+          if (op === '<' && args.length === 2) return `(rt.num(${args[0]})<rt.num(${args[1]})?rt.t:rt.f)`;
+          if (op === '>' && args.length === 2) return `(rt.num(${args[0]})>rt.num(${args[1]})?rt.t:rt.f)`;
+          if (op === '<=' && args.length === 2) return `(rt.num(${args[0]})<=rt.num(${args[1]})?rt.t:rt.f)`;
+          if (op === '>=' && args.length === 2) return `(rt.num(${args[0]})>=rt.num(${args[1]})?rt.t:rt.f)`;
+          if (op === '<-address' && args.length === 2) return `rt.vget(${args[0]},rt.num(${args[1]})|0)`;
+          if (op === 'address->' && args.length === 3) return `rt.vset(${args[0]},rt.num(${args[1]})|0,${args[2]})`;
+          if (op === 'absvector' && args.length === 1) return `rt.mkV(rt.num(${args[0]})|0)`;
+          if (op === 'absvector?' && args.length === 1) return `(rt.tag(${args[0]})===8?rt.t:rt.f)`;
+          return `rt.call(${JSON.stringify(op)},[${args.join(',')}])`;
+        }
+        default:
+          return 'rt.nil';
+      }
+    };
+
+    // Emit tail-position code so self-recursive tail calls become a `while(true)` loop!
+    const emitTail = (a: DynAst, scope: Map<string, string>): string => {
+      if (a.k === 'if') {
+        return `if(rt.tag(${emitExpr(a.c, scope)})===1){${emitTail(a.t, scope)}}else{${emitTail(a.e, scope)}}`;
+      }
+      if (a.k === 'cond') {
+        let s = '';
+        for (let i = 0; i < a.clauses.length; i++) {
+          const [c, b] = a.clauses[i];
+          s += `${i === 0 ? 'if' : 'else if'}(rt.tag(${emitExpr(c, scope)})===1){${emitTail(b, scope)}}`;
+        }
+        s += `else{rt.err("cond: no matching clause");}`;
+        return s;
+      }
+      if (a.k === 'let') {
+        const vn = fresh('v');
+        const next = new Map(scope);
+        next.set(a.n, vn);
+        return `{const ${vn}=${emitExpr(a.i, scope)};${emitTail(a.b, next)}}`;
+      }
+      if (a.k === 'do') {
+        return `${emitExpr(a.a, scope)};${emitTail(a.b, scope)}`;
+      }
+      if (a.k === 'call' && a.op === fnName && a.args.length === params.length && !scope.has(fnName)) {
+        const temps = a.args.map((x) => emitExpr(x, scope));
+        const tvs = temps.map(() => fresh('t'));
+        let s = tvs.map((tv, i) => `const ${tv}=${temps[i]};`).join('');
+        s += paramVars.map((pv, i) => `${pv}=${tvs[i]};`).join('');
+        s += 'continue;';
+        return s;
+      }
+      return `return ${emitExpr(a, scope)};`;
+    };
+
+    try {
+      const bodyCode = `while(true){${emitTail(ast, initScope)}}`;
+      const factory = new Function('rt', 'lits', `return function(${paramVars.join(',')}){${bodyCode}};`);
+      const rt = {
+        tag: exp.$tag,
+        t: exp.$get_bool(1),
+        f: exp.$get_bool(0),
+        nil: exp.$get_nil(),
+        cons: exp.$make_cons,
+        hd: exp.$cons_hd,
+        tl: exp.$cons_tl,
+        eq: wasmEq,
+        mkF: exp.$make_float,
+        num: (v: WasmVal) => requireNum(v, 'op'),
+        vget: exp.$vec_get,
+        vset: (v: WasmVal, i: number, x: WasmVal) => { exp.$vec_set(v, i, x); return v; },
+        mkV: exp.$make_vec,
+        mkClos: makeEvalClosure,
+        app: applyCallable,
+        err: raiseShenError,
+        call: (op: string, args: WasmVal[]): WasmVal => {
+          const dynFn = dynamicFns.get(op);
+          if (dynFn) return invokeDynamicDefun(dynFn, args);
+          const compiledFn = exp[`fn:${op}`];
+          if (typeof compiledFn === 'function') {
+            const fn = compiledFn as (...a: WasmVal[]) => WasmVal;
+            if (args.length === fn.length) return runWithDrive(() => fn(...args));
+            const inv = (a: WasmVal[]): WasmVal => {
+              if (a.length < fn.length) return makeEvalClosure((x: WasmVal) => inv([...a, x]));
+              let r = runWithDrive(() => fn(...a.slice(0, fn.length)));
+              for (let i = fn.length; i < a.length; i++) r = applyCallable(r, a[i]);
+              return r;
+            };
+            return inv(args);
+          }
+          if (op === 'value') {
+            const k = getSymName(args[0]);
+            if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
+            return globals.get(k);
+          }
+          if (op === 'set') { globals.set(getSymName(args[0]), args[1]); return args[1]; }
+          let fallbackList = exp.$get_nil();
+          for (let i = args.length - 1; i >= 0; i--) fallbackList = exp.$make_cons(args[i], fallbackList);
+          fallbackList = exp.$make_cons(internSymbol(op), fallbackList);
+          return evalKlValue(fallbackList, new Map());
+        },
+      };
+      return factory(rt, lits) as (...args: WasmVal[]) => WasmVal;
+    } catch {
+      return undefined;
+    }
   }
 
   function extractDynAst(node: WasmVal): DynAst {
@@ -570,9 +757,14 @@ export async function instantiateWasmGC(
     if (args.length < def.params.length) {
       return makeEvalClosure((nextArg: WasmVal) => invokeDynamicDefun(def, [...args, nextArg]));
     }
-    const nextEnv: Record<string, WasmVal> = Object.create(null);
-    for (let i = 0; i < def.params.length; i++) nextEnv[def.params[i]] = args[i];
-    let res = evalDynAst(def.ast, nextEnv);
+    let res: WasmVal;
+    if (def.compiled) {
+      res = def.compiled(...args.slice(0, def.params.length));
+    } else {
+      const nextEnv: Record<string, WasmVal> = Object.create(null);
+      for (let i = 0; i < def.params.length; i++) nextEnv[def.params[i]] = args[i];
+      res = evalDynAst(def.ast, nextEnv);
+    }
     for (let i = def.params.length; i < args.length; i++) {
       res = applyCallable(res, args[i]);
     }
@@ -647,7 +839,8 @@ export async function instantiateWasmGC(
         if (op === 'defun') {
           const fnName = getSymName(list[1]);
           const params = listToArray(list[2]).map((p) => getSymName(p));
-          const def: DynDefun = { params, body: list[3], ast: extractDynAst(list[3]) };
+          const ast = extractDynAst(list[3]);
+          const def: DynDefun = { params, body: list[3], ast, compiled: compileDynDefun(fnName, params, ast) };
           dynamicFns.set(fnName, def);
           const slot = dynSlotByName.get(fnName);
           if (slot !== undefined) {
