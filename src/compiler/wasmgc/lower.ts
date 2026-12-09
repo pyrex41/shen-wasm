@@ -1537,8 +1537,25 @@ export function makePass7LowerToWasmGC(
                   }
                   if (prim === 'value' && args.length === 1) {
                     emitNullBranch(() => {
-                      emitAtom(args[0]);
-                      emit([OP.CALL, ...uleb128(IMP.GLOBAL_TRY_GET)], 'call $host.global_try_get');
+                      if (isO2 && !redefinable) {
+                        emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
+                        emitAtom(args[0]);
+                        emit([OP.GC_PREFIX, GC.REF_TEST, ...uleb128(TYPE_IDX.SYM)], '  ref.test $Sym');
+                        emit([OP.IF, 0x40], '  if');
+                        emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '    global.get $g_sym_vals');
+                        emitAtom(args[0]);
+                        emit([OP.GC_PREFIX, GC.REF_CAST, ...uleb128(TYPE_IDX.SYM)], '    ref.cast $Sym');
+                        emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.SYM), ...uleb128(0)], '    struct.get $Sym 0');
+                        emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '    array.get $Vec');
+                        emit([0xd6, ...uleb128(1)], '    br_on_non_null 1');
+                        emit([OP.END], '  end');
+                        emitAtom(args[0]);
+                        emit([OP.CALL, ...uleb128(IMP.GLOBAL_TRY_GET)], '  call $host.global_try_get');
+                        emit([OP.END], 'end');
+                      } else {
+                        emitAtom(args[0]);
+                        emit([OP.CALL, ...uleb128(IMP.GLOBAL_TRY_GET)], 'call $host.global_try_get');
+                      }
                     }, 'value');
                     break;
                   }
