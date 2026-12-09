@@ -278,18 +278,34 @@ export async function instantiateWasmGC(
     return { key, handle: streamTable.get(key) };
   }
 
+  function getStdStreamName(v: WasmVal): 'stinput' | 'stoutput' | 'sterror' | null {
+    if (exp.$tag(v) !== 5) return null;
+    const name = symNameById[exp.$get_sym_id(v)];
+    if (name === 'stinput' || name === 'stoutput' || name === 'sterror') return name;
+    return null;
+  }
+
   function handleIoOp(op: number, a: WasmVal, b: WasmVal): WasmVal {
     if (op === 1) {
       const text = exp.$tag(a) === 6 ? exp.$get_str(a) : formatValue(a);
       const stream = resolveStreamHandle(b);
       if (stream && hostIo) {
-        if (hostIo.writeString) {
-          hostIo.writeString(stream.handle, text);
-        } else {
-          for (let i = 0; i < text.length; i++) hostIo.writeByte(stream.handle, text.charCodeAt(i) & 0xff);
+        try {
+          if (hostIo.writeString) {
+            hostIo.writeString(stream.handle, text);
+          } else {
+            for (let i = 0; i < text.length; i++) hostIo.writeByte(stream.handle, text.charCodeAt(i) & 0xff);
+          }
+        } catch (e) {
+          raiseShenError(`pr: ${e instanceof Error ? e.message : String(e)}`);
         }
       } else {
-        stdout.push(text);
+        const std = getStdStreamName(b);
+        if (std === 'stoutput' || std === 'sterror') {
+          stdout.push(text);
+        } else {
+          raiseShenError(`pr: invalid or closed stream ${formatValue(b)}`);
+        }
       }
       return a;
     }
@@ -297,18 +313,35 @@ export async function instantiateWasmGC(
       const code = Math.trunc(requireNum(a, 'write-byte'));
       const stream = resolveStreamHandle(b);
       if (stream && hostIo) {
-        hostIo.writeByte(stream.handle, code & 0xff);
+        try {
+          hostIo.writeByte(stream.handle, code & 0xff);
+        } catch (e) {
+          raiseShenError(`write-byte: ${e instanceof Error ? e.message : String(e)}`);
+        }
       } else {
-        stdout.push(String.fromCharCode(code));
+        const std = getStdStreamName(b);
+        if (std === 'stoutput' || std === 'sterror') {
+          stdout.push(String.fromCharCode(code));
+        } else {
+          raiseShenError(`write-byte: invalid or closed stream ${formatValue(b)}`);
+        }
       }
       return a;
     }
     if (op === 3) {
       const stream = resolveStreamHandle(a);
       if (stream && hostIo) {
-        return exp.$make_float(hostIo.readByte(stream.handle));
+        try {
+          return exp.$make_float(hostIo.readByte(stream.handle));
+        } catch (e) {
+          raiseShenError(`read-byte: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
-      return exp.$make_float(-1);
+      const std = getStdStreamName(a);
+      if (std === 'stinput') {
+        return exp.$make_float(-1);
+      }
+      raiseShenError(`read-byte: invalid or closed stream ${formatValue(a)}`);
     }
     if (op === 4) {
       if (!hostIo) raiseShenError('open: file streams are not available in this host');
@@ -335,8 +368,13 @@ export async function instantiateWasmGC(
         } catch (e) {
           raiseShenError(`close: ${e instanceof Error ? e.message : String(e)}`);
         }
+        return exp.$get_nil();
       }
-      return exp.$get_nil();
+      const std = getStdStreamName(a);
+      if (std !== null) {
+        return exp.$get_nil();
+      }
+      raiseShenError(`close: invalid or closed stream ${formatValue(a)}`);
     }
     return exp.$get_nil();
   }
@@ -407,12 +445,12 @@ export async function instantiateWasmGC(
           return v !== undefined ? v : addLit(internSymbol(a.n));
         }
         case 'if':
-          return `(rt.tag(${emitExpr(a.c, scope)})===1?${emitExpr(a.t, scope)}:${emitExpr(a.e, scope)})`;
+          return `(rt.bool(${emitExpr(a.c, scope)},"if")?${emitExpr(a.t, scope)}:${emitExpr(a.e, scope)})`;
         case 'cond': {
           let expr = `rt.err("cond: no matching clause")`;
           for (let i = a.clauses.length - 1; i >= 0; i--) {
             const [c, b] = a.clauses[i];
-            expr = `(rt.tag(${emitExpr(c, scope)})===1?${emitExpr(b, scope)}:${expr})`;
+            expr = `(rt.bool(${emitExpr(c, scope)},"cond")?${emitExpr(b, scope)}:${expr})`;
           }
           return expr;
         }
@@ -431,9 +469,9 @@ export async function instantiateWasmGC(
         case 'frz':
           return `rt.mkClos(()=>${emitExpr(a.b, scope)})`;
         case 'and':
-          return `(rt.tag(${emitExpr(a.a, scope)})===1?${emitExpr(a.b, scope)}:rt.f)`;
+          return `(rt.bool(${emitExpr(a.a, scope)},"and")?${emitExpr(a.b, scope)}:rt.f)`;
         case 'or':
-          return `(rt.tag(${emitExpr(a.a, scope)})===1?rt.t:${emitExpr(a.b, scope)})`;
+          return `(rt.bool(${emitExpr(a.a, scope)},"or")?rt.t:${emitExpr(a.b, scope)})`;
         case 'do':
           return `(${emitExpr(a.a, scope)},${emitExpr(a.b, scope)})`;
         case 'call': {
@@ -479,13 +517,13 @@ export async function instantiateWasmGC(
     // Emit tail-position code so self-recursive tail calls become a `while(true)` loop!
     const emitTail = (a: DynAst, scope: Map<string, string>): string => {
       if (a.k === 'if') {
-        return `if(rt.tag(${emitExpr(a.c, scope)})===1){${emitTail(a.t, scope)}}else{${emitTail(a.e, scope)}}`;
+        return `if(rt.bool(${emitExpr(a.c, scope)},"if")){${emitTail(a.t, scope)}}else{${emitTail(a.e, scope)}}`;
       }
       if (a.k === 'cond') {
         let s = '';
         for (let i = 0; i < a.clauses.length; i++) {
           const [c, b] = a.clauses[i];
-          s += `${i === 0 ? 'if' : 'else if'}(rt.tag(${emitExpr(c, scope)})===1){${emitTail(b, scope)}}`;
+          s += `${i === 0 ? 'if' : 'else if'}(rt.bool(${emitExpr(c, scope)},"cond")){${emitTail(b, scope)}}`;
         }
         s += `else{rt.err("cond: no matching clause");}`;
         return s;
@@ -515,6 +553,7 @@ export async function instantiateWasmGC(
       const factory = new Function('rt', 'lits', 'kf', `return function(${paramVars.join(',')}){${bodyCode}};`);
       const rt = {
         tag: exp.$tag,
+        bool: (v: WasmVal, op: string) => requireBool(v, op),
         t: exp.$get_bool(1),
         f: exp.$get_bool(0),
         nil: exp.$get_nil(),
@@ -624,14 +663,14 @@ export async function instantiateWasmGC(
         }
         case 'if': {
           const c = evalDynAst(ast.c, env);
-          ast = exp.$tag(c) === 1 ? ast.t : ast.e;
+          ast = requireBool(c, 'if') ? ast.t : ast.e;
           continue;
         }
         case 'cond': {
           let matched = false;
           for (let i = 0; i < ast.clauses.length; i++) {
             const [test, body] = ast.clauses[i];
-            if (exp.$tag(evalDynAst(test, env)) === 1) {
+            if (requireBool(evalDynAst(test, env), 'cond')) {
               ast = body;
               matched = true;
               break;
@@ -665,13 +704,13 @@ export async function instantiateWasmGC(
         }
         case 'and': {
           const a = evalDynAst(ast.a, env);
-          if (exp.$tag(a) !== 1) return exp.$get_bool(0);
+          if (!requireBool(a, 'and')) return exp.$get_bool(0);
           ast = ast.b;
           continue;
         }
         case 'or': {
           const a = evalDynAst(ast.a, env);
-          if (exp.$tag(a) === 1) return exp.$get_bool(1);
+          if (requireBool(a, 'or')) return exp.$get_bool(1);
           ast = ast.b;
           continue;
         }
@@ -840,6 +879,13 @@ export async function instantiateWasmGC(
     }
   }
 
+  function requireBool(v: WasmVal, op: string): boolean {
+    const t = exp.$tag(v);
+    if (t === 1) return true;
+    if (t === 2) return false;
+    raiseShenError(`${op}: expected boolean, got ${formatValue(v)}`);
+  }
+
   function requireNum(v: WasmVal, op: string): number {
     const t = exp.$tag(v);
     if (t !== 3 && t !== 4) raiseShenError(`${op}: expected number, got ${formatValue(v)}`);
@@ -911,7 +957,7 @@ export async function instantiateWasmGC(
         }
         if (op === 'if') {
           const cond = evalKlValue(list[1], lexEnv);
-          node = exp.$tag(cond) === 1 ? list[2] : list[3];
+          node = requireBool(cond, 'if') ? list[2] : list[3];
           continue;
         }
         if (op === 'cond') {
@@ -920,7 +966,7 @@ export async function instantiateWasmGC(
             const clause = listToArray(list[i]);
             if (clause.length >= 2) {
               const test = evalKlValue(clause[0], lexEnv);
-              if (exp.$tag(test) === 1) {
+              if (requireBool(test, 'cond')) {
                 node = clause[1];
                 matched = true;
                 break;
@@ -946,13 +992,13 @@ export async function instantiateWasmGC(
         }
         if (op === 'and') {
           const l = evalKlValue(list[1], lexEnv);
-          if (exp.$tag(l) !== 1) return exp.$get_bool(0);
+          if (!requireBool(l, 'and')) return exp.$get_bool(0);
           node = list[2];
           continue;
         }
         if (op === 'or') {
           const l = evalKlValue(list[1], lexEnv);
-          if (exp.$tag(l) === 1) return exp.$get_bool(1);
+          if (requireBool(l, 'or')) return exp.$get_bool(1);
           node = list[2];
           continue;
         }

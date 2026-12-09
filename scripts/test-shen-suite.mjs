@@ -63,6 +63,24 @@ async function main() {
   check('Soundness: (symbol? (absvector 0)) => false', '(symbol? (absvector 0))', 'false');
   check('Soundness: (trap-error (str [1 2]) ...) => "caught"', '(trap-error (str [1 2]) (/. E "caught"))', '"caught"');
   check('Soundness: IEEE-754 (= -0.0 0) & NaN', '(and (= 0 0) (not (= (/ 1 2) 0)))', 'true');
+  check('Soundness: eval-kl strict boolean if', '(trap-error (eval-kl [if 42 1 2]) (/. E "caught"))', '"caught"');
+  check('Soundness: eval-kl strict boolean and', '(trap-error (eval-kl [and 1 true]) (/. E "caught"))', '"caught"');
+  check('Soundness: eval-kl strict boolean or', '(trap-error (eval-kl [or "x" false]) (/. E "caught"))', '"caught"');
+  check('Soundness: eval-kl strict boolean cond', '(trap-error (eval-kl [cond [1 2]]) (/. E "caught"))', '"caught"');
+  check(
+    'Soundness: compiled eval-kl defun strict boolean',
+    '(do (eval-kl [defun strict-bool-test [X] [if X 1 2]]) (trap-error (strict-bool-test 0) (/. E "caught")))',
+    '"caught"'
+  );
+  check('Soundness: read-byte on invalid stream errors', '(trap-error (read-byte not-a-stream) (/. E "caught"))', '"caught"');
+  check('Soundness: write-byte on invalid stream errors', '(trap-error (write-byte 65 not-a-stream) (/. E "caught"))', '"caught"');
+  check('Soundness: pr on invalid stream errors', '(trap-error (pr "hi" not-a-stream) (/. E "caught"))', '"caught"');
+  check('Soundness: close on invalid stream errors', '(trap-error (close not-a-stream) (/. E "caught"))', '"caught"');
+  check(
+    'Soundness: read-byte & close on closed file stream error',
+    '(let S (open "vendor/shen-43.7/tests/prime.shen" in) (do (close S) [(trap-error (read-byte S) (/. E "caught-read")) (trap-error (close S) (/. E "caught-close"))]))',
+    '["caught-read" "caught-close"]'
+  );
 
   // 2. Prolog
   check(
@@ -129,6 +147,10 @@ async function main() {
     loadOfficial('bubble version 2.shen', '(bubble-sort [3 1 4 1 5 9 2 6])', '[9 6 5 4 3 2 1 1]');
     loadOfficial('einsteins-riddle.shen', '(prolog? (riddle))', 'german');
     loadOfficial('powerset.shen', '(length (powerset* [1 2 3 4]))', '16');
+    loadOfficial('cartprod.shen', '(cartesian-product [1 2] [a b])', '[[1 a] [1 b] [2 a] [2 b]]');
+    loadOfficial('change.shen', '(count-change 10)', '11');
+    loadOfficial('unification.shen', '(unify [f X a] [f b Y])', '[[Y | a] [X | b]]');
+    loadOfficial('calculator.shen', '(do-calculation [[num 3] + [[num 4] * [num 5]]])', '23');
   }
 
   console.log(`\nALL ${passed} SHEN 43.7 STAGE-2 CERTIFICATION TESTS PASSED!`);

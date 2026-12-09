@@ -3,8 +3,12 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "bin": {
+    "shen-wasm": "./scripts/shen-wasm-cli.mjs"
+  },
   "scripts": {
     "dev": "tsx server.ts",
+    "cli": "tsx scripts/shen-wasm-cli.mjs",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",

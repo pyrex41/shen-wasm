@@ -1,0 +1,297 @@
+#!/usr/bin/env tsx
+/**
+ * shen-wasm CLI
+ *
+ * Usage:
+ *   shen-wasm eval '<expr>'                         Evaluate a Shen expression on build/shen-stage2.wasm
+ *   shen-wasm run <file.shen>                       Load and run a .shen file on build/shen-stage2.wasm
+ *   shen-wasm compile <in.kl> -o <out.wasm> [--O0|--O2]
+ *                                                   Compile KLambda to a validated WasmGC .wasm binary
+ *   shen-wasm repl                                  Interactive Shen 43.7 REPL on build/shen-stage2.wasm
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { compileKLambdaToWasmGC } from '../src/compiler/pipeline.ts';
+import { bootShenImage, instantiateStandaloneWasm } from './wasm-host-io.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const DEFAULT_STAGE2_WASM = path.join(PROJECT_ROOT, 'build', 'shen-stage2.wasm');
+
+function printHelp() {
+  console.log(`shen-wasm — Shen 43.7 / KLambda WasmGC CLI
+
+Usage:
+  shen-wasm eval '<expr>'
+      Boot build/shen-stage2.wasm and evaluate a Shen expression.
+
+  shen-wasm run <file.shen>
+      Boot build/shen-stage2.wasm and load/run a .shen file.
+
+  shen-wasm compile <in.kl> -o <out.wasm> [--O0|--O2]
+      Compile KLambda source to a validated WasmGC .wasm binary (default: --O2).
+
+  shen-wasm repl
+      Start an interactive Shen 43.7 REPL on build/shen-stage2.wasm.
+
+Options:
+  -h, --help      Show this help message
+`);
+}
+
+function resolveStage2Wasm() {
+  if (fs.existsSync(DEFAULT_STAGE2_WASM)) {
+    return DEFAULT_STAGE2_WASM;
+  }
+  const cwdCandidate = path.resolve(process.cwd(), 'build', 'shen-stage2.wasm');
+  if (fs.existsSync(cwdCandidate)) {
+    return cwdCandidate;
+  }
+  throw new Error(
+    `Missing build/shen-stage2.wasm (checked ${DEFAULT_STAGE2_WASM}). Run "npm run bootstrap:shen" first.`
+  );
+}
+
+async function bootStage2(baseDir = process.cwd()) {
+  const wasmPath = resolveStage2Wasm();
+  const { instance } = await instantiateStandaloneWasm(wasmPath, baseDir);
+  bootShenImage(instance);
+  return instance;
+}
+
+function evalShen(instance, code) {
+  instance.clearStdout();
+  try {
+    instance.callExport('shen-wasm.eval-input', instance.jsToWasm(code));
+    return { ok: true, out: instance.getStdout().join('') };
+  } catch (err) {
+    return {
+      ok: false,
+      out: instance.getStdout().join(''),
+      err: instance.formatError(err),
+    };
+  }
+}
+
+function escapeShenString(str) {
+  return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+async function cmdEval(args) {
+  if (args.length === 0) {
+    console.error('Error: "eval" requires a Shen expression.\nUsage: shen-wasm eval \'<expr>\'');
+    process.exit(1);
+  }
+  const expr = args.join(' ');
+  const instance = await bootStage2(process.cwd());
+  const res = evalShen(instance, expr);
+  if (res.out) {
+    process.stdout.write(res.out.endsWith('\n') ? res.out : `${res.out}\n`);
+  }
+  if (!res.ok) {
+    console.error(res.err);
+    process.exit(1);
+  }
+}
+
+async function cmdRun(args) {
+  if (args.length === 0) {
+    console.error('Error: "run" requires a .shen file path.\nUsage: shen-wasm run <file.shen>');
+    process.exit(1);
+  }
+  const filePath = path.resolve(process.cwd(), args[0]);
+  if (!fs.existsSync(filePath)) {
+    console.error(`Error: File not found: ${filePath}`);
+    process.exit(1);
+  }
+
+  const instance = await bootStage2(process.cwd());
+  const res = evalShen(instance, `(load "${escapeShenString(filePath)}")`);
+  if (res.out) {
+    process.stdout.write(res.out.endsWith('\n') ? res.out : `${res.out}\n`);
+  }
+  if (!res.ok) {
+    console.error(res.err);
+    process.exit(1);
+  }
+}
+
+function cmdCompile(args) {
+  let inputPath = null;
+  let outputPath = null;
+  let optLevel = 'O2';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '-o' || arg === '--output') {
+      if (i + 1 >= args.length) {
+        console.error(`Error: Missing value for ${arg}`);
+        process.exit(1);
+      }
+      outputPath = args[++i];
+    } else if (arg === '--O0' || arg === '-O0') {
+      optLevel = 'O0';
+    } else if (arg === '--O2' || arg === '-O2') {
+      optLevel = 'O2';
+    } else if (arg.startsWith('-')) {
+      console.error(`Error: Unknown option "${arg}"`);
+      process.exit(1);
+    } else if (!inputPath) {
+      inputPath = arg;
+    } else {
+      console.error(`Error: Unexpected argument "${arg}"`);
+      process.exit(1);
+    }
+  }
+
+  if (!inputPath || !outputPath) {
+    console.error('Error: "compile" requires <in.kl> and -o <out.wasm>.');
+    console.error('Usage: shen-wasm compile <in.kl> -o <out.wasm> [--O0|--O2]');
+    process.exit(1);
+  }
+
+  const resolvedIn = path.resolve(process.cwd(), inputPath);
+  if (!fs.existsSync(resolvedIn)) {
+    console.error(`Error: Input file not found: ${resolvedIn}`);
+    process.exit(1);
+  }
+
+  const source = fs.readFileSync(resolvedIn, 'utf8');
+  const result = compileKLambdaToWasmGC(source, { optLevel });
+
+  if (!result.ok || !result.artifact) {
+    console.error(`Compilation failed at ${result.failedStage ?? 'unknown stage'}: ${result.error ?? 'unknown error'}`);
+    process.exit(1);
+  }
+
+  const { binary, valid } = result.artifact;
+  if (!valid || !WebAssembly.validate(binary)) {
+    console.error('Error: Emitted WasmGC binary failed WebAssembly.validate()');
+    process.exit(1);
+  }
+
+  const resolvedOut = path.resolve(process.cwd(), outputPath);
+  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+  fs.writeFileSync(resolvedOut, binary);
+
+  console.log(
+    `Compiled ${inputPath} -> ${outputPath} (${binary.length} bytes, ${optLevel}, ${result.totalCompileMs.toFixed(1)}ms, valid WasmGC)`
+  );
+}
+
+/**
+ * Returns true if the accumulated input has balanced parentheses/brackets
+ * outside of double-quoted strings.
+ */
+function isBalanced(input) {
+  let depth = 0;
+  let inString = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (ch === '\\' && i + 1 < input.length) {
+        i++;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '(' || ch === '[') {
+      depth++;
+    } else if (ch === ')' || ch === ']') {
+      depth--;
+    }
+  }
+  return !inString && depth <= 0;
+}
+
+async function cmdRepl() {
+  const t0 = performance.now();
+  const instance = await bootStage2(process.cwd());
+  console.log(`Shen 43.7 (WasmGC) ready in ${(performance.now() - t0).toFixed(0)}ms. Type :quit or Ctrl-D to exit.`);
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: 'shen> ',
+  });
+
+  let buffer = '';
+  rl.prompt();
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!buffer && (trimmed === ':quit' || trimmed === ':exit' || trimmed === '(quit)')) {
+      rl.close();
+      return;
+    }
+    if (!buffer && trimmed === '') {
+      rl.prompt();
+      return;
+    }
+
+    buffer = buffer ? `${buffer}\n${line}` : line;
+    if (!isBalanced(buffer)) {
+      rl.setPrompt('...   ');
+      rl.prompt();
+      return;
+    }
+
+    const expr = buffer;
+    buffer = '';
+    rl.setPrompt('shen> ');
+
+    const res = evalShen(instance, expr);
+    if (res.out) {
+      process.stdout.write(res.out.endsWith('\n') ? res.out : `${res.out}\n`);
+    }
+    if (!res.ok) {
+      console.error(res.err);
+    }
+    rl.prompt();
+  });
+
+  rl.on('close', () => {
+    process.stdout.write('\n');
+    process.exit(0);
+  });
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length === 0 || args[0] === '-h' || args[0] === '--help') {
+    printHelp();
+    process.exit(0);
+  }
+
+  const [subcmd, ...rest] = args;
+  switch (subcmd) {
+    case 'eval':
+      await cmdEval(rest);
+      break;
+    case 'run':
+      await cmdRun(rest);
+      break;
+    case 'compile':
+      cmdCompile(rest);
+      break;
+    case 'repl':
+      await cmdRepl();
+      break;
+    default:
+      console.error(`Error: Unknown subcommand "${subcmd}"\n`);
+      printHelp();
+      process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});
