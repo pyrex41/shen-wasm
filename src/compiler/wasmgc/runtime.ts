@@ -340,6 +340,12 @@ export async function instantiateWasmGC(
       lits.push(v);
       return `lits[${idx}]`;
     };
+    const kFns: Array<(...a: WasmVal[]) => WasmVal> = [];
+    const addKFn = (fn: (...a: WasmVal[]) => WasmVal): string => {
+      const idx = kFns.length;
+      kFns.push(fn);
+      return `kf[${idx}]`;
+    };
     let nextVar = 0;
     const fresh = (p: string) => `${p}${nextVar++}`;
 
@@ -425,6 +431,14 @@ export async function instantiateWasmGC(
           if (op === 'address->' && args.length === 3) return `rt.vset(${args[0]},rt.num(${args[1]})|0,${args[2]})`;
           if (op === 'absvector' && args.length === 1) return `rt.mkV(rt.num(${args[0]})|0)`;
           if (op === 'absvector?' && args.length === 1) return `(rt.tag(${args[0]})===8?rt.t:rt.f)`;
+          if (op === 'value' && args.length === 1) return `rt.val(${args[0]})`;
+          if (op === 'set' && args.length === 2) return `rt.set(${args[0]},${args[1]})`;
+          // Direct exact-arity call to a compiled WasmGC kernel function (when not dynamically overridden)
+          const compiledKernel = exp[`fn:${op}`];
+          if (typeof compiledKernel === 'function' && !dynamicFns.has(op) && args.length === compiledKernel.length) {
+            const kref = addKFn(compiledKernel as (...a: WasmVal[]) => WasmVal);
+            return `rt.drv(()=>${kref}(${args.join(',')}))`;
+          }
           return `rt.call(${JSON.stringify(op)},[${args.join(',')}])`;
         }
         default:
@@ -468,7 +482,7 @@ export async function instantiateWasmGC(
 
     try {
       const bodyCode = `while(true){${emitTail(ast, initScope)}}`;
-      const factory = new Function('rt', 'lits', `return function(${paramVars.join(',')}){${bodyCode}};`);
+      const factory = new Function('rt', 'lits', 'kf', `return function(${paramVars.join(',')}){${bodyCode}};`);
       const rt = {
         tag: exp.$tag,
         t: exp.$get_bool(1),
@@ -485,6 +499,13 @@ export async function instantiateWasmGC(
         mkV: exp.$make_vec,
         mkClos: makeEvalClosure,
         app: applyCallable,
+        drv: runWithDrive,
+        val: (sym: WasmVal) => {
+          const k = getSymName(sym);
+          if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
+          return globals.get(k);
+        },
+        set: (sym: WasmVal, v: WasmVal) => { globals.set(getSymName(sym), v); return v; },
         err: raiseShenError,
         call: (op: string, args: WasmVal[]): WasmVal => {
           const dynFn = dynamicFns.get(op);
@@ -513,7 +534,7 @@ export async function instantiateWasmGC(
           return evalKlValue(fallbackList, new Map());
         },
       };
-      return factory(rt, lits) as (...args: WasmVal[]) => WasmVal;
+      return factory(rt, lits, kFns) as (...args: WasmVal[]) => WasmVal;
     } catch {
       return undefined;
     }
