@@ -1581,6 +1581,12 @@ export function makePass7LowerToWasmGC(
                     }, 'string->n');
                     break;
                   }
+                  if (prim === 'simple-error' && args.length === 1 && c.handlerBody) {
+                    // Lexical simple-error inside TryInline with unused error var:
+                    // skip $Err allocation and Wasm throw/try_table completely!
+                    emitAExpr(c.handlerBody, tailPos);
+                    break;
+                  }
                 } else if (
                   c.body.tag === 'Let' &&
                   c.body.init.tag === 'PrimCall' &&

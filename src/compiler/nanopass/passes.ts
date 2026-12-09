@@ -429,8 +429,26 @@ export const pass1DesugarControl: Nanopass<L0_Program, L1_Program> = {
           return { tag: 'Lambda', param: fresh('_freeze'), body: desugar(e.body) };
         case 'TrapError':
           return { tag: 'TrapError', body: desugar(e.body), handler: desugar(e.handler) };
-        case 'App':
-          return { tag: 'App', fn: desugar(e.fn), args: e.args.map(desugar) };
+        case 'App': {
+          // 1. (thaw (freeze E)) -> E
+          if (
+            e.fn.tag === 'Sym' &&
+            e.fn.name === 'thaw' &&
+            e.args.length === 1 &&
+            e.args[0].tag === 'Freeze'
+          ) {
+            return desugar(e.args[0].body);
+          }
+
+          const fn = desugar(e.fn);
+          const args = e.args.map(desugar);
+
+          // 2. Capture-safe single-arg beta-reduction: ((lambda X Body) A) -> (let X A Body)
+          if (fn.tag === 'Lambda' && args.length === 1) {
+            return { tag: 'Let', name: fn.param, init: args[0], body: fn.body };
+          }
+          return { tag: 'App', fn, args };
+        }
       }
     }
 
