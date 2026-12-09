@@ -95,6 +95,7 @@ export interface L7_WasmGCModule {
   deepCalls: boolean;
   redefinable: boolean;
   redefinableFnNames: string[];
+  zeroCapClosFnIdxs?: number[];
   symbols: string[];
   strings: string[];
   imports: WasmImport[];
@@ -121,6 +122,7 @@ export interface L8_WasmGCArtifact {
   deepCalls: boolean;
   redefinable: boolean;
   redefinableFnNames: string[];
+  zeroCapClosFnIdxs?: number[];
   binary: Uint8Array;
   wat: string;
   valid: boolean;
@@ -274,6 +276,17 @@ export function makePass7LowerToWasmGC(
         }
       }
       const G_SYM_VALS = SYM_GLOBAL_BASE + symbols.length + redefinableFnNames.length;
+      const ZERO_CAP_CLOS_BASE = G_SYM_VALS + 1;
+      const zeroCapClosMap = new Map<number, number>(); // fnIdx -> globalIdx
+      const zeroCapClosFnIdxs: number[] = [];
+      const internZeroCapClosure = (fnIdx: number): number => {
+        const existing = zeroCapClosMap.get(fnIdx);
+        if (existing !== undefined) return existing;
+        const gIdx = ZERO_CAP_CLOS_BASE + zeroCapClosFnIdxs.length;
+        zeroCapClosFnIdxs.push(fnIdx);
+        zeroCapClosMap.set(fnIdx, gIdx);
+        return gIdx;
+      };
 
       const EQ = [VAL.EQREF];
       const I32 = [VAL.I32];
@@ -1455,9 +1468,14 @@ export function makePass7LowerToWasmGC(
               emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
               break;
             case 'MakeClosure': {
-              closureAllocations++;
               const targetIdx = userFnIdx.get(c.fnId);
               if (targetIdx === undefined) throw new Error(`Codegen error: missing closure fn ${c.fnId}`);
+              if (isO2 && c.captures.length === 0) {
+                const gIdx = internZeroCapClosure(targetIdx);
+                emit([OP.GLOBAL_GET, ...uleb128(gIdx)], `global.get $clos_${targetIdx} ;; zero-capture singleton`);
+                break;
+              }
+              closureAllocations++;
               emit([OP.REF_FUNC, ...uleb128(targetIdx)], `ref.func ${sanitizeWatName(c.fnId)}`);
               if (c.captures.length === 0) {
                 emit([OP.REF_NULL, ...sleb128(TYPE_IDX.ENV)], 'ref.null $Env');
@@ -2640,6 +2658,7 @@ export function makePass7LowerToWasmGC(
         deepCalls,
         redefinable,
         redefinableFnNames,
+        zeroCapClosFnIdxs,
         symbols,
         strings,
         imports,
@@ -3731,6 +3750,16 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       OP.GC_PREFIX, GC.ARRAY_NEW_DEFAULT, ...uleb128(TYPE_IDX.VEC),
       OP.END,
     ]);
+    // Zero-capture closure singletons: (global (ref $Closure) (struct.new $Closure (ref.func $fn) (ref.null $Env)))
+    for (const fnIdx of mod.zeroCapClosFnIdxs ?? []) {
+      globalEntries.push([
+        VAL.REF, ...sleb128(TYPE_IDX.CLOSURE), 0x00,
+        OP.REF_FUNC, ...uleb128(fnIdx),
+        OP.REF_NULL, ...sleb128(TYPE_IDX.ENV),
+        OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CLOSURE),
+        OP.END,
+      ]);
+    }
     const globalSecPayload = encodeVec(globalEntries);
 
     // Export Section (id = 7) — export functions AND $err_tag (kind = 0x04) for JS host interop!

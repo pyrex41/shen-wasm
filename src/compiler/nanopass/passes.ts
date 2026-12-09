@@ -1015,6 +1015,17 @@ function inlineL2Program(prog: L2_Program): L2_Program {
         if (e.prim === 'thaw' && args.length === 1 && args[0].tag === 'Lambda') {
           return { tag: 'Let', name: args[0].param, init: { tag: 'Nil' }, body: args[0].body };
         }
+        // Prolog shallow deref (from tizoc/shen-jit normalise.shen):
+        // (= (shen.deref X B) <atom>) -> (= (shen.lazyderef X B) <atom>)
+        if (e.prim === '=' && args.length === 2) {
+          const isAtomLit = (x: L2_Expr) =>
+            x.tag === 'Num' || x.tag === 'Str' || x.tag === 'Bool' || x.tag === 'Nil' || x.tag === 'SymLit';
+          if (args[0].tag === 'DirectCall' && args[0].fn === 'shen.deref' && isAtomLit(args[1])) {
+            args[0] = { tag: 'DirectCall', fn: 'shen.lazyderef', args: args[0].args };
+          } else if (args[1].tag === 'DirectCall' && args[1].fn === 'shen.deref' && isAtomLit(args[0])) {
+            args[1] = { tag: 'DirectCall', fn: 'shen.lazyderef', args: args[1].args };
+          }
+        }
         return { tag: 'PrimCall', prim: e.prim, args };
       }
       case 'DynCall': {
