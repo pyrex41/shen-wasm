@@ -548,12 +548,8 @@ export async function instantiateWasmGC(
             };
             return inv(args);
           }
-          if (op === 'value') {
-            const k = getSymName(args[0]);
-            if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
-            return globals.get(k);
-          }
-          if (op === 'set') { globals.set(getSymName(args[0]), args[1]); return args[1]; }
+          if (op === 'value') return getGlobalFast(args[0]);
+          if (op === 'set') return setGlobalFast(args[0], args[1]);
           let fallbackList = exp.$get_nil();
           for (let i = args.length - 1; i >= 0; i--) fallbackList = exp.$make_cons(args[i], fallbackList);
           fallbackList = exp.$make_cons(internSymbol(op), fallbackList);
@@ -744,15 +740,8 @@ export async function instantiateWasmGC(
           if (op === '<=') return exp.$get_bool(requireNum(evalArgs[0], '<=') <= requireNum(evalArgs[1], '<=') ? 1 : 0);
           if (op === '>=') return exp.$get_bool(requireNum(evalArgs[0], '>=') >= requireNum(evalArgs[1], '>=') ? 1 : 0);
           if (op === 'thaw') return applyCallable(evalArgs[0], exp.$get_nil());
-          if (op === 'value') {
-            const k = getSymName(evalArgs[0]);
-            if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
-            return globals.get(k);
-          }
-          if (op === 'set') {
-            globals.set(getSymName(evalArgs[0]), evalArgs[1]);
-            return evalArgs[1];
-          }
+          if (op === 'value') return getGlobalFast(evalArgs[0]);
+          if (op === 'set') return setGlobalFast(evalArgs[0], evalArgs[1]);
           if (op === '<-address') return exp.$vec_get(evalArgs[0], Math.trunc(requireNum(evalArgs[1], '<-address')));
           if (op === 'address->') {
             exp.$vec_set(evalArgs[0], Math.trunc(requireNum(evalArgs[1], 'address->')), evalArgs[2]);
@@ -1077,12 +1066,8 @@ export async function instantiateWasmGC(
           return exp.$make_str(String.fromCharCode(Math.trunc(requireNum(evalArgs[0], 'n->string'))));
         }
         if (op === 'intern') return internSymbol(requireStr(evalArgs[0], 'intern'));
-        if (op === 'set') { globals.set(getSymName(evalArgs[0]), evalArgs[1]); return evalArgs[1]; }
-        if (op === 'value') {
-          const k = getSymName(evalArgs[0]);
-          if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
-          return globals.get(k);
-        }
+        if (op === 'set') return setGlobalFast(evalArgs[0], evalArgs[1]);
+        if (op === 'value') return getGlobalFast(evalArgs[0]);
         if (op === 'thaw') return applyCallable(evalArgs[0], exp.$get_nil());
         if (op === 'eval-kl') return evalKlValue(evalArgs[0], new Map());
         if (op === 'simple-error') {
