@@ -840,6 +840,231 @@ function freeVarsL2(e: L2_Expr, bound: Set<string>, out: Set<string>): void {
   }
 }
 
+/**
+ * Bounded L2 Small-Function Inliner + `inline-frozen` (ported from tizoc/shen-jit/src/lowerer/inline.shen)
+ *
+ * Inlines small non-recursive defuns (size <= 18, or <= 40 for leaf-only functions)
+ * up to depth 2, and beta-reduces `(thaw (freeze E))` / `((lambda X B) A)` exposed
+ * by inlining (eliminating Prolog `shen.bind!`, `is`, `shen.incinfs`, `shen.newpv`
+ * call & closure overhead).
+ */
+function inlineL2Program(prog: L2_Program): L2_Program {
+  let uid = 0;
+  const fresh = (base: string) => `${base}_in${uid++}`;
+
+  const countNodes = (e: L2_Expr): { nodes: number; hasCall: boolean } => {
+    switch (e.tag) {
+      case 'If': {
+        const a = countNodes(e.test), b = countNodes(e.conseq), c = countNodes(e.alt);
+        return { nodes: 1 + a.nodes + b.nodes + c.nodes, hasCall: a.hasCall || b.hasCall || c.hasCall };
+      }
+      case 'Let': {
+        const a = countNodes(e.init), b = countNodes(e.body);
+        return { nodes: 1 + a.nodes + b.nodes, hasCall: a.hasCall || b.hasCall };
+      }
+      case 'Lambda': {
+        const a = countNodes(e.body);
+        return { nodes: 1 + a.nodes, hasCall: a.hasCall };
+      }
+      case 'TrapError': {
+        const a = countNodes(e.body), b = countNodes(e.handler);
+        return { nodes: 1 + a.nodes + b.nodes, hasCall: a.hasCall || b.hasCall };
+      }
+      case 'PrimCall': {
+        let nodes = 1, hasCall = false;
+        for (const arg of e.args) {
+          const r = countNodes(arg);
+          nodes += r.nodes;
+          hasCall = hasCall || r.hasCall;
+        }
+        return { nodes, hasCall };
+      }
+      case 'DirectCall': {
+        let nodes = 1;
+        for (const arg of e.args) nodes += countNodes(arg).nodes;
+        return { nodes, hasCall: true };
+      }
+      case 'DynCall': {
+        let nodes = 1 + countNodes(e.callee).nodes;
+        for (const arg of e.args) nodes += countNodes(arg).nodes;
+        return { nodes, hasCall: true };
+      }
+      default:
+        return { nodes: 1, hasCall: false };
+    }
+  };
+
+  const callsFn = (e: L2_Expr, target: string): boolean => {
+    switch (e.tag) {
+      case 'If': return callsFn(e.test, target) || callsFn(e.conseq, target) || callsFn(e.alt, target);
+      case 'Let': return callsFn(e.init, target) || callsFn(e.body, target);
+      case 'Lambda': return callsFn(e.body, target);
+      case 'TrapError': return callsFn(e.body, target) || callsFn(e.handler, target);
+      case 'PrimCall': return e.args.some((a) => callsFn(a, target));
+      case 'DirectCall': return e.fn === target || e.args.some((a) => callsFn(a, target));
+      case 'DynCall': return callsFn(e.callee, target) || e.args.some((a) => callsFn(a, target));
+      default: return false;
+    }
+  };
+
+  const inlinable = new Map<string, L2_Defun>();
+  for (const d of prog.defuns) {
+    if (d.params.length > 6) continue;
+    if (callsFn(d.body, d.name)) continue;
+    const { nodes, hasCall } = countNodes(d.body);
+    if ((!hasCall && nodes <= 40) || nodes <= 18) {
+      inlinable.set(d.name, d);
+    }
+  }
+  if (inlinable.size === 0) return prog;
+
+  const alphaClone = (e: L2_Expr, ren: Map<string, string>): L2_Expr => {
+    switch (e.tag) {
+      case 'VarRef': {
+        const mapped = ren.get(e.name);
+        return mapped !== undefined ? { tag: 'VarRef', name: mapped } : e;
+      }
+      case 'If':
+        return { tag: 'If', test: alphaClone(e.test, ren), conseq: alphaClone(e.conseq, ren), alt: alphaClone(e.alt, ren) };
+      case 'Let': {
+        const init = alphaClone(e.init, ren);
+        const nv = fresh(e.name);
+        const next = new Map(ren);
+        next.set(e.name, nv);
+        return { tag: 'Let', name: nv, init, body: alphaClone(e.body, next) };
+      }
+      case 'Lambda': {
+        const nv = fresh(e.param);
+        const next = new Map(ren);
+        next.set(e.param, nv);
+        return { tag: 'Lambda', param: nv, body: alphaClone(e.body, next) };
+      }
+      case 'TrapError':
+        return { tag: 'TrapError', body: alphaClone(e.body, ren), handler: alphaClone(e.handler, ren) };
+      case 'PrimCall':
+        return { tag: 'PrimCall', prim: e.prim, args: e.args.map((a) => alphaClone(a, ren)) };
+      case 'DirectCall':
+        return { tag: 'DirectCall', fn: e.fn, args: e.args.map((a) => alphaClone(a, ren)) };
+      case 'DynCall':
+        return { tag: 'DynCall', callee: alphaClone(e.callee, ren), args: e.args.map((a) => alphaClone(a, ren)) };
+      default:
+        return e;
+    }
+  };
+
+  const countVarUses = (e: L2_Expr, name: string): number => {
+    switch (e.tag) {
+      case 'VarRef': return e.name === name ? 1 : 0;
+      case 'If': return countVarUses(e.test, name) + countVarUses(e.conseq, name) + countVarUses(e.alt, name);
+      case 'Let': return countVarUses(e.init, name) + (e.name === name ? 0 : countVarUses(e.body, name));
+      case 'Lambda': return e.param === name ? 0 : countVarUses(e.body, name);
+      case 'TrapError': return countVarUses(e.body, name) + countVarUses(e.handler, name);
+      case 'PrimCall': case 'DirectCall': return e.args.reduce((s, a) => s + countVarUses(a, name), 0);
+      case 'DynCall': return countVarUses(e.callee, name) + e.args.reduce((s, a) => s + countVarUses(a, name), 0);
+      default: return 0;
+    }
+  };
+
+  const substVar = (e: L2_Expr, name: string, rep: L2_Expr): L2_Expr => {
+    switch (e.tag) {
+      case 'VarRef': return e.name === name ? rep : e;
+      case 'If': return { tag: 'If', test: substVar(e.test, name, rep), conseq: substVar(e.conseq, name, rep), alt: substVar(e.alt, name, rep) };
+      case 'Let': return { tag: 'Let', name: e.name, init: substVar(e.init, name, rep), body: e.name === name ? e.body : substVar(e.body, name, rep) };
+      case 'Lambda': return e.param === name ? e : { tag: 'Lambda', param: e.param, body: substVar(e.body, name, rep) };
+      case 'TrapError': return { tag: 'TrapError', body: substVar(e.body, name, rep), handler: substVar(e.handler, name, rep) };
+      case 'PrimCall': {
+        const args = e.args.map((a) => substVar(a, name, rep));
+        // (thaw (freeze E)) -> E when freeze was substituted directly
+        if (e.prim === 'thaw' && args.length === 1 && args[0].tag === 'Lambda') {
+          return { tag: 'Let', name: args[0].param, init: { tag: 'Nil' }, body: args[0].body };
+        }
+        return { tag: 'PrimCall', prim: e.prim, args };
+      }
+      case 'DirectCall': return { tag: 'DirectCall', fn: e.fn, args: e.args.map((a) => substVar(a, name, rep)) };
+      case 'DynCall': {
+        const callee = substVar(e.callee, name, rep);
+        const args = e.args.map((a) => substVar(a, name, rep));
+        if (callee.tag === 'Lambda' && args.length === 1) {
+          return { tag: 'Let', name: callee.param, init: args[0], body: callee.body };
+        }
+        return { tag: 'DynCall', callee, args };
+      }
+      default: return e;
+    }
+  };
+
+  const rewrite = (e: L2_Expr, depth: number, active: Set<string>): L2_Expr => {
+    switch (e.tag) {
+      case 'If':
+        return { tag: 'If', test: rewrite(e.test, depth, active), conseq: rewrite(e.conseq, depth, active), alt: rewrite(e.alt, depth, active) };
+      case 'Let': {
+        const init = rewrite(e.init, depth, active);
+        const body = rewrite(e.body, depth, active);
+        // inline-frozen: if init is a Lambda used at most once, substitute directly
+        if (init.tag === 'Lambda' && countVarUses(body, e.name) === 1) {
+          return substVar(body, e.name, init);
+        }
+        return { tag: 'Let', name: e.name, init, body };
+      }
+      case 'Lambda':
+        return { tag: 'Lambda', param: e.param, body: rewrite(e.body, depth, active) };
+      case 'TrapError':
+        return { tag: 'TrapError', body: rewrite(e.body, depth, active), handler: rewrite(e.handler, depth, active) };
+      case 'PrimCall': {
+        const args = e.args.map((a) => rewrite(a, depth, active));
+        if (e.prim === 'thaw' && args.length === 1 && args[0].tag === 'Lambda') {
+          return { tag: 'Let', name: args[0].param, init: { tag: 'Nil' }, body: args[0].body };
+        }
+        return { tag: 'PrimCall', prim: e.prim, args };
+      }
+      case 'DynCall': {
+        const callee = rewrite(e.callee, depth, active);
+        const args = e.args.map((a) => rewrite(a, depth, active));
+        if (callee.tag === 'Lambda' && args.length === 1) {
+          return { tag: 'Let', name: callee.param, init: args[0], body: callee.body };
+        }
+        return { tag: 'DynCall', callee, args };
+      }
+      case 'DirectCall': {
+        const args = e.args.map((a) => rewrite(a, depth, active));
+        const target = inlinable.get(e.fn);
+        if (target && depth < 2 && !active.has(e.fn) && args.length === target.params.length) {
+          const ren = new Map<string, string>();
+          const freshParams = target.params.map((p) => {
+            const np = fresh(p);
+            ren.set(p, np);
+            return np;
+          });
+          let body = alphaClone(target.body, ren);
+          const nextActive = new Set(active);
+          nextActive.add(e.fn);
+          body = rewrite(body, depth + 1, nextActive);
+          for (let i = freshParams.length - 1; i >= 0; i--) {
+            if (args[i].tag === 'Lambda' && countVarUses(body, freshParams[i]) === 1) {
+              body = substVar(body, freshParams[i], args[i]);
+            } else {
+              body = { tag: 'Let', name: freshParams[i], init: args[i], body };
+            }
+          }
+          return body;
+        }
+        return { tag: 'DirectCall', fn: e.fn, args };
+      }
+      default:
+        return e;
+    }
+  };
+
+  return {
+    ...prog,
+    defuns: prog.defuns.map((d) => ({
+      ...d,
+      body: rewrite(d.body, 0, new Set([d.name])),
+    })),
+    topExprs: prog.topExprs.map((e) => rewrite(e, 0, new Set())),
+  };
+}
+
 export function makePass3ClosureConvert(optLevel: CompileOptLevel): Nanopass<L2_Program, L3_Program> {
   return {
     id: 'closure-convert',
@@ -851,7 +1076,8 @@ export function makePass3ClosureConvert(optLevel: CompileOptLevel): Nanopass<L2_
         : 'Flattens captured environments into WasmGC $Env arrays and hoists all lambdas and trap-error thunks to top-level functions.',
     sourceLang: 'L2: KL-Alpha',
     targetLang: L3_SPEC,
-    transform(prog) {
+    transform(rawProg) {
+      const prog = optLevel === 'O2' ? inlineL2Program(rawProg) : rawProg;
       const lifted: L3_Function[] = [];
       let lamCounter = 0;
 
