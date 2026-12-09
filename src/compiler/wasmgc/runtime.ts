@@ -779,13 +779,21 @@ export async function instantiateWasmGC(
     }
   }
 
+  const evalClosureDirect = new WeakMap<object, (arg: WasmVal) => WasmVal>();
+
   function makeEvalClosure(fn: (arg: WasmVal) => WasmVal): WasmVal {
     const id = evalClosures.length;
     evalClosures.push(fn);
-    return exp.$make_eval_closure(id);
+    const ref = exp.$make_eval_closure(id);
+    if (ref && typeof ref === 'object') evalClosureDirect.set(ref, fn);
+    return ref;
   }
 
   function applyCallable(callee: WasmVal, arg: WasmVal): WasmVal {
+    if (callee && typeof callee === 'object') {
+      const direct = evalClosureDirect.get(callee);
+      if (direct) return direct(arg);
+    }
     return runWithDrive(() => exp.apply1(callee, arg));
   }
 
