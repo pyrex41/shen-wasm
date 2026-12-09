@@ -105,7 +105,37 @@ export async function instantiateWasmGC(
   let exp!: BridgeExports;
   const stdout: string[] = [];
   const globals = new Map<string, WasmVal>();
+  const GLOBAL_UNSET = Symbol('unset');
+  const globalsById: WasmVal[] = new Array(artifact.symbols.length).fill(GLOBAL_UNSET);
   const symNameById: string[] = [...artifact.symbols];
+
+  function getGlobalFast(sym: WasmVal): WasmVal {
+    if (exp.$tag(sym) === 5) {
+      const id = exp.$get_sym_id(sym);
+      const v = globalsById[id];
+      if (v !== undefined && v !== GLOBAL_UNSET) return v;
+      const name = symNameById[id] ?? `sym#${id}`;
+      if (!globals.has(name)) raiseShenError(`global variable ${name} has no value`);
+      const mv = globals.get(name);
+      globalsById[id] = mv;
+      return mv;
+    }
+    const name = getSymName(sym);
+    if (!globals.has(name)) raiseShenError(`global variable ${name} has no value`);
+    return globals.get(name);
+  }
+
+  function setGlobalFast(sym: WasmVal, val: WasmVal): WasmVal {
+    if (exp.$tag(sym) === 5) {
+      const id = exp.$get_sym_id(sym);
+      globalsById[id] = val;
+      const name = symNameById[id];
+      if (name !== undefined) globals.set(name, val);
+      return val;
+    }
+    globals.set(getSymName(sym), val);
+    return val;
+  }
   const symRefByName = new Map<string, WasmVal>();
   const constStrCache: WasmVal[] = new Array(artifact.strings.length);
   const startMs = performance.now();
@@ -500,12 +530,8 @@ export async function instantiateWasmGC(
         mkClos: makeEvalClosure,
         app: applyCallable,
         drv: runWithDrive,
-        val: (sym: WasmVal) => {
-          const k = getSymName(sym);
-          if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
-          return globals.get(k);
-        },
-        set: (sym: WasmVal, v: WasmVal) => { globals.set(getSymName(sym), v); return v; },
+        val: (sym: WasmVal) => getGlobalFast(sym),
+        set: (sym: WasmVal, v: WasmVal) => setGlobalFast(sym, v),
         err: raiseShenError,
         call: (op: string, args: WasmVal[]): WasmVal => {
           const dynFn = dynamicFns.get(op);
@@ -1136,16 +1162,8 @@ export async function instantiateWasmGC(
       n_to_str: (n: WasmVal) => exp.$make_str(String.fromCharCode(Math.trunc(requireNum(n, 'n->string')))),
       str_eq: (a: string, b: string) => (a === b ? 1 : 0),
       intern: (s: WasmVal) => internSymbol(requireStr(s, 'intern')),
-      global_set: (sym: WasmVal, val: WasmVal) => {
-        const name = getSymName(sym);
-        globals.set(name, val);
-        return val;
-      },
-      global_get: (sym: WasmVal) => {
-        const name = getSymName(sym);
-        if (!globals.has(name)) raiseShenError(`global variable ${name} has no value`);
-        return globals.get(name);
-      },
+      global_set: (sym: WasmVal, val: WasmVal) => setGlobalFast(sym, val),
+      global_get: (sym: WasmVal) => getGlobalFast(sym),
       simple_error: (msgVal: WasmVal) => {
         const msg = exp.$tag(msgVal) === 6 ? exp.$get_str(msgVal) : formatValue(msgVal);
         raiseShenError(msg);
