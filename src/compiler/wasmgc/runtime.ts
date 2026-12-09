@@ -312,8 +312,233 @@ export async function instantiateWasmGC(
   }
 
   const evalClosures: Array<(arg: WasmVal) => WasmVal> = [];
-  const dynamicFns = new Map<string, { params: string[]; body: WasmVal }>();
-  const dynFnById: Array<{ params: string[]; body: WasmVal }> = [];
+  type DynAst =
+    | { k: 'lit'; v: WasmVal }
+    | { k: 'var'; n: string }
+    | { k: 'if'; c: DynAst; t: DynAst; e: DynAst }
+    | { k: 'cond'; clauses: Array<[DynAst, DynAst]> }
+    | { k: 'let'; n: string; i: DynAst; b: DynAst }
+    | { k: 'lam'; p: string; b: DynAst }
+    | { k: 'frz'; b: DynAst }
+    | { k: 'and'; a: DynAst; b: DynAst }
+    | { k: 'or'; a: DynAst; b: DynAst }
+    | { k: 'do'; a: DynAst; b: DynAst }
+    | { k: 'call'; op: string; args: DynAst[] }
+    | { k: 'raw'; node: WasmVal };
+
+  interface DynDefun {
+    params: string[];
+    body: WasmVal;
+    ast: DynAst;
+  }
+
+  function extractDynAst(node: WasmVal): DynAst {
+    const tag = exp.$tag(node);
+    if (tag === 5) return { k: 'var', n: getSymName(node) };
+    if (tag !== 7) return { k: 'lit', v: node };
+    const list = listToArray(node);
+    if (list.length === 0) return { k: 'lit', v: exp.$get_nil() };
+    const head = list[0];
+    if (exp.$tag(head) !== 5) return { k: 'raw', node };
+    const op = getSymName(head);
+    if (op === 'if' && list.length === 4) {
+      return { k: 'if', c: extractDynAst(list[1]), t: extractDynAst(list[2]), e: extractDynAst(list[3]) };
+    }
+    if (op === 'let' && list.length === 4 && exp.$tag(list[1]) === 5) {
+      return { k: 'let', n: getSymName(list[1]), i: extractDynAst(list[2]), b: extractDynAst(list[3]) };
+    }
+    if (op === 'lambda' && list.length === 3 && exp.$tag(list[1]) === 5) {
+      return { k: 'lam', p: getSymName(list[1]), b: extractDynAst(list[2]) };
+    }
+    if (op === 'freeze' && list.length === 2) {
+      return { k: 'frz', b: extractDynAst(list[1]) };
+    }
+    if (op === 'and' && list.length === 3) {
+      return { k: 'and', a: extractDynAst(list[1]), b: extractDynAst(list[2]) };
+    }
+    if (op === 'or' && list.length === 3) {
+      return { k: 'or', a: extractDynAst(list[1]), b: extractDynAst(list[2]) };
+    }
+    if (op === 'do' && list.length === 3) {
+      return { k: 'do', a: extractDynAst(list[1]), b: extractDynAst(list[2]) };
+    }
+    if (op === 'cond') {
+      const clauses: Array<[DynAst, DynAst]> = [];
+      for (let i = 1; i < list.length; i++) {
+        const cl = listToArray(list[i]);
+        if (cl.length >= 2) clauses.push([extractDynAst(cl[0]), extractDynAst(cl[1])]);
+      }
+      return { k: 'cond', clauses };
+    }
+    if (op === 'trap-error' || op === 'defun') {
+      return { k: 'raw', node };
+    }
+    const args: DynAst[] = new Array(list.length - 1);
+    for (let i = 1; i < list.length; i++) args[i - 1] = extractDynAst(list[i]);
+    return { k: 'call', op, args };
+  }
+
+  function evalDynAst(initAst: DynAst, initEnv: Record<string, WasmVal>): WasmVal {
+    let ast = initAst;
+    let env = initEnv;
+    while (true) {
+      switch (ast.k) {
+        case 'lit':
+          return ast.v;
+        case 'var':
+          return Object.prototype.hasOwnProperty.call(env, ast.n) ? env[ast.n] : internSymbol(ast.n);
+        case 'raw': {
+          const m = new Map<string, WasmVal>();
+          for (const k in env) m.set(k, env[k]);
+          return evalKlValue(ast.node, m);
+        }
+        case 'if': {
+          const c = evalDynAst(ast.c, env);
+          ast = exp.$tag(c) === 1 ? ast.t : ast.e;
+          continue;
+        }
+        case 'cond': {
+          let matched = false;
+          for (let i = 0; i < ast.clauses.length; i++) {
+            const [test, body] = ast.clauses[i];
+            if (exp.$tag(evalDynAst(test, env)) === 1) {
+              ast = body;
+              matched = true;
+              break;
+            }
+          }
+          if (matched) continue;
+          raiseShenError('cond: no matching clause');
+        }
+        case 'let': {
+          const v = evalDynAst(ast.i, env);
+          const next = Object.assign(Object.create(null), env);
+          next[ast.n] = v;
+          env = next;
+          ast = ast.b;
+          continue;
+        }
+        case 'lam': {
+          const captured = env;
+          const param = ast.p;
+          const body = ast.b;
+          return makeEvalClosure((arg: WasmVal) => {
+            const next = Object.assign(Object.create(null), captured);
+            next[param] = arg;
+            return evalDynAst(body, next);
+          });
+        }
+        case 'frz': {
+          const captured = env;
+          const body = ast.b;
+          return makeEvalClosure(() => evalDynAst(body, captured));
+        }
+        case 'and': {
+          const a = evalDynAst(ast.a, env);
+          if (exp.$tag(a) !== 1) return exp.$get_bool(0);
+          ast = ast.b;
+          continue;
+        }
+        case 'or': {
+          const a = evalDynAst(ast.a, env);
+          if (exp.$tag(a) === 1) return exp.$get_bool(1);
+          ast = ast.b;
+          continue;
+        }
+        case 'do': {
+          evalDynAst(ast.a, env);
+          ast = ast.b;
+          continue;
+        }
+        case 'call': {
+          const op = ast.op;
+          const rawArgs = ast.args;
+          const n = rawArgs.length;
+          const evalArgs: WasmVal[] = new Array(n);
+          for (let i = 0; i < n; i++) evalArgs[i] = evalDynAst(rawArgs[i], env);
+
+          // Fast path: dynamic defun (TCO on exact arity)
+          const dynFn = dynamicFns.get(op);
+          if (dynFn) {
+            if (n === dynFn.params.length) {
+              const next: Record<string, WasmVal> = Object.create(null);
+              for (let i = 0; i < n; i++) next[dynFn.params[i]] = evalArgs[i];
+              env = next;
+              ast = dynFn.ast;
+              continue;
+            }
+            return invokeDynamicDefun(dynFn, evalArgs);
+          }
+
+          // Fast path: compiled WasmGC kernel function
+          const compiledFn = exp[`fn:${op}`];
+          if (typeof compiledFn === 'function') {
+            const fn = compiledFn as (...args: WasmVal[]) => WasmVal;
+            const arity = fn.length;
+            if (n === arity) {
+              return runWithDrive(() => fn(...evalArgs));
+            }
+            const invokeCompiled = (args: WasmVal[]): WasmVal => {
+              if (args.length < arity) {
+                return makeEvalClosure((nextArg: WasmVal) => invokeCompiled([...args, nextArg]));
+              }
+              let res = runWithDrive(() => fn(...args.slice(0, arity)));
+              for (let i = arity; i < args.length; i++) res = applyCallable(res, args[i]);
+              return res;
+            };
+            return invokeCompiled(evalArgs);
+          }
+
+          // Lexical closure variable
+          if (Object.prototype.hasOwnProperty.call(env, op)) {
+            let acc: WasmVal = env[op];
+            for (let i = 0; i < n; i++) acc = applyCallable(acc, evalArgs[i]);
+            return acc;
+          }
+
+          // Hot KLambda primitives
+          if (op === 'cons') return exp.$make_cons(evalArgs[0], evalArgs[1]);
+          if (op === 'hd') return exp.$cons_hd(evalArgs[0]);
+          if (op === 'tl') return exp.$cons_tl(evalArgs[0]);
+          if (op === 'cons?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 7 ? 1 : 0);
+          if (op === '=') return exp.$get_bool(wasmEq(evalArgs[0], evalArgs[1]) ? 1 : 0);
+          if (op === '+') return exp.$make_float(requireNum(evalArgs[0], '+') + requireNum(evalArgs[1], '+'));
+          if (op === '-') return exp.$make_float(requireNum(evalArgs[0], '-') - requireNum(evalArgs[1], '-'));
+          if (op === '*') return exp.$make_float(requireNum(evalArgs[0], '*') * requireNum(evalArgs[1], '*'));
+          if (op === '<') return exp.$get_bool(requireNum(evalArgs[0], '<') < requireNum(evalArgs[1], '<') ? 1 : 0);
+          if (op === '>') return exp.$get_bool(requireNum(evalArgs[0], '>') > requireNum(evalArgs[1], '>') ? 1 : 0);
+          if (op === '<=') return exp.$get_bool(requireNum(evalArgs[0], '<=') <= requireNum(evalArgs[1], '<=') ? 1 : 0);
+          if (op === '>=') return exp.$get_bool(requireNum(evalArgs[0], '>=') >= requireNum(evalArgs[1], '>=') ? 1 : 0);
+          if (op === 'thaw') return applyCallable(evalArgs[0], exp.$get_nil());
+          if (op === 'value') {
+            const k = getSymName(evalArgs[0]);
+            if (!globals.has(k)) raiseShenError(`global ${k} has no value`);
+            return globals.get(k);
+          }
+          if (op === 'set') {
+            globals.set(getSymName(evalArgs[0]), evalArgs[1]);
+            return evalArgs[1];
+          }
+          if (op === '<-address') return exp.$vec_get(evalArgs[0], Math.trunc(requireNum(evalArgs[1], '<-address')));
+          if (op === 'address->') {
+            exp.$vec_set(evalArgs[0], Math.trunc(requireNum(evalArgs[1], 'address->')), evalArgs[2]);
+            return evalArgs[0];
+          }
+          if (op === 'absvector') return exp.$make_vec(Math.trunc(requireNum(evalArgs[0], 'absvector')));
+          if (op === 'absvector?') return exp.$get_bool(exp.$tag(evalArgs[0]) === 8 ? 1 : 0);
+
+          // Fallback to full evalKlValue for uncommon primitives
+          let fallbackList = exp.$get_nil();
+          for (let i = n - 1; i >= 0; i--) fallbackList = exp.$make_cons(evalArgs[i], fallbackList);
+          fallbackList = exp.$make_cons(internSymbol(op), fallbackList);
+          return evalKlValue(fallbackList, new Map());
+        }
+      }
+    }
+  }
+
+  const dynamicFns = new Map<string, DynDefun>();
+  const dynFnById: Array<DynDefun> = [];
   const dynSlotByName = new Map<string, number>();
   artifact.redefinableFnNames.forEach((name, slot) => {
     dynSlotByName.set(name, slot);
@@ -341,13 +566,13 @@ export async function instantiateWasmGC(
     return runWithDrive(() => exp.apply1(callee, arg));
   }
 
-  function invokeDynamicDefun(def: { params: string[]; body: WasmVal }, args: WasmVal[]): WasmVal {
+  function invokeDynamicDefun(def: DynDefun, args: WasmVal[]): WasmVal {
     if (args.length < def.params.length) {
       return makeEvalClosure((nextArg: WasmVal) => invokeDynamicDefun(def, [...args, nextArg]));
     }
-    const nextEnv = new Map<string, WasmVal>();
-    for (let i = 0; i < def.params.length; i++) nextEnv.set(def.params[i], args[i]);
-    let res = evalKlValue(def.body, nextEnv);
+    const nextEnv: Record<string, WasmVal> = Object.create(null);
+    for (let i = 0; i < def.params.length; i++) nextEnv[def.params[i]] = args[i];
+    let res = evalDynAst(def.ast, nextEnv);
     for (let i = def.params.length; i < args.length; i++) {
       res = applyCallable(res, args[i]);
     }
@@ -422,7 +647,7 @@ export async function instantiateWasmGC(
         if (op === 'defun') {
           const fnName = getSymName(list[1]);
           const params = listToArray(list[2]).map((p) => getSymName(p));
-          const def = { params, body: list[3] };
+          const def: DynDefun = { params, body: list[3], ast: extractDynAst(list[3]) };
           dynamicFns.set(fnName, def);
           const slot = dynSlotByName.get(fnName);
           if (slot !== undefined) {
@@ -506,16 +731,9 @@ export async function instantiateWasmGC(
 
         const evalArgs = list.slice(1).map((a) => evalKlValue(a, lexEnv));
 
-        // Dynamic eval-kl defuns take precedence over static fallbacks (TCO on exact arity)
+        // Dynamic eval-kl defuns take precedence over static fallbacks
         const dynFn = dynamicFns.get(op);
         if (dynFn) {
-          if (evalArgs.length === dynFn.params.length) {
-            const callEnv = new Map<string, WasmVal>();
-            for (let i = 0; i < dynFn.params.length; i++) callEnv.set(dynFn.params[i], evalArgs[i]);
-            node = dynFn.body;
-            lexEnv = callEnv;
-            continue;
-          }
           return invokeDynamicDefun(dynFn, evalArgs);
         }
 
