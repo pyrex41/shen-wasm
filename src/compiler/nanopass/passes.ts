@@ -632,6 +632,42 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
         case 'TrapError':
           return { tag: 'TrapError', body: resolve(e.body, env), handler: resolve(e.handler, env) };
         case 'App': {
+          // #14: Flatten curried ((fn F) A1 ... An) / (((fn F) A1) ... An) into DirectCall
+          // when F is a known top-level defun with matching arity and not shadowed by a local.
+          if (!env.has('fn')) {
+            const spineArgs: L1_Expr[] = [];
+            let cur: L1_Expr = e;
+            let matchedFn: string | null = null;
+            while (cur.tag === 'App') {
+              if (
+                cur.fn.tag === 'App' &&
+                cur.fn.fn.tag === 'Sym' &&
+                cur.fn.fn.name === 'fn' &&
+                cur.fn.args.length === 1 &&
+                cur.fn.args[0].tag === 'Sym'
+              ) {
+                const candidate = cur.fn.args[0].name;
+                if (!env.has(candidate)) {
+                  spineArgs.unshift(...cur.args);
+                  matchedFn = candidate;
+                }
+                break;
+              }
+              spineArgs.unshift(...cur.args);
+              cur = cur.fn;
+            }
+            if (matchedFn !== null && spineArgs.length >= 1) {
+              const arity = defunArity.get(matchedFn);
+              if (arity !== undefined && arity === spineArgs.length) {
+                return {
+                  tag: 'DirectCall',
+                  fn: matchedFn,
+                  args: spineArgs.map((a) => resolve(a, env)),
+                };
+              }
+            }
+          }
+
           const resolvedArgs = e.args.map((a) => resolve(a, env));
           if (e.fn.tag === 'Sym') {
             const symName = e.fn.name;
@@ -838,6 +874,473 @@ function freeVarsL2(e: L2_Expr, bound: Set<string>, out: Set<string>): void {
       e.args.forEach((a) => freeVarsL2(a, bound, out));
       return;
   }
+}
+
+/**
+ * Prolog & Closure Normalization on L2 (ported from tizoc/shen-jit/src/lowerer/normalise.shen):
+ *  - #10 norm-newpvs: Fuse consecutive (let Wk (shen.newpv B) (shen.gc B ...)) chains
+ *    into a single bulk ticket reservation + single gc restore.
+ *  - #11 Prolog continuation inlining: Inline (shen.bind! X Y B (freeze E)) and
+ *    (shen.cut B L K (freeze (when false ...))) with zero closure allocation.
+ *  - #12 Prolog deref equality & shallow predicates:
+ *    (= (shen.deref X B) (shen.deref Y B)) -> (shen-wasm.deref= X Y B) (zero-copy)
+ *    (P (shen.deref X B)) -> (P (shen.lazyderef X B)) for shallow predicates P.
+ *  - #13 frozen-late: Sink (let G (freeze E) (if ...)) past pure guards or into
+ *    the single branch that uses G.
+ */
+function normalizePrologL2(prog: L2_Program): L2_Program {
+  let uid = 0;
+  const fresh = (base: string) => `${base}_pn${++uid}`;
+  let needsDerefEq = false;
+
+  const isPureAtom = (e: L2_Expr): boolean =>
+    e.tag === 'VarRef' || e.tag === 'Num' || e.tag === 'Str' || e.tag === 'Bool' || e.tag === 'Nil' || e.tag === 'SymLit';
+
+  const isSimpleTest = (e: L2_Expr): boolean => {
+    if (isPureAtom(e)) return true;
+    if (e.tag === 'PrimCall') {
+      return (
+        (e.prim === '=' || e.prim === 'cons?' || e.prim === 'absvector?' || e.prim === 'number?' || e.prim === 'string?' || e.prim === '<-address') &&
+        e.args.every(isSimpleTest)
+      );
+    }
+    if (e.tag === 'DirectCall' && e.fn === 'shen.pvar?') {
+      return e.args.every(isSimpleTest);
+    }
+    if (e.tag === 'Let') {
+      return isSimpleTest(e.init) && isSimpleTest(e.body);
+    }
+    return false;
+  };
+
+  const occursVar = (e: L2_Expr, name: string): boolean => {
+    switch (e.tag) {
+      case 'VarRef': return e.name === name;
+      case 'If': return occursVar(e.test, name) || occursVar(e.conseq, name) || occursVar(e.alt, name);
+      case 'Let': return occursVar(e.init, name) || (e.name !== name && occursVar(e.body, name));
+      case 'Lambda': return e.param !== name && occursVar(e.body, name);
+      case 'TrapError': return occursVar(e.body, name) || occursVar(e.handler, name);
+      case 'PrimCall': case 'DirectCall': return e.args.some((a) => occursVar(a, name));
+      case 'DynCall': return occursVar(e.callee, name) || e.args.some((a) => occursVar(a, name));
+      default: return false;
+    }
+  };
+
+  const SHALLOW_PREDS = new Set([
+    'cons?', 'number?', 'string?', 'absvector?', 'empty?', 'atom?', 'symbol?', 'boolean?', 'tuple?',
+  ]);
+
+  const norm = (e: L2_Expr): L2_Expr => {
+    switch (e.tag) {
+      case 'If':
+        return { tag: 'If', test: norm(e.test), conseq: norm(e.conseq), alt: norm(e.alt) };
+      case 'Lambda':
+        return { tag: 'Lambda', param: e.param, body: norm(e.body) };
+      case 'TrapError':
+        return { tag: 'TrapError', body: norm(e.body), handler: norm(e.handler) };
+      case 'DynCall':
+        return { tag: 'DynCall', callee: norm(e.callee), args: e.args.map(norm) };
+      case 'Let': {
+        // #10: Fuse consecutive (let Wk (shen.newpv B) (shen.gc B ...)) chains (length >= 2)
+        if (
+          e.init.tag === 'DirectCall' &&
+          e.init.fn === 'shen.newpv' &&
+          e.init.args.length === 1 &&
+          e.init.args[0].tag === 'VarRef' &&
+          e.body.tag === 'DirectCall' &&
+          e.body.fn === 'shen.gc' &&
+          e.body.args.length === 2 &&
+          e.body.args[0].tag === 'VarRef' &&
+          e.body.args[0].name === e.init.args[0].name &&
+          e.name !== e.init.args[0].name
+        ) {
+          const bName = e.init.args[0].name;
+          const vars: string[] = [e.name];
+          const seen = new Set<string>([bName, e.name]);
+          let inner: L2_Expr = e.body.args[1];
+          while (
+            inner.tag === 'Let' &&
+            !seen.has(inner.name) &&
+            inner.init.tag === 'DirectCall' &&
+            inner.init.fn === 'shen.newpv' &&
+            inner.init.args.length === 1 &&
+            inner.init.args[0].tag === 'VarRef' &&
+            inner.init.args[0].name === bName &&
+            inner.body.tag === 'DirectCall' &&
+            inner.body.fn === 'shen.gc' &&
+            inner.body.args.length === 2 &&
+            inner.body.args[0].tag === 'VarRef' &&
+            inner.body.args[0].name === bName
+          ) {
+            vars.push(inner.name);
+            seen.add(inner.name);
+            inner = inner.body.args[1];
+          }
+          if (vars.length >= 2) {
+            const count = vars.length;
+            const t0 = fresh('_pv_t0');
+            const resVar = fresh('_pv_res');
+            const normInner = norm(inner);
+            const bRef: L2_Expr = { tag: 'VarRef', name: bName };
+            const t0Ref: L2_Expr = { tag: 'VarRef', name: t0 };
+
+            // Innermost: (let res normInner (if (= res false) (let _ (address-> B 1 (- (<-address B 1) count)) res) res))
+            let acc: L2_Expr = {
+              tag: 'Let',
+              name: resVar,
+              init: normInner,
+              body: {
+                tag: 'If',
+                test: { tag: 'PrimCall', prim: '=', args: [{ tag: 'VarRef', name: resVar }, { tag: 'Bool', value: false }] },
+                conseq: {
+                  tag: 'Let',
+                  name: fresh('_pv_gc'),
+                  init: {
+                    tag: 'PrimCall',
+                    prim: 'address->',
+                    args: [
+                      bRef,
+                      { tag: 'Num', value: 1 },
+                      {
+                        tag: 'PrimCall',
+                        prim: '-',
+                        args: [
+                          { tag: 'PrimCall', prim: '<-address', args: [bRef, { tag: 'Num', value: 1 }] },
+                          { tag: 'Num', value: count },
+                        ],
+                      },
+                    ],
+                  },
+                  body: { tag: 'VarRef', name: resVar },
+                },
+                alt: { tag: 'VarRef', name: resVar },
+              },
+            };
+
+            // Bind each Wk = (address-> (address-> (absvector 2) 0 'shen.pvar) 1 (+ t0 k))
+            for (let k = count - 1; k >= 0; k--) {
+              const idxExpr: L2_Expr =
+                k === 0 ? t0Ref : { tag: 'PrimCall', prim: '+', args: [t0Ref, { tag: 'Num', value: k }] };
+              const makePvar: L2_Expr = {
+                tag: 'PrimCall',
+                prim: 'address->',
+                args: [
+                  {
+                    tag: 'PrimCall',
+                    prim: 'address->',
+                    args: [
+                      { tag: 'PrimCall', prim: 'absvector', args: [{ tag: 'Num', value: 2 }] },
+                      { tag: 'Num', value: 0 },
+                      { tag: 'SymLit', name: 'shen.pvar' },
+                    ],
+                  },
+                  { tag: 'Num', value: 1 },
+                  idxExpr,
+                ],
+              };
+              acc = { tag: 'Let', name: vars[k], init: makePvar, body: acc };
+            }
+
+            // Advance ticket counter once: (address-> B 1 (+ t0 count))
+            acc = {
+              tag: 'Let',
+              name: fresh('_pv_adv'),
+              init: {
+                tag: 'PrimCall',
+                prim: 'address->',
+                args: [bRef, { tag: 'Num', value: 1 }, { tag: 'PrimCall', prim: '+', args: [t0Ref, { tag: 'Num', value: count }] }],
+              },
+              body: acc,
+            };
+
+            // Initialize slots B[t0..t0+count-1] = 'shen.-null-
+            for (let k = count - 1; k >= 0; k--) {
+              const idxExpr: L2_Expr =
+                k === 0 ? t0Ref : { tag: 'PrimCall', prim: '+', args: [t0Ref, { tag: 'Num', value: k }] };
+              acc = {
+                tag: 'Let',
+                name: fresh('_pv_nil'),
+                init: {
+                  tag: 'PrimCall',
+                  prim: 'address->',
+                  args: [bRef, idxExpr, { tag: 'SymLit', name: 'shen.-null-' }],
+                },
+                body: acc,
+              };
+            }
+
+            // Read initial ticket counter once: (let t0 (<-address B 1) ...)
+            return {
+              tag: 'Let',
+              name: t0,
+              init: { tag: 'PrimCall', prim: '<-address', args: [bRef, { tag: 'Num', value: 1 }] },
+              body: acc,
+            };
+          }
+        }
+
+        const init = norm(e.init);
+        const body = norm(e.body);
+
+        // #13: frozen-late — sink (let G (lambda _ E) ...) past pure guards or into the only branch that uses G
+        if (init.tag === 'Lambda' && body.tag === 'If' && !occursVar(body.test, e.name)) {
+          const inConseq = occursVar(body.conseq, e.name);
+          const inAlt = occursVar(body.alt, e.name);
+          if (inConseq && !inAlt) {
+            return {
+              tag: 'If',
+              test: body.test,
+              conseq: { tag: 'Let', name: e.name, init, body: body.conseq },
+              alt: body.alt,
+            };
+          }
+          if (!inConseq && inAlt) {
+            return {
+              tag: 'If',
+              test: body.test,
+              conseq: body.conseq,
+              alt: { tag: 'Let', name: e.name, init, body: body.alt },
+            };
+          }
+          // Prolog atom/cons head pattern:
+          // (let G (freeze E) (if C1 Y1 (if C2 Y2 false)))
+          // -> (if (or C1 C2) (let G (freeze E) (if C1 Y1 Y2)) false)
+          if (
+            body.alt.tag === 'If' &&
+            body.alt.alt.tag === 'Bool' &&
+            body.alt.alt.value === false &&
+            isSimpleTest(body.test) &&
+            isSimpleTest(body.alt.test) &&
+            !occursVar(body.alt.test, e.name)
+          ) {
+            return {
+              tag: 'If',
+              test: { tag: 'If', test: body.test, conseq: { tag: 'Bool', value: true }, alt: body.alt.test },
+              conseq: {
+                tag: 'Let',
+                name: e.name,
+                init,
+                body: { tag: 'If', test: body.test, conseq: body.conseq, alt: body.alt.conseq },
+              },
+              alt: { tag: 'Bool', value: false },
+            };
+          }
+        }
+
+        return { tag: 'Let', name: e.name, init, body };
+      }
+      case 'PrimCall': {
+        const args = e.args.map(norm);
+        // #12: (= (shen.deref X B) (shen.deref Y B)) -> (shen-wasm.deref= X Y B)
+        if (
+          e.prim === '=' &&
+          args.length === 2 &&
+          args[0].tag === 'DirectCall' &&
+          args[0].fn === 'shen.deref' &&
+          args[0].args.length === 2 &&
+          args[1].tag === 'DirectCall' &&
+          args[1].fn === 'shen.deref' &&
+          args[1].args.length === 2 &&
+          args[0].args[1].tag === 'VarRef' &&
+          args[1].args[1].tag === 'VarRef' &&
+          args[0].args[1].name === args[1].args[1].name &&
+          isPureAtom(args[1].args[0])
+        ) {
+          needsDerefEq = true;
+          return {
+            tag: 'DirectCall',
+            fn: 'shen-wasm.deref=',
+            args: [args[0].args[0], args[1].args[0], args[0].args[1]],
+          };
+        }
+        // #12: Shallow predicates on (shen.deref X B) -> (shen.lazyderef X B)
+        if (
+          SHALLOW_PREDS.has(e.prim) &&
+          args.length === 1 &&
+          args[0].tag === 'DirectCall' &&
+          args[0].fn === 'shen.deref' &&
+          args[0].args.length === 2
+        ) {
+          return {
+            tag: 'PrimCall',
+            prim: e.prim,
+            args: [{ tag: 'DirectCall', fn: 'shen.lazyderef', args: args[0].args }],
+          };
+        }
+        return { tag: 'PrimCall', prim: e.prim, args };
+      }
+      case 'DirectCall': {
+        const args = e.args.map(norm);
+        // #12: Shallow predicate DirectCalls (e.g. atom?, symbol?, empty?, boolean?, tuple?)
+        if (
+          SHALLOW_PREDS.has(e.fn) &&
+          args.length === 1 &&
+          args[0].tag === 'DirectCall' &&
+          args[0].fn === 'shen.deref' &&
+          args[0].args.length === 2
+        ) {
+          return {
+            tag: 'DirectCall',
+            fn: e.fn,
+            args: [{ tag: 'DirectCall', fn: 'shen.lazyderef', args: args[0].args }],
+          };
+        }
+        // #11: (shen.bind! X Y B (freeze E)) -> inline bindv + E + conditional unwind (zero closure)
+        if (e.fn === 'shen.bind!' && args.length === 4 && args[3].tag === 'Lambda') {
+          const cont = args[3];
+          const vVar = fresh('_b_var');
+          const vVal = fresh('_b_val');
+          const vB = fresh('_b_vec');
+          const vRes = fresh('_b_res');
+          const contBody: L2_Expr = occursVar(cont.body, cont.param)
+            ? { tag: 'Let', name: cont.param, init: { tag: 'Nil' }, body: cont.body }
+            : cont.body;
+          return {
+            tag: 'Let',
+            name: vVar,
+            init: args[0],
+            body: {
+              tag: 'Let',
+              name: vVal,
+              init: args[1],
+              body: {
+                tag: 'Let',
+                name: vB,
+                init: args[2],
+                body: {
+                  tag: 'Let',
+                  name: fresh('_b_set'),
+                  init: {
+                    tag: 'PrimCall',
+                    prim: 'address->',
+                    args: [
+                      { tag: 'VarRef', name: vB },
+                      { tag: 'PrimCall', prim: '<-address', args: [{ tag: 'VarRef', name: vVar }, { tag: 'Num', value: 1 }] },
+                      { tag: 'VarRef', name: vVal },
+                    ],
+                  },
+                  body: {
+                    tag: 'Let',
+                    name: vRes,
+                    init: contBody,
+                    body: {
+                      tag: 'If',
+                      test: { tag: 'PrimCall', prim: '=', args: [{ tag: 'VarRef', name: vRes }, { tag: 'Bool', value: false }] },
+                      conseq: {
+                        tag: 'Let',
+                        name: fresh('_b_unw'),
+                        init: {
+                          tag: 'PrimCall',
+                          prim: 'address->',
+                          args: [
+                            { tag: 'VarRef', name: vB },
+                            { tag: 'PrimCall', prim: '<-address', args: [{ tag: 'VarRef', name: vVar }, { tag: 'Num', value: 1 }] },
+                            { tag: 'SymLit', name: 'shen.-null-' },
+                          ],
+                        },
+                        body: { tag: 'VarRef', name: vRes },
+                      },
+                      alt: { tag: 'VarRef', name: vRes },
+                    },
+                  },
+                },
+              },
+            },
+          };
+        }
+        // #11: (shen.cut B L K (freeze (when false ...))) -> (if (<-address L 1) (shen.lock K L) false)
+        if (
+          e.fn === 'shen.cut' &&
+          args.length === 4 &&
+          isPureAtom(args[0]) &&
+          isPureAtom(args[1]) &&
+          isPureAtom(args[2]) &&
+          args[3].tag === 'Lambda' &&
+          args[3].body.tag === 'DirectCall' &&
+          args[3].body.fn === 'when' &&
+          args[3].body.args.length === 5 &&
+          args[3].body.args[0].tag === 'Bool' &&
+          args[3].body.args[0].value === false &&
+          args[3].body.args.every(isPureAtom)
+        ) {
+          return {
+            tag: 'If',
+            test: { tag: 'PrimCall', prim: '<-address', args: [args[1], { tag: 'Num', value: 1 }] },
+            conseq: { tag: 'DirectCall', fn: 'shen.lock', args: [args[2], args[1]] },
+            alt: { tag: 'Bool', value: false },
+          };
+        }
+        return { tag: 'DirectCall', fn: e.fn, args };
+      }
+      default:
+        return e;
+    }
+  };
+
+  const defuns = prog.defuns.map((d) => ({ ...d, body: norm(d.body) }));
+  const topExprs = prog.topExprs.map(norm);
+
+  if (needsDerefEq && !defuns.some((d) => d.name === 'shen-wasm.deref=')) {
+    const pX = fresh('X');
+    const pY = fresh('Y');
+    const pB = fresh('B');
+    const vDX = fresh('DX');
+    const vDY = fresh('DY');
+    defuns.push({
+      tag: 'Defun',
+      name: 'shen-wasm.deref=',
+      params: [pX, pY, pB],
+      body: {
+        tag: 'Let',
+        name: vDX,
+        init: { tag: 'DirectCall', fn: 'shen.lazyderef', args: [{ tag: 'VarRef', name: pX }, { tag: 'VarRef', name: pB }] },
+        body: {
+          tag: 'Let',
+          name: vDY,
+          init: { tag: 'DirectCall', fn: 'shen.lazyderef', args: [{ tag: 'VarRef', name: pY }, { tag: 'VarRef', name: pB }] },
+          body: {
+            tag: 'If',
+            test: { tag: 'PrimCall', prim: '=', args: [{ tag: 'VarRef', name: vDX }, { tag: 'VarRef', name: vDY }] },
+            conseq: { tag: 'Bool', value: true },
+            alt: {
+              tag: 'If',
+              test: { tag: 'PrimCall', prim: 'cons?', args: [{ tag: 'VarRef', name: vDX }] },
+              conseq: {
+                tag: 'If',
+                test: { tag: 'PrimCall', prim: 'cons?', args: [{ tag: 'VarRef', name: vDY }] },
+                conseq: {
+                  tag: 'If',
+                  test: {
+                    tag: 'DirectCall',
+                    fn: 'shen-wasm.deref=',
+                    args: [
+                      { tag: 'PrimCall', prim: 'hd', args: [{ tag: 'VarRef', name: vDX }] },
+                      { tag: 'PrimCall', prim: 'hd', args: [{ tag: 'VarRef', name: vDY }] },
+                      { tag: 'VarRef', name: pB },
+                    ],
+                  },
+                  conseq: {
+                    tag: 'DirectCall',
+                    fn: 'shen-wasm.deref=',
+                    args: [
+                      { tag: 'PrimCall', prim: 'tl', args: [{ tag: 'VarRef', name: vDX }] },
+                      { tag: 'PrimCall', prim: 'tl', args: [{ tag: 'VarRef', name: vDY }] },
+                      { tag: 'VarRef', name: pB },
+                    ],
+                  },
+                  alt: { tag: 'Bool', value: false },
+                },
+                alt: { tag: 'Bool', value: false },
+              },
+              alt: { tag: 'Bool', value: false },
+            },
+          },
+        },
+      },
+    });
+  }
+
+  return { ...prog, defuns, topExprs };
 }
 
 /**
@@ -1097,7 +1600,7 @@ export function makePass3ClosureConvert(optLevel: CompileOptLevel): Nanopass<L2_
     sourceLang: 'L2: KL-Alpha',
     targetLang: L3_SPEC,
     transform(rawProg) {
-      const prog = optLevel === 'O2' ? inlineL2Program(rawProg) : rawProg;
+      const prog = optLevel === 'O2' ? inlineL2Program(normalizePrologL2(rawProg)) : rawProg;
       const lifted: L3_Function[] = [];
       let lamCounter = 0;
 
