@@ -444,7 +444,7 @@
             ((>= (d.get DefAr Name -1) 0)
               (let Ar (d.get DefAr Name -1)
                 (cond
-                  ((= NArgs Ar) [direct-call Name RArgs])
+                  ((= NArgs Ar) (p2.mk-direct-call Name RArgs))
                   ((and (= Ar 0) (> NArgs 0))
                     (p2.apply-chain [direct-call Name []] RArgs))
                   ((< NArgs Ar)
@@ -474,6 +474,28 @@
         (if (= RArgs [])
             [closure-call RFn [nil]]
             (p2.apply-chain RFn RArgs)))))
+
+(define p2.known-non-pvar?
+  [num _] -> true
+  [str _] -> true
+  [bool _] -> true
+  [nil] -> true
+  [sym _] -> true
+  [prim-call cons _] -> true
+  _ -> false)
+
+(define p2.pure-expr?
+  [var _] -> true
+  [num _] -> true
+  [str _] -> true
+  [bool _] -> true
+  [nil] -> true
+  [sym _] -> true
+  _ -> false)
+
+(define p2.mk-direct-call
+  shen.lazyderef [X P] -> X where (and (p2.known-non-pvar? X) (p2.pure-expr? P))
+  Name Args -> [direct-call Name Args])
 
 (define p2.resolve-list
   [] _ _ -> []
