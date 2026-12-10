@@ -71,6 +71,7 @@
 (define w.op-i32-add         -> 106) \\ 0x6a
 (define w.op-i32-sub         -> 107) \\ 0x6b
 (define w.op-i32-mul         -> 108) \\ 0x6c
+(define w.op-i32-rem-u       -> 112) \\ 0x70
 (define w.op-i32-and         -> 113) \\ 0x71
 (define w.op-i32-or          -> 114) \\ 0x72
 (define w.op-i32-shl         -> 116) \\ 0x74
@@ -86,22 +87,25 @@
 (define w.op-ref-is-null     -> 209) \\ 0xd1
 (define w.op-ref-func        -> 210) \\ 0xd2
 (define w.op-ref-eq          -> 211) \\ 0xd3
+(define w.op-br-on-non-null  -> 214) \\ 0xd6
 (define w.op-gc-prefix       -> 251) \\ 0xfb
 
 \\ ---- GC Sub-Opcodes (after 0xfb) ----
-(define w.gc-struct-new      -> 0)
-(define w.gc-struct-get      -> 2)
-(define w.gc-struct-set      -> 5)
-(define w.gc-array-new       -> 6)
-(define w.gc-array-new-fixed -> 8)
-(define w.gc-array-get       -> 11)
-(define w.gc-array-set       -> 14)
-(define w.gc-array-len       -> 15)
-(define w.gc-ref-test        -> 20)
-(define w.gc-ref-cast        -> 22)
-(define w.gc-ref-cast-null   -> 23)
-(define w.gc-ref-i31         -> 28)
-(define w.gc-i31-get-s       -> 29)
+(define w.gc-struct-new        -> 0)
+(define w.gc-struct-get        -> 2)
+(define w.gc-struct-set        -> 5)
+(define w.gc-array-new         -> 6)
+(define w.gc-array-new-default -> 7)
+(define w.gc-array-new-fixed   -> 8)
+(define w.gc-array-get         -> 11)
+(define w.gc-array-set         -> 14)
+(define w.gc-array-len         -> 15)
+(define w.gc-ref-test          -> 20)
+(define w.gc-ref-cast          -> 22)
+(define w.gc-ref-cast-null     -> 23)
+(define w.gc-br-on-cast        -> 24)
+(define w.gc-ref-i31           -> 28)
+(define w.gc-i31-get-s         -> 29)
 
 \\ ---- Composite Type Tags & Section IDs ----
 (define w.ty-tag-array   -> 94) \\ 0x5e
@@ -173,7 +177,9 @@
 (define w.imp-str-try-to-n    -> 20)
 (define w.imp-str-try-byte-at -> 21)
 (define w.imp-eval-call-dyn   -> 22)
-(define w.imp-base-count      -> 23)
+(define w.imp-val-hash        -> 23)
+(define w.imp-str-scan        -> 24)
+(define w.imp-base-count      -> 25)
 
 \\ ---- Bytecode Emission Helpers ----
 
@@ -213,3 +219,15 @@
   B f64 -> (bb.push B (w.val-f64))
   B externref -> (bb.push B (w.val-externref))
   B [ref-null Ty] -> (w.emit-ref-null-ty B Ty))
+
+(define w.emit-block-ref
+  B TyIdx -> (do (bb.push B (w.op-block)) (bb.push B (w.val-ref)) (bb.sleb128 B TyIdx)))
+
+(define w.emit-br-on-cast-eq
+  B Label TargetTy ->
+    (do (bb.push B (w.op-gc-prefix))
+        (bb.uleb128 B (w.gc-br-on-cast))
+        (bb.push B 1)
+        (bb.uleb128 B Label)
+        (bb.sleb128 B (w.heap-eq))
+        (bb.sleb128 B TargetTy)))

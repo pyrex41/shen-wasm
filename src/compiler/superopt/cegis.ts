@@ -590,6 +590,7 @@ export async function runManualWasmVerifyAndBenchmark(params: {
   useRosetteSmt?: boolean;
   useBrowserZ3?: boolean;
   apiBaseUrl?: string;
+  onProgress?: (statusText: string, attemptsSoFar: CegisAttemptRecord[]) => void;
 }): Promise<SuperoptSessionResult> {
   const {
     klambdaSource,

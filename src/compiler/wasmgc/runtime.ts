@@ -6,6 +6,8 @@
  */
 
 import type { L8_WasmGCArtifact } from './lower';
+import { TYPE_IDX } from './lower';
+import { encodeName, encodeSection, encodeVec, GC, OP, refNullType, sleb128, uleb128, VAL } from './binary';
 import { compileKLambdaToWasmGC } from '../pipeline';
 
 export type WasmVal = unknown;
@@ -45,6 +47,7 @@ interface BridgeExports {
   $drive_exit: (val: WasmVal, saved: WasmVal) => WasmVal;
   $drive_abort: (saved: WasmVal) => void;
   $set_dyn_fn: (slot: number, dynId: number) => void;
+  $get_sym_vals?: () => WasmVal;
   [key: string]: unknown;
 }
 
@@ -110,12 +113,18 @@ export async function instantiateWasmGC(
   const globalsById: WasmVal[] = new Array(artifact.symbols.length).fill(GLOBAL_UNSET);
   const symNameById: string[] = [...artifact.symbols];
 
-  const SHARED_SYM_VALS_CAP = 8192;
   let sharedSymVals: WasmVal | null = null;
+  let sharedSymValsCap = 0;
   function getSharedSymVals(): WasmVal {
     if (sharedSymVals === null) {
-      sharedSymVals = exp.$make_vec(SHARED_SYM_VALS_CAP);
-      for (let i = 0; i < Math.min(globalsById.length, SHARED_SYM_VALS_CAP); i++) {
+      if (typeof exp.$get_sym_vals === 'function') {
+        sharedSymVals = exp.$get_sym_vals();
+        sharedSymValsCap = exp.$vec_len(sharedSymVals);
+      } else {
+        sharedSymValsCap = 8192;
+        sharedSymVals = exp.$make_vec(sharedSymValsCap);
+      }
+      for (let i = 0; i < Math.min(globalsById.length, sharedSymValsCap); i++) {
         const v = globalsById[i];
         if (v !== undefined && v !== GLOBAL_UNSET) exp.$vec_set(sharedSymVals, i, v);
       }
@@ -126,7 +135,7 @@ export async function instantiateWasmGC(
   function getGlobalFast(sym: WasmVal): WasmVal {
     if (exp.$tag(sym) === 5) {
       const id = exp.$get_sym_id(sym);
-      if (sharedSymVals !== null && id < SHARED_SYM_VALS_CAP) {
+      if (sharedSymVals !== null && id < sharedSymValsCap) {
         const sv = exp.$vec_get(sharedSymVals, id);
         if (sv !== null && sv !== undefined) return sv;
       }
@@ -136,7 +145,7 @@ export async function instantiateWasmGC(
       if (!globals.has(name)) raiseShenError(`global variable ${name} has no value`);
       const mv = globals.get(name);
       globalsById[id] = mv;
-      if (sharedSymVals !== null && id < SHARED_SYM_VALS_CAP) exp.$vec_set(sharedSymVals, id, mv);
+      if (sharedSymVals !== null && id < sharedSymValsCap) exp.$vec_set(sharedSymVals, id, mv);
       return mv;
     }
     const name = getSymName(sym);
@@ -148,7 +157,7 @@ export async function instantiateWasmGC(
     if (exp.$tag(sym) === 5) {
       const id = exp.$get_sym_id(sym);
       globalsById[id] = val;
-      if (sharedSymVals !== null && id < SHARED_SYM_VALS_CAP) exp.$vec_set(sharedSymVals, id, val);
+      if (sharedSymVals !== null && id < sharedSymValsCap) exp.$vec_set(sharedSymVals, id, val);
       const name = symNameById[id];
       if (name !== undefined) globals.set(name, val);
       return val;
@@ -493,23 +502,20 @@ export async function instantiateWasmGC(
     ['var?', '(defun var? (V2242 V2243 V2244 V2245 V2246) (if (shen.pvar? (shen.lazyderef V2242 V2243)) (thaw V2246) false))'],
   ];
 
-  function instantiateDynWasmBatch(
-    entries: Array<{ fnName: string; def: DynDefun; source: string }>
-  ): boolean {
-    if (entries.length === 0) return false;
-    let klSource = entries.map((e) => e.source).join('\n');
-    if (klSource.includes('shen.lazyderef') || klSource.includes('shen.newpv') || klSource.includes('shen.bind!')) {
-      const entryNames = new Set(entries.map((e) => e.fnName));
-      const extras = PROLOG_HELPER_DEFS
-        .filter(([name]) => !entryNames.has(name) && !dynamicFns.has(name))
-        .map(([, src]) => src);
-      if (extras.length > 0) klSource = `${extras.join('\n')}\n${klSource}`;
-    }
-    let dynBinary: Uint8Array;
-    let dynSymbols: string[];
-    let dynStrings: string[];
-    let dynExternalFns: Record<string, number>;
+  const PROLOG_DIRECT_LINK_SAFE = new Set<string>([
+    'shen.unlocked?', 'shen.pvar?', 'shen.lazyderef', 'shen.bindv', 'shen.unwind',
+    'shen.gc', 'shen.decrement-ticket', 'shen.newpv', 'shen.ticket-number',
+    'shen.nextticket', 'shen.make-prolog-variable', 'shen.incinfs',
+  ]);
+  let prologHelperCache: Map<string, { wasmFn: (...args: WasmVal[]) => WasmVal; drivenFn: (...args: WasmVal[]) => WasmVal }> | null = null;
+  let prologHelperInitFailed = false;
 
+  function compileDynKlArtifact(klSource: string): {
+    binary: Uint8Array;
+    symbols: string[];
+    strings: string[];
+    externalFns: Record<string, number>;
+  } | null {
     const selfHostedCompile = exp['fn:wasmgc.compile-dyn-kl'];
     if (typeof selfHostedCompile === 'function') {
       try {
@@ -525,44 +531,273 @@ export async function instantiateWasmGC(
 
         const len = Math.trunc(exp.$get_float(exp.$vec_get(bbVal, 1)));
         const dataVec = exp.$vec_get(bbVal, 2);
-        dynBinary = new Uint8Array(len);
+        const dynBinary = new Uint8Array(len);
         for (let i = 0; i < len; i++) {
           dynBinary[i] = exp.$get_float(exp.$vec_get(dataVec, i)) & 0xff;
         }
 
-        dynSymbols = [];
+        const dynSymbols: string[] = [];
         for (let cur = symsList; exp.$tag(cur) === 7; cur = exp.$cons_tl(cur)) {
           dynSymbols.push(exp.$get_str(exp.$cons_hd(cur)));
         }
 
-        dynStrings = [];
+        const dynStrings: string[] = [];
         for (let cur = strsList; exp.$tag(cur) === 7; cur = exp.$cons_tl(cur)) {
           dynStrings.push(exp.$get_str(exp.$cons_hd(cur)));
         }
 
-        dynExternalFns = {};
+        const dynExternalFns: Record<string, number> = {};
         for (let cur = extList; exp.$tag(cur) === 7; cur = exp.$cons_tl(cur)) {
           const pair = exp.$cons_hd(cur);
           const name = exp.$get_str(exp.$cons_hd(pair));
           const arity = Math.trunc(exp.$get_float(exp.$cons_hd(exp.$cons_tl(pair))));
           dynExternalFns[name] = arity;
         }
+        return { binary: dynBinary, symbols: dynSymbols, strings: dynStrings, externalFns: dynExternalFns };
       } catch {
-        return false;
+        return null;
       }
-    } else {
-      const res = compileKLambdaToWasmGC(klSource, {
-        optLevel: 'O2',
-        deepCalls: true,
-        dynamicModule: true,
-        resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
-      });
-      if (!res.ok || !res.artifact || !res.artifact.valid) return false;
-      dynBinary = res.artifact.binary;
-      dynSymbols = res.artifact.symbols;
-      dynStrings = res.artifact.strings;
-      dynExternalFns = res.artifact.externalFns;
     }
+    const res = compileKLambdaToWasmGC(klSource, {
+      optLevel: 'O2',
+      deepCalls: true,
+      dynamicModule: true,
+      resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
+    });
+    if (!res.ok || !res.artifact || !res.artifact.valid) return null;
+    return {
+      binary: res.artifact.binary,
+      symbols: res.artifact.symbols,
+      strings: res.artifact.strings,
+      externalFns: res.artifact.externalFns,
+    };
+  }
+
+  function getPrologHelpers(): Map<string, { wasmFn: (...args: WasmVal[]) => WasmVal; drivenFn: (...args: WasmVal[]) => WasmVal }> | null {
+    if (prologHelperCache !== null) return prologHelperCache;
+    if (prologHelperInitFailed) return null;
+    const klSource = PROLOG_HELPER_DEFS.map(([, src]) => src).join('\n');
+    const compiled = compileDynKlArtifact(klSource);
+    if (!compiled) {
+      prologHelperInitFailed = true;
+      return null;
+    }
+    const dynStrCache: Array<WasmVal | undefined> = new Array(compiled.strings.length);
+    const dynKernelImports: Record<string, (...args: WasmVal[]) => WasmVal> = {};
+    for (const extName of Object.keys(compiled.externalFns)) {
+      dynKernelImports[extName] = (...args: WasmVal[]) => {
+        const dyn = dynamicFns.get(extName);
+        if (dyn) return invokeDynamicDefun(dyn, args);
+        const kfn = exp[`fn:${extName}`];
+        if (typeof kfn === 'function') {
+          const fn = kfn as (...a: WasmVal[]) => WasmVal;
+          return runWithDrive(() => fn(...args));
+        }
+        raiseShenError(`undefined function: ${extName}`);
+      };
+    }
+    try {
+      const mod = new WebAssembly.Module(compiled.binary as BufferSource);
+      const inst = new WebAssembly.Instance(mod, {
+        host: {
+          ...hostImports.host,
+          const_str: (idx: number) => {
+            if (dynStrCache[idx] === undefined) dynStrCache[idx] = exp.$make_str(compiled.strings[idx] ?? '');
+            return dynStrCache[idx];
+          },
+        },
+        ...(Object.keys(dynKernelImports).length > 0 ? { kernel: dynKernelImports } : {}),
+      } as WebAssembly.Imports);
+      const pExp = inst.exports as unknown as BridgeExports & {
+        $init_singletons?: (nil: WasmVal, t: WasmVal, f: WasmVal, syms: WasmVal, symVals: WasmVal) => void;
+      };
+      if (typeof pExp.$init_singletons === 'function') {
+        const symsVec = exp.$make_vec(compiled.symbols.length);
+        for (let i = 0; i < compiled.symbols.length; i++) {
+          exp.$vec_set(symsVec, i, internSymbol(compiled.symbols[i]));
+        }
+        pExp.$init_singletons(exp.$get_nil(), exp.$get_bool(1), exp.$get_bool(0), symsVec, getSharedSymVals());
+      }
+      const cache = new Map<string, { wasmFn: (...args: WasmVal[]) => WasmVal; drivenFn: (...args: WasmVal[]) => WasmVal }>();
+      for (const [name] of PROLOG_HELPER_DEFS) {
+        const exported = pExp[`fn:${name}`];
+        if (typeof exported === 'function') {
+          const wasmFn = exported as (...args: WasmVal[]) => WasmVal;
+          const drivenFn = (...args: WasmVal[]) => {
+            const saved = pExp.$drive_enter();
+            try {
+              return pExp.$drive_exit(wasmFn(...args), saved);
+            } catch (e) {
+              pExp.$drive_abort(saved);
+              throw e;
+            }
+          };
+          cache.set(name, { wasmFn, drivenFn });
+        }
+      }
+      prologHelperCache = cache;
+      return cache;
+    } catch {
+      prologHelperInitFailed = true;
+      return null;
+    }
+  }
+
+  // Native WasmGC curried eta-wrapper generator: builds ONE tiny cached WebAssembly.Module per arity N
+  // with the exact same 13-type core (rec ...) group as main/dynamic modules, producing real WasmGC $Closures
+  // that tail-call the target function directly (zero JS eval_apply crossings for main kernel functions).
+  const curryModuleByArity = new Map<number, WebAssembly.Module>();
+  const etaClosureCache = new Map<string, WasmVal>();
+
+  function getCurryModule(arity: number): WebAssembly.Module {
+    const existing = curryModuleByArity.get(arity);
+    if (existing) return existing;
+    const coreTypes: number[][] = [
+      [0x5f, 0x00],
+      [0x5f, 0x01, VAL.I32, 0x00],
+      [0x5f, 0x01, VAL.F64, 0x00],
+      [0x5f, 0x01, VAL.I32, 0x00],
+      [0x5f, 0x01, VAL.EXTERNREF, 0x00],
+      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, 0x01],
+      [0x5e, VAL.EQREF, 0x01],
+      [0x5e, VAL.EQREF, 0x01],
+      [0x60, 0x02, ...refNullType(TYPE_IDX.ENV), VAL.EQREF, 0x01, VAL.EQREF],
+      [0x5f, 0x02, VAL.REF, ...sleb128(TYPE_IDX.FN1), 0x00, ...refNullType(TYPE_IDX.ENV), 0x00],
+      [0x5f, 0x01, VAL.EXTERNREF, 0x00],
+      [0x5f, 0x00],
+      [
+        0x5f, 0x04,
+        ...refNullType(TYPE_IDX.FN1), 0x00,
+        ...refNullType(TYPE_IDX.ENV), 0x00,
+        VAL.I32, 0x00,
+        ...refNullType(TYPE_IDX.FRAME), 0x01,
+      ],
+    ];
+    const targetParams = Array.from({ length: arity }, () => [VAL.EQREF]);
+    const targetType = [0x60, ...encodeVec(targetParams), ...encodeVec([[VAL.EQREF]])]; // type 13
+    const makeType = [0x60, ...encodeVec([]), ...encodeVec([[VAL.EQREF]])]; // type 14
+    const typeSec = encodeVec([[0x4e, ...encodeVec(coreTypes)], targetType, makeType]);
+    const importSec = encodeVec([[...encodeName('target'), ...encodeName('f'), 0x00, ...uleb128(13)]]);
+    // Func 0: imported target.f
+    // Func 1..arity: step closures (type TYPE_IDX.FN1 = 8)
+    // Func arity+1: $make (type 14)
+    const funcTypes: number[][] = [];
+    for (let s = 0; s < arity; s++) funcTypes.push(uleb128(TYPE_IDX.FN1));
+    funcTypes.push(uleb128(14));
+    const funcSec = encodeVec(funcTypes);
+    const exportSec = encodeVec([[...encodeName('$make'), 0x00, ...uleb128(arity + 1)]]);
+    const declIdxs: number[][] = [];
+    for (let s = 1; s <= arity; s++) declIdxs.push(uleb128(s));
+    const elemSec = [0x01, 0x03, 0x00, ...encodeVec(declIdxs)];
+
+    const codeEntries: number[][] = [];
+    for (let s = 0; s < arity; s++) {
+      const body: number[] = [0x00]; // 0 locals
+      if (s < arity - 1) {
+        // Return closure for next step (s + 2) capturing s prior env slots + param 1
+        body.push(OP.REF_FUNC, ...uleb128(s + 2));
+        for (let j = 0; j < s; j++) {
+          body.push(OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(j), OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV));
+        }
+        body.push(OP.LOCAL_GET, 1);
+        body.push(OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(s + 1));
+        body.push(OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CLOSURE));
+      } else {
+        // Final step: unpack arity - 1 args from $env + param 1, return_call 0
+        for (let j = 0; j < arity - 1; j++) {
+          body.push(OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(j), OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV));
+        }
+        body.push(OP.LOCAL_GET, 1);
+        body.push(OP.RETURN_CALL, ...uleb128(0));
+      }
+      body.push(OP.END);
+      codeEntries.push([...uleb128(body.length), ...body]);
+    }
+    // $make: ref.func 1; ref.null $Env; struct.new $Closure; end
+    const makeBody = [
+      0x00,
+      OP.REF_FUNC, ...uleb128(1),
+      OP.REF_NULL, ...sleb128(TYPE_IDX.ENV),
+      OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CLOSURE),
+      OP.END,
+    ];
+    codeEntries.push([...uleb128(makeBody.length), ...makeBody]);
+    const codeSec = encodeVec(codeEntries);
+
+    const bytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...encodeSection(1, typeSec),
+      ...encodeSection(2, importSec),
+      ...encodeSection(3, funcSec),
+      ...encodeSection(7, exportSec),
+      ...encodeSection(9, elemSec),
+      ...encodeSection(10, codeSec),
+    ]);
+    const mod = new WebAssembly.Module(bytes);
+    curryModuleByArity.set(arity, mod);
+    return mod;
+  }
+
+  function makeNativeCurryClosure(arity: number, targetFn: (...args: WasmVal[]) => WasmVal): WasmVal {
+    const mod = getCurryModule(arity);
+    const inst = new WebAssembly.Instance(mod, { target: { f: targetFn } } as WebAssembly.Imports);
+    return (inst.exports.$make as () => WasmVal)();
+  }
+
+  function matchCurriedEtaWrapper(node: WasmVal): { fnName: string; arity: number } | null {
+    const params: string[] = [];
+    const paramSet = new Set<string>();
+    let cur = node;
+    while (exp.$tag(cur) === 7) {
+      const hd = exp.$cons_hd(cur);
+      if (exp.$tag(hd) !== 5 || getSymName(hd) !== 'lambda') break;
+      const t1 = exp.$cons_tl(cur);
+      if (exp.$tag(t1) !== 7) return null;
+      const pNode = exp.$cons_hd(t1);
+      if (exp.$tag(pNode) !== 5) return null;
+      const pName = getSymName(pNode);
+      if (paramSet.has(pName)) return null;
+      const t2 = exp.$cons_tl(t1);
+      if (exp.$tag(t2) !== 7 || exp.$tag(exp.$cons_tl(t2)) !== 0) return null;
+      params.push(pName);
+      paramSet.add(pName);
+      cur = exp.$cons_hd(t2);
+      if (params.length > 12) return null;
+    }
+    if (params.length === 0 || exp.$tag(cur) !== 7) return null;
+    const callHead = exp.$cons_hd(cur);
+    if (exp.$tag(callHead) !== 5) return null;
+    const fnName = getSymName(callHead);
+    if (paramSet.has(fnName)) return null;
+    if (fnName === 'if' || fnName === 'cond' || fnName === 'let' || fnName === 'do' ||
+        fnName === 'and' || fnName === 'or' || fnName === 'lambda' || fnName === 'freeze' ||
+        fnName === 'trap-error' || fnName === 'defun') {
+      return null;
+    }
+    let argCur = exp.$cons_tl(cur);
+    for (let i = 0; i < params.length; i++) {
+      if (exp.$tag(argCur) !== 7) return null;
+      const a = exp.$cons_hd(argCur);
+      if (exp.$tag(a) !== 5 || getSymName(a) !== params[i]) return null;
+      argCur = exp.$cons_tl(argCur);
+    }
+    if (exp.$tag(argCur) !== 0) return null;
+    return { fnName, arity: params.length };
+  }
+
+  function instantiateDynWasmBatch(
+    entries: Array<{ fnName: string; def: DynDefun; source: string }>
+  ): boolean {
+    if (entries.length === 0) return false;
+    const klSource = entries.map((e) => e.source).join('\n');
+    const compiled = compileDynKlArtifact(klSource);
+    if (!compiled) return false;
+    const { binary: dynBinary, symbols: dynSymbols, strings: dynStrings, externalFns: dynExternalFns } = compiled;
+
+    const needsProlog = Object.keys(dynExternalFns).some((name) =>
+      PROLOG_HELPER_DEFS.some(([pName]) => pName === name) && !dynamicFns.has(name)
+    );
+    const pHelpers = needsProlog ? getPrologHelpers() : null;
 
     const dynStrCache: Array<WasmVal | undefined> = new Array(dynStrings.length);
     const dynKernelImports: Record<string, (...args: WasmVal[]) => WasmVal> = {};
@@ -573,6 +808,13 @@ export async function instantiateWasmGC(
         dynKernelImports[extName] = extDyn.wasmFn;
         linkedDynDeps.push(extName);
         continue;
+      }
+      if (!extDyn && pHelpers) {
+        const ph = pHelpers.get(extName);
+        if (ph && ph.wasmFn.length === extArity) {
+          dynKernelImports[extName] = PROLOG_DIRECT_LINK_SAFE.has(extName) ? ph.wasmFn : ph.drivenFn;
+          continue;
+        }
       }
       if (DIRECT_KERNEL_LINK_SAFE.has(extName) && !extDyn) {
         const kfn = exp[`fn:${extName}`];
@@ -1247,6 +1489,9 @@ export async function instantiateWasmGC(
           const ast = extractDynAst(list[3]);
           const def: DynDefun = { params, body: list[3], ast };
           dynamicFns.set(fnName, def);
+          for (const k of Array.from(etaClosureCache.keys())) {
+            if (k.startsWith(`${fnName}#`)) etaClosureCache.delete(k);
+          }
           pendingWasmBatch.add(fnName);
           const invalidQueue = [fnName];
           const visited = new Set<string>(invalidQueue);
@@ -1276,9 +1521,61 @@ export async function instantiateWasmGC(
           return internSymbol(fnName);
         }
         if (op === 'lambda') {
+          // P1 fast-path: curried eta-wrappers (lambda Y1 ... (lambda YN (F Y1 ... YN))) from
+          // shen.lambda-entry -> native WasmGC $Closure chain (zero JS eval_apply crossings).
+          if (lexEnv.size === 0) {
+            const eta = matchCurriedEtaWrapper(node);
+            if (eta !== null) {
+              const { fnName, arity } = eta;
+              const cacheKey = `${fnName}#${arity}`;
+              const cached = etaClosureCache.get(cacheKey);
+              if (cached !== undefined) return cached;
+              const dynDef = dynamicFns.get(fnName);
+              if (dynDef && dynDef.params.length === arity) {
+                const targetFn = (...args: WasmVal[]) => {
+                  const cur = dynamicFns.get(fnName);
+                  if (cur) {
+                    if (cur.compiled && cur.params.length === arity) return cur.compiled(...args);
+                    return invokeDynamicDefun(cur, args);
+                  }
+                  const kf = exp[`fn:${fnName}`];
+                  if (typeof kf === 'function') return runWithDrive(() => (kf as (...a: WasmVal[]) => WasmVal)(...args));
+                  raiseShenError(`undefined function: ${fnName}`);
+                };
+                const clos = makeNativeCurryClosure(arity, targetFn);
+                etaClosureCache.set(cacheKey, clos);
+                return clos;
+              }
+              const kfn = exp[`fn:${fnName}`];
+              if (!dynDef && typeof kfn === 'function' && (kfn as (...a: WasmVal[]) => WasmVal).length === arity) {
+                const clos = makeNativeCurryClosure(arity, kfn as (...a: WasmVal[]) => WasmVal);
+                etaClosureCache.set(cacheKey, clos);
+                return clos;
+              }
+            }
+          }
           const param = getSymName(list[1]);
           const bodyExpr = list[2];
           const capturedEnv = new Map(lexEnv);
+          if (capturedEnv.size === 0) {
+            const ast = extractDynAst(bodyExpr);
+            const jitFn = compileDynDefun('__lam', [param], ast);
+            if (jitFn) {
+              return makeNativeCurryClosure(1, (arg: WasmVal) => {
+                const r = jitFn(arg);
+                if (r && typeof r === 'object' && (r as { __tail?: boolean }).__tail) {
+                  const t = r as { fn: DynDefun; args: WasmVal[] };
+                  return invokeDynamicDefun(t.fn, t.args);
+                }
+                return r;
+              });
+            }
+            return makeEvalClosure((arg: WasmVal) => {
+              const next: Record<string, WasmVal> = Object.create(null);
+              next[param] = arg;
+              return evalDynAst(ast, next);
+            });
+          }
           return makeEvalClosure((arg: WasmVal) => {
             const next = new Map(capturedEnv);
             next.set(param, arg);
@@ -1486,6 +1783,24 @@ export async function instantiateWasmGC(
         if (op === 'close') {
           return handleIoOp(5, evalArgs[0], exp.$get_nil());
         }
+        if (op === 'not') {
+          return exp.$get_bool(requireBool(evalArgs[0], 'not') ? 0 : 1);
+        }
+        if (op === 'integer?') {
+          const t = exp.$tag(evalArgs[0]);
+          if (t === 3) return exp.$get_bool(1);
+          if (t === 4) {
+            const n = exp.$get_float(evalArgs[0]);
+            return exp.$get_bool(Number.isFinite(n) && Math.trunc(n) === n ? 1 : 0);
+          }
+          return exp.$get_bool(0);
+        }
+        if (op === 'hash') {
+          return computeValHash(evalArgs[0], evalArgs[1]);
+        }
+        if (op === 'shen-wasm.str-scan') {
+          return handleStrScan(Math.trunc(requireNum(evalArgs[0], 'str-scan')), evalArgs[1], evalArgs[2]);
+        }
         raiseShenError(`eval-kl: undefined function ${op}`);
       }
       let callee = evalKlValue(head, lexEnv);
@@ -1564,11 +1879,22 @@ export async function instantiateWasmGC(
       },
       global_try_get: (sym: WasmVal) => {
         const tag = exp.$tag(sym);
-        let name: string | null = null;
-        if (tag === 5) name = symNameById[exp.$get_sym_id(sym)] ?? null;
-        else if (tag === 6) name = exp.$get_str(sym);
-        if (name === null || !globals.has(name)) return null;
-        return globals.get(name);
+        if (tag === 5) {
+          const id = exp.$get_sym_id(sym);
+          if (sharedSymVals !== null && id < sharedSymValsCap) {
+            const sv = exp.$vec_get(sharedSymVals, id);
+            if (sv !== null && sv !== undefined) return sv;
+          }
+          const name = symNameById[id] ?? null;
+          if (name === null || !globals.has(name)) return null;
+          return globals.get(name);
+        }
+        if (tag === 6) {
+          const name = exp.$get_str(sym);
+          if (!globals.has(name)) return null;
+          return globals.get(name);
+        }
+        return null;
       },
       str_try_pos: (s: WasmVal, idx: WasmVal) => {
         if (exp.$tag(s) !== 6) return null;
@@ -1608,13 +1934,121 @@ export async function instantiateWasmGC(
         for (let i = 0; i < len; i++) args[i] = exp.$vec_get(argsVec, i);
         return invokeDynamicDefun(def, args);
       },
+      val_hash: (val: WasmVal, limit: WasmVal) => computeValHash(val, limit),
+      str_scan: (mode: number, sVal: WasmVal, iVal: WasmVal) => handleStrScan(mode, sVal, iVal),
     },
     ...(Object.keys(kernelStubs).length > 0 ? { kernel: kernelStubs } : {}),
   };
 
+  function hashValI32(v: WasmVal, depth = 0): number {
+    const tag = exp.$tag(v);
+    switch (tag) {
+      case 0: return 0x1b873593;
+      case 1: return 0x27d4eb2d;
+      case 2: return 0x165667b1;
+      case 3: return Math.imul(exp.$get_float(v) | 0, 73244475) & 0x7fffffff;
+      case 4: {
+        const n = exp.$get_float(v);
+        if (Number.isInteger(n) && n >= -1073741824 && n <= 1073741823) {
+          return Math.imul(n | 0, 73244475) & 0x7fffffff;
+        }
+        const s = String(Object.is(n, -0) ? 0 : n);
+        let h = 2166136261;
+        for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+        return h & 0x7fffffff;
+      }
+      case 5: return Math.imul(exp.$get_sym_id(v), 73244475) & 0x7fffffff;
+      case 6: {
+        const s = exp.$get_str(v);
+        let h = 2166136261;
+        for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+        return h & 0x7fffffff;
+      }
+      case 7: {
+        if (depth >= 8) return 0x517cc1b7;
+        const h1 = hashValI32(exp.$cons_hd(v), depth + 1);
+        const h2 = hashValI32(exp.$cons_tl(v), depth + 1);
+        return (Math.imul(h1 ^ 0x45d9f3b, 73244475) ^ h2) & 0x7fffffff;
+      }
+      case 8: {
+        const len = exp.$vec_len(v);
+        let h = Math.imul(len ^ 0x3c6ef372, 73244475);
+        if (depth < 4) {
+          const lim = Math.min(len, 8);
+          for (let i = 0; i < lim; i++) {
+            const elem = exp.$vec_get(v, i);
+            if (elem !== null && elem !== undefined) {
+              h = Math.imul(h ^ hashValI32(elem, depth + 1), 16777619);
+            }
+          }
+        }
+        return h & 0x7fffffff;
+      }
+      default: return 0x6a09e667;
+    }
+  }
+
+  function computeValHash(val: WasmVal, limit: WasmVal): WasmVal {
+    const lim = Math.trunc(requireNum(limit, 'hash'));
+    if (!(lim > 1)) return exp.$make_float(1);
+    const h = hashValI32(val, 0) >>> 0;
+    const r = h % lim;
+    return exp.$make_float(r === 0 ? 1 : r);
+  }
+
+  function handleStrScan(mode: number, sVal: WasmVal, iVal: WasmVal): WasmVal {
+    const s = requireStr(sVal, 'shen-wasm.str-scan');
+    const len = s.length;
+    if (mode === 3) return exp.$make_float(len);
+    let i = Math.trunc(requireNum(iVal, 'shen-wasm.str-scan'));
+    if (mode === 4) {
+      return exp.$make_float(i >= 0 && i < len ? s.charCodeAt(i) : -1);
+    }
+    if (mode === 0) {
+      while (i < len) {
+        const c = s.charCodeAt(i);
+        if (c === 32 || c === 9 || c === 10 || c === 13) {
+          i++;
+        } else if (c === 59) {
+          i++;
+          while (i < len && s.charCodeAt(i) !== 10) i++;
+          if (i < len) i++;
+        } else {
+          break;
+        }
+      }
+      return exp.$make_float(i);
+    }
+    if (mode === 1) {
+      const close = s.indexOf('"', i);
+      if (close < 0) raiseShenError('KLambda reader: unterminated string');
+      return exp.$make_cons(
+        exp.$make_str(s.slice(i, close)),
+        exp.$make_cons(exp.$make_float(close + 1), exp.$get_nil())
+      );
+    }
+    if (mode === 2) {
+      const start = i;
+      while (i < len) {
+        const c = s.charCodeAt(i);
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 40 || c === 41 || c === 34 || c === 59) break;
+        i++;
+      }
+      return exp.$make_cons(
+        exp.$make_str(s.slice(start, i)),
+        exp.$make_cons(exp.$make_float(i), exp.$get_nil())
+      );
+    }
+    raiseShenError(`shen-wasm.str-scan: unknown mode ${mode}`);
+  }
+
   const wasmModule = await WebAssembly.compile(artifact.binary as BufferSource);
   const instance = await WebAssembly.instantiate(wasmModule, hostImports as WebAssembly.Imports);
   exp = instance.exports as unknown as BridgeExports;
+  if (typeof exp.$get_sym_vals === 'function') {
+    sharedSymVals = exp.$get_sym_vals();
+    sharedSymValsCap = exp.$vec_len(sharedSymVals);
+  }
 
   artifact.symbols.forEach((name, idx) => {
     symRefByName.set(name, exp.$static_sym(idx));

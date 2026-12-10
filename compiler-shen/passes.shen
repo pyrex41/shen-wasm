@@ -75,43 +75,19 @@
 \\ ============================================================================
 
 (define kl.byte-at
-  S I -> (trap-error (string->n (pos S I)) (/. E -1)))
-
-(define kl.ws?
-  C -> (or (= C 32) (or (= C 9) (or (= C 10) (= C 13)))))
-
-(define kl.delim?
-  C -> (or (< C 0) (or (kl.ws? C) (or (= C 40) (or (= C 41) (or (= C 34) (= C 59)))))))
+  S I -> (shen-wasm.str-scan 4 S I))
 
 (define kl.digit?
   C -> (and (>= C 48) (<= C 57)))
 
-(define kl.skip-line
-  S I -> (let C (kl.byte-at S I)
-           (if (or (< C 0) (= C 10))
-               (if (< C 0) I (+ I 1))
-               (kl.skip-line S (+ I 1)))))
-
 (define kl.skip-ws
-  S I -> (let C (kl.byte-at S I)
-           (cond
-             ((< C 0) I)
-             ((kl.ws? C) (kl.skip-ws S (+ I 1)))
-             ((= C 59) (kl.skip-ws S (kl.skip-line S (+ I 1))))
-             (true I))))
+  S I -> (shen-wasm.str-scan 0 S I))
 
 (define kl.read-str-loop
-  S I Acc -> (let C (kl.byte-at S I)
-               (cond
-                 ((< C 0) (simple-error "KLambda reader: unterminated string"))
-                 ((= C 34) [(kl.join-strs (p.rev Acc)) (+ I 1)])
-                 (true (kl.read-str-loop S (+ I 1) [(pos S I) | Acc])))))
+  S I _ -> (shen-wasm.str-scan 1 S I))
 
 (define kl.read-sym-loop
-  S I Acc -> (let C (kl.byte-at S I)
-               (if (kl.delim? C)
-                   [(kl.join-strs (p.rev Acc)) I]
-                   (kl.read-sym-loop S (+ I 1) [(pos S I) | Acc]))))
+  S I _ -> (shen-wasm.str-scan 2 S I))
 
 (define kl.pow10-pos
   0 -> 1
@@ -263,7 +239,22 @@
   read-byte -> 1
   open -> 2
   close -> 1
+  not -> 1
+  integer? -> 1
+  empty? -> 1
+  symbol? -> 1
+  hash -> 2
+  shen-wasm.str-scan -> 3
   _ -> -1)
+
+\\ Core primitives that bypass sys.kl defuns for zero-crossing inline lowering
+(define p.builtin-inline-prim?
+  hash -> true
+  integer? -> true
+  not -> true
+  empty? -> true
+  symbol? -> true
+  _ -> false)
 
 \\ Total non-throwing pure primitives safe for dead-let elimination
 (define p.pure-prim?
@@ -273,6 +264,9 @@
   absvector? -> true
   number? -> true
   string? -> true
+  integer? -> true
+  empty? -> true
+  symbol? -> true
   _ -> false)
 
 (define p.fusable-bool-prim?
@@ -285,6 +279,10 @@
   absvector? -> true
   number? -> true
   string? -> true
+  not -> true
+  integer? -> true
+  empty? -> true
+  symbol? -> true
   _ -> false)
 
 (define p.special-form?
@@ -416,6 +414,12 @@
               (shen.dict-> ExtAr Name Arity)
               true)))))
 
+(define p2.force-inline-prim?
+  Name CurFn ->
+    (and (p.builtin-inline-prim? Name)
+         (not (and (= Name symbol?)
+                   (or (= CurFn string->symbol) (= CurFn symbol?))))))
+
 (define p2.resolve-expr
   [nil] _ _ -> [nil]
   [bool B] _ _ -> [bool B]
@@ -436,53 +440,102 @@
     (let RArgs (p2.resolve-list Args Env St)
       (let NArgs (p.len RArgs)
         (let DefAr (<-address St 0)
-          (cond
-            ((p.mem? Name Env)
-              (if (= NArgs 0)
-                  [closure-call [var Name] [nil]]
-                  (p2.apply-chain [var Name] RArgs)))
-            ((>= (d.get DefAr Name -1) 0)
-              (let Ar (d.get DefAr Name -1)
-                (cond
-                  ((= NArgs Ar) (p2.mk-direct-call Name RArgs))
-                  ((and (= Ar 0) (> NArgs 0))
-                    (p2.apply-chain [direct-call Name []] RArgs))
-                  ((< NArgs Ar)
-                    (let CName (p2.get-or-make-currier defun Name Ar St)
-                      (p2.apply-chain [direct-call CName []] RArgs)))
-                  (true
-                    (let HeadArgs (p.take Ar RArgs)
-                      (let TailArgs (p.drop Ar RArgs)
-                        (p2.apply-chain [direct-call Name HeadArgs] TailArgs)))))))
-            ((>= (p.prim-arity Name) 0)
-              (let Ar (p.prim-arity Name)
-                (cond
-                  ((= NArgs Ar) [prim-call Name RArgs])
-                  ((< NArgs Ar)
-                    (let CName (p2.get-or-make-currier prim Name Ar St)
-                      (p2.apply-chain [direct-call CName []] RArgs)))
-                  (true
-                    (let HeadArgs (p.take Ar RArgs)
-                      (let TailArgs (p.drop Ar RArgs)
-                        (p2.apply-chain [prim-call Name HeadArgs] TailArgs)))))))
-            (true
-              (do (p2.record-external Name NArgs St)
-                  [direct-call Name RArgs]))))))
+          (let CurFn (<-address St 5)
+            (cond
+              ((p.mem? Name Env)
+                (if (= NArgs 0)
+                    [closure-call [var Name] [nil]]
+                    (p2.apply-chain [var Name] RArgs)))
+              ((and (p2.force-inline-prim? Name CurFn) (= NArgs (p.prim-arity Name)))
+                [prim-call Name RArgs])
+              ((>= (d.get DefAr Name -1) 0)
+                (let Ar (d.get DefAr Name -1)
+                  (cond
+                    ((= NArgs Ar) (p2.mk-direct-call Name RArgs))
+                    ((and (= Ar 0) (> NArgs 0))
+                      (p2.apply-chain [direct-call Name []] RArgs))
+                    ((< NArgs Ar)
+                      (let CName (p2.get-or-make-currier defun Name Ar St)
+                        (p2.apply-chain [direct-call CName []] RArgs)))
+                    (true
+                      (let HeadArgs (p.take Ar RArgs)
+                        (let TailArgs (p.drop Ar RArgs)
+                          (p2.apply-chain [direct-call Name HeadArgs] TailArgs)))))))
+              ((>= (p.prim-arity Name) 0)
+                (let Ar (p.prim-arity Name)
+                  (cond
+                    ((= NArgs Ar) [prim-call Name RArgs])
+                    ((< NArgs Ar)
+                      (let CName (p2.get-or-make-currier prim Name Ar St)
+                        (p2.apply-chain [direct-call CName []] RArgs)))
+                    (true
+                      (let HeadArgs (p.take Ar RArgs)
+                        (let TailArgs (p.drop Ar RArgs)
+                          (p2.apply-chain [prim-call Name HeadArgs] TailArgs)))))))
+              (true
+                (do (p2.record-external Name NArgs St)
+                    [direct-call Name RArgs])))))))
   [app Fn Args] Env St ->
-    (let RFn (p2.resolve-expr Fn Env St)
-      (let RArgs (p2.resolve-list Args Env St)
-        (if (= RArgs [])
-            [closure-call RFn [nil]]
-            (p2.apply-chain RFn RArgs)))))
+    (let Spine (p2.match-fn-spine [app Fn Args] Env [])
+      (if (not (= Spine *none*))
+          (let Target (hd Spine)
+               RawArgs (tl Spine)
+               NArgs (p.len RawArgs)
+               Ar (d.get (<-address St 0) Target -1)
+            (if (and (>= NArgs 1) (= Ar NArgs))
+                (p2.mk-direct-call Target (p2.resolve-list RawArgs Env St))
+                (let RFn (p2.resolve-expr Fn Env St)
+                     RArgs (p2.resolve-list Args Env St)
+                  (if (= RArgs [])
+                      [closure-call RFn [nil]]
+                      (p2.apply-chain RFn RArgs)))))
+          (let RFn (p2.resolve-expr Fn Env St)
+               RArgs (p2.resolve-list Args Env St)
+            (if (= RArgs [])
+                [closure-call RFn [nil]]
+                (p2.apply-chain RFn RArgs))))))
+
+(define p2.match-fn-spine
+  [app [app [sym fn] [[sym Target]]] Args] Env Acc ->
+    (if (or (p.mem? fn Env) (p.mem? Target Env))
+        *none*
+        [Target | (p.append Args Acc)])
+  [app Inner Args] Env Acc ->
+    (p2.match-fn-spine Inner Env (p.append Args Acc))
+  _ _ _ -> *none*)
+
+(define p2.fresh
+  St Prefix ->
+    (let N (+ (<-address St 6) 1)
+      (do (address-> St 6 N)
+          (intern (cn Prefix (str N))))))
+
+(define p2.ensure-ext
+  Name Ar St ->
+    (if (< (d.get (<-address St 0) Name -1) 0)
+        (p2.record-external Name Ar St)
+        true))
+
+(define p2.known-atom-lit?
+  [num _] -> true
+  [str _] -> true
+  [bool _] -> true
+  [nil] -> true
+  [sym-lit _] -> true
+  _ -> false)
 
 (define p2.known-non-pvar?
   [num _] -> true
   [str _] -> true
   [bool _] -> true
   [nil] -> true
-  [sym _] -> true
-  [prim-call cons _] -> true
+  [sym-lit _] -> true
+  [prim-call cons [ _ _ ]] -> true
   _ -> false)
+
+(define p2.atomic-l2?
+  [var _] -> true
+  E -> (p2.known-atom-lit? E))
 
 (define p2.pure-expr?
   [var _] -> true
@@ -490,8 +543,113 @@
   [str _] -> true
   [bool _] -> true
   [nil] -> true
-  [sym _] -> true
+  [sym-lit _] -> true
+  [lam _ _] -> true
+  [prim-call cons [A B]] -> (and (p2.pure-expr? A) (p2.pure-expr? B))
   _ -> false)
+
+(define p2.occurs-list?
+  [] _ -> false
+  [E | Rest] Name -> (or (p2.occurs-var? E Name) (p2.occurs-list? Rest Name)))
+
+(define p2.occurs-var?
+  [var X] Name -> (= X Name)
+  [if C T E] Name -> (or (p2.occurs-var? C Name)
+                         (or (p2.occurs-var? T Name) (p2.occurs-var? E Name)))
+  [let X Init Body] Name -> (or (p2.occurs-var? Init Name)
+                                (if (= X Name) false (p2.occurs-var? Body Name)))
+  [lam X Body] Name -> (if (= X Name) false (p2.occurs-var? Body Name))
+  [trap Body H] Name -> (or (p2.occurs-var? Body Name) (p2.occurs-var? H Name))
+  [prim-call _ Args] Name -> (p2.occurs-list? Args Name)
+  [direct-call _ Args] Name -> (p2.occurs-list? Args Name)
+  [closure-call F A] Name -> (or (p2.occurs-var? F Name) (p2.occurs-var? A Name))
+  _ _ -> false)
+
+(define p2.is-freeze-lam?
+  [lam P Body] -> (not (p2.occurs-var? Body P))
+  _ -> false)
+
+(define p2.make-thaw
+  [lam P Body] -> Body where (not (p2.occurs-var? Body P))
+  K -> [prim-call thaw [K]])
+
+(define p2.spec-list
+  [] _ -> []
+  [E | Rest] St -> [(p2.spec-prolog E St) | (p2.spec-list Rest St)])
+
+(define p2.spec-lzy-atom
+  Lit Other P K St ->
+    (do (p2.ensure-ext shen.pvar? 1 St)
+        (p2.ensure-ext shen.bind! 4 St)
+        (let OtherVar (if (p2.atomic-l2? Other) *none* (p2.fresh St "$u_val"))
+             PVar (if (p2.atomic-l2? P) *none* (p2.fresh St "$u_p"))
+             KVar (if (or (p2.atomic-l2? K) (p2.is-freeze-lam? K)) *none* (p2.fresh St "$u_k"))
+             OtherRef (if (= OtherVar *none*) Other [var OtherVar])
+             PRef (if (= PVar *none*) P [var PVar])
+             KRef (if (= KVar *none*) K [var KVar])
+             R0 [if [prim-call = [Lit OtherRef]]
+                    (p2.make-thaw KRef)
+                    [if [direct-call shen.pvar? [OtherRef]]
+                        [direct-call shen.bind! [OtherRef Lit PRef KRef]]
+                        [bool false]]]
+             R1 (if (= KVar *none*) R0 [let KVar K R0])
+             R2 (if (= PVar *none*) R1 [let PVar P R1])
+          (if (= OtherVar *none*) R2 [let OtherVar Other R2]))))
+
+(define p2.spec-prolog
+  [if C T E] St -> [if (p2.spec-prolog C St) (p2.spec-prolog T St) (p2.spec-prolog E St)]
+  [let X Init Body] St -> [let X (p2.spec-prolog Init St) (p2.spec-prolog Body St)]
+  [lam X Body] St -> [lam X (p2.spec-prolog Body St)]
+  [trap B H] St -> [trap (p2.spec-prolog B St) (p2.spec-prolog H St)]
+  [closure-call F A] St -> [closure-call (p2.spec-prolog F St) (p2.spec-prolog A St)]
+  [prim-call thaw [K]] St ->
+    (let SK (p2.spec-prolog K St)
+      (p2.make-thaw SK))
+  [prim-call Name Args] St -> [prim-call Name (p2.spec-list Args St)]
+  [direct-call shen.lazyderef [X P]] St ->
+    (let SX (p2.spec-prolog X St)
+         SP (p2.spec-prolog P St)
+      (if (and (p2.known-non-pvar? SX) (p2.pure-expr? SP))
+          SX
+          [direct-call shen.lazyderef [SX SP]]))
+  [direct-call shen.lzy= [X Y P K]] St ->
+    (let SX (p2.spec-prolog X St)
+         SY (p2.spec-prolog Y St)
+         SP (p2.spec-prolog P St)
+         SK (p2.spec-prolog K St)
+      (cond
+        ((and (p2.known-atom-lit? SX) (and (p2.known-atom-lit? SY) (p2.pure-expr? SP)))
+          (if (= SX SY) (p2.make-thaw SK) [bool false]))
+        ((p2.known-atom-lit? SX) (p2.spec-lzy-atom SX SY SP SK St))
+        ((p2.known-atom-lit? SY) (p2.spec-lzy-atom SY SX SP SK St))
+        ((and (= (hd SX) prim-call)
+              (and (= (hd (tl SX)) cons)
+                   (and (= (hd SY) prim-call) (= (hd (tl SY)) cons))))
+          (let H1 (hd (hd (tl (tl SX))))
+               T1 (hd (tl (hd (tl (tl SX)))))
+               H2 (hd (hd (tl (tl SY))))
+               T2 (hd (tl (hd (tl (tl SY)))))
+               PVar (if (p2.atomic-l2? SP) *none* (p2.fresh St "$u_p"))
+               PRef (if (= PVar *none*) SP [var PVar])
+               FParam (p2.fresh St "$_frz")
+            (do (p2.ensure-ext shen.lazyderef 2 St)
+                (let InnerFrz [lam FParam
+                                [direct-call shen.lzy=
+                                  [[direct-call shen.lazyderef [T1 PRef]]
+                                   [direct-call shen.lazyderef [T2 PRef]]
+                                   PRef
+                                   SK]]]
+                     Unrolled (p2.spec-prolog
+                                [direct-call shen.lzy=
+                                  [[direct-call shen.lazyderef [H1 PRef]]
+                                   [direct-call shen.lazyderef [H2 PRef]]
+                                   PRef
+                                   InnerFrz]]
+                                St)
+                  (if (= PVar *none*) Unrolled [let PVar SP Unrolled])))))
+        (true [direct-call shen.lzy= [SX SY SP SK]])))
+  [direct-call Name Args] St -> [direct-call Name (p2.spec-list Args St)]
+  E _ -> E)
 
 (define p2.mk-direct-call
   shen.lazyderef [X P] -> X where (and (p2.known-non-pvar? X) (p2.pure-expr? P))
@@ -504,8 +662,10 @@
 (define p2.resolve-defuns
   [] _ Acc -> (p.rev Acc)
   [[defun Name Params Body] | Rest] St Acc ->
-    (p2.resolve-defuns Rest St
-      [[defun Name Params (p2.resolve-expr Body Params St)] | Acc]))
+    (do (address-> St 5 Name)
+        (let ResBody (p2.spec-prolog (p2.resolve-expr Body Params St) St)
+          (p2.resolve-defuns Rest St
+            [[defun Name Params ResBody] | Acc]))))
 
 (define p2.ext-pairs-h
   [] _ Acc -> (p.rev Acc)
@@ -515,30 +675,614 @@
 (define p2.run
   L1Prog ->
     (let Defs (hd L1Prog)
-      (let MainExpr (hd (tl L1Prog))
-        (let DefAr (shen.dict 1024)
-          (let St (absvector 5)
-            (do (p2.register-defuns Defs DefAr)
-                (address-> St 0 DefAr)
-                (address-> St 1 (shen.dict 128))
-                (address-> St 2 (vb.new 32))
-                (address-> St 3 (tbl.new 64))
-                (address-> St 4 (shen.dict 64))
-                (let ResDefs (p2.resolve-defuns Defs St [])
-                  (let ResMain (p2.resolve-expr MainExpr [] St)
-                    (let Curriers (vb.to-list (<-address St 2))
-                      (let AllDefs (p.append ResDefs Curriers)
-                        (let ExtNames (tbl.items (<-address St 3))
-                          (let ExtPairs (p2.ext-pairs-h ExtNames (<-address St 4) [])
-                            [AllDefs ResMain ExtPairs]))))))))))))
+         MainExpr (hd (tl L1Prog))
+         DefAr (shen.dict 1024)
+         St (absvector 7)
+      (do (p2.register-defuns Defs DefAr)
+          (address-> St 0 DefAr)
+          (address-> St 1 (shen.dict 128))
+          (address-> St 2 (vb.new 32))
+          (address-> St 3 (tbl.new 64))
+          (address-> St 4 (shen.dict 64))
+          (address-> St 5 *none*)
+          (address-> St 6 0)
+          (let ResDefs (p2.resolve-defuns Defs St [])
+            (do (address-> St 5 *none*)
+                (let ResMain (p2.spec-prolog (p2.resolve-expr MainExpr [] St) St)
+                     Curriers (vb.to-list (<-address St 2))
+                     AllDefs (p.append ResDefs Curriers)
+                     ExtNames (tbl.items (<-address St 3))
+                     ExtPairs (p2.ext-pairs-h ExtNames (<-address St 4) [])
+                  [AllDefs ResMain ExtPairs]))))))
+
+\\ ============================================================================
+\\ PASS 2b: Prolog & Closure Normalization on L2 (#10-#13)
+\\ ============================================================================
+
+(define p2.pn-fresh
+  St Prefix ->
+    (let N (+ (<-address St 0) 1)
+      (do (address-> St 0 N)
+          (intern (cn Prefix (str N))))))
+
+(define p2.shallow-pred?
+  cons? -> true
+  number? -> true
+  string? -> true
+  absvector? -> true
+  empty? -> true
+  atom? -> true
+  symbol? -> true
+  boolean? -> true
+  tuple? -> true
+  _ -> false)
+
+(define p2.all-simple?
+  [] -> true
+  [E | Rest] -> (and (p2.simple-test? E) (p2.all-simple? Rest)))
+
+(define p2.simple-test?
+  [prim-call = Args] -> (p2.all-simple? Args)
+  [prim-call cons? Args] -> (p2.all-simple? Args)
+  [prim-call absvector? Args] -> (p2.all-simple? Args)
+  [prim-call number? Args] -> (p2.all-simple? Args)
+  [prim-call string? Args] -> (p2.all-simple? Args)
+  [prim-call <-address Args] -> (p2.all-simple? Args)
+  [direct-call shen.pvar? Args] -> (p2.all-simple? Args)
+  [let _ Init Body] -> (and (p2.simple-test? Init) (p2.simple-test? Body))
+  E -> (p2.atomic-l2? E))
+
+(define p2.all-atomic?
+  [] -> true
+  [E | Rest] -> (and (p2.atomic-l2? E) (p2.all-atomic? Rest)))
+
+(define p2.collect-newpv-chain
+  [let W [direct-call shen.newpv [[var B2]]] [direct-call shen.gc [[var B3] Inner]]] B Seen Vars ->
+    (if (and (= B2 B) (and (= B3 B) (not (p.mem? W Seen))))
+        (p2.collect-newpv-chain Inner B [W | Seen] [W | Vars])
+        [(p.rev Vars) [let W [direct-call shen.newpv [[var B2]]] [direct-call shen.gc [[var B3] Inner]]]])
+  Expr _ _ Vars -> [(p.rev Vars) Expr])
+
+(define p2.wrap-pvars
+  [] _ _ _ Acc -> Acc
+  [W | Rest] K BRef T0Ref Acc ->
+    (let IdxE (if (= K 0) T0Ref [prim-call + [T0Ref [num K]]])
+         MkPv [prim-call address->
+                [[prim-call address->
+                   [[prim-call absvector [[num 2]]] [num 0] [sym-lit shen.pvar]]]
+                 [num 1]
+                 IdxE]]
+      [let W MkPv (p2.wrap-pvars Rest (+ K 1) BRef T0Ref Acc)]))
+
+(define p2.wrap-init-nulls
+  K Count _ _ _ Acc -> Acc where (>= K Count)
+  K Count BRef T0Ref St Acc ->
+    (let IdxE (if (= K 0) T0Ref [prim-call + [T0Ref [num K]]])
+      [let (p2.pn-fresh St "$pv_nil")
+           [prim-call address-> [BRef IdxE [sym-lit shen.-null-]]]
+           (p2.wrap-init-nulls (+ K 1) Count BRef T0Ref St Acc)]))
+
+(define p2.norm-list
+  [] _ -> []
+  [E | Rest] St -> [(p2.norm-expr E St) | (p2.norm-list Rest St)])
+
+(define p2.norm-expr
+  [if C T E] St -> [if (p2.norm-expr C St) (p2.norm-expr T St) (p2.norm-expr E St)]
+  [lam P Body] St -> [lam P (p2.norm-expr Body St)]
+  [trap B H] St -> [trap (p2.norm-expr B St) (p2.norm-expr H St)]
+  [closure-call F A] St -> [closure-call (p2.norm-expr F St) (p2.norm-expr A St)]
+  [let W0 [direct-call shen.newpv [[var B]]] [direct-call shen.gc [[var B2] Inner]]] St ->
+    (let Pair (if (and (= B B2) (not (= W0 B)))
+                  (p2.collect-newpv-chain Inner B [W0 B] [W0])
+                  [[W0] Inner])
+         Vars (hd Pair)
+         Rem (hd (tl Pair))
+         Count (p.len Vars)
+      (if (>= Count 2)
+          (let T0 (p2.pn-fresh St "$pv_t0")
+               ResV (p2.pn-fresh St "$pv_res")
+               NormInner (p2.norm-expr Rem St)
+               BRef [var B]
+               T0Ref [var T0]
+               A0 [let ResV NormInner
+                    [if [prim-call = [[var ResV] [bool false]]]
+                        [let (p2.pn-fresh St "$pv_gc")
+                             [prim-call address->
+                               [BRef [num 1]
+                                 [prim-call - [[prim-call <-address [BRef [num 1]]] [num Count]]]]]
+                             [var ResV]]
+                        [var ResV]]]
+               A1 (p2.wrap-pvars Vars 0 BRef T0Ref A0)
+               A2 [let (p2.pn-fresh St "$pv_adv")
+                       [prim-call address-> [BRef [num 1] [prim-call + [T0Ref [num Count]]]]]
+                       A1]
+               A3 (p2.wrap-init-nulls 0 Count BRef T0Ref St A2)
+            [let T0 [prim-call <-address [BRef [num 1]]] A3])
+          [let W0 [direct-call shen.newpv [[var B]]]
+               [direct-call shen.gc [[var B2] (p2.norm-expr Inner St)]]]))
+  [let X Init Body] St ->
+    (let NInit (p2.norm-expr Init St)
+         NBody (p2.norm-expr Body St)
+      (if (and (= (hd NInit) lam)
+               (and (= (hd NBody) if)
+                    (not (p2.occurs-var? (hd (tl NBody)) X))))
+          (let Test (hd (tl NBody))
+               Conseq (hd (tl (tl NBody)))
+               Alt (hd (tl (tl (tl NBody))))
+               InC (p2.occurs-var? Conseq X)
+               InA (p2.occurs-var? Alt X)
+            (cond
+              ((and InC (not InA))
+                [if Test [let X NInit Conseq] Alt])
+              ((and (not InC) InA)
+                [if Test Conseq [let X NInit Alt]])
+              ((and (= (hd Alt) if)
+                    (and (= (hd (tl (tl (tl Alt)))) [bool false])
+                         (and (p2.simple-test? Test)
+                              (and (p2.simple-test? (hd (tl Alt)))
+                                   (not (p2.occurs-var? (hd (tl Alt)) X))))))
+                [if [if Test [bool true] (hd (tl Alt))]
+                    [let X NInit [if Test Conseq (hd (tl (tl Alt)))]]
+                    [bool false]])
+              (true [let X NInit NBody])))
+          [let X NInit NBody]))
+  [prim-call = Args] St ->
+    (let NArgs (p2.norm-list Args St)
+      (if (= (p.len NArgs) 2)
+          (let A0 (hd NArgs)
+               A1 (hd (tl NArgs))
+            (if (and (= (hd A0) direct-call)
+                     (and (= (hd (tl A0)) shen.deref)
+                          (and (= (hd A1) direct-call)
+                               (and (= (hd (tl A1)) shen.deref)
+                                    (let D0 (hd (tl (tl A0)))
+                                         D1 (hd (tl (tl A1)))
+                                      (and (= (p.len D0) 2)
+                                           (and (= (p.len D1) 2)
+                                                (and (= (hd (hd (tl D0))) var)
+                                                     (and (= (hd (tl D0)) (hd (tl D1)))
+                                                          (p2.atomic-l2? (hd D1)))))))))))
+                (let D0 (hd (tl (tl A0)))
+                     D1 (hd (tl (tl A1)))
+                  (do (address-> St 1 true)
+                      [direct-call shen-wasm.deref= [(hd D0) (hd D1) (hd (tl D0))]]))
+                [prim-call = NArgs]))
+          [prim-call = NArgs]))
+  [prim-call Name Args] St ->
+    (let NArgs (p2.norm-list Args St)
+      (if (and (p2.shallow-pred? Name)
+               (and (= (p.len NArgs) 1)
+                    (let A0 (hd NArgs)
+                      (and (= (hd A0) direct-call)
+                           (and (= (hd (tl A0)) shen.deref)
+                                (= (p.len (hd (tl (tl A0)))) 2))))))
+          [prim-call Name [[direct-call shen.lazyderef (hd (tl (tl (hd NArgs))))]]]
+          [prim-call Name NArgs]))
+  [direct-call shen.bind! [A0 A1 A2 A3]] St ->
+    (let NA0 (p2.norm-expr A0 St)
+         NA1 (p2.norm-expr A1 St)
+         NA2 (p2.norm-expr A2 St)
+         NA3 (p2.norm-expr A3 St)
+      (if (= (hd NA3) lam)
+          (let P (hd (tl NA3))
+               CBody (hd (tl (tl NA3)))
+               VVar (p2.pn-fresh St "$b_var")
+               VVal (p2.pn-fresh St "$b_val")
+               VB (p2.pn-fresh St "$b_vec")
+               VRes (p2.pn-fresh St "$b_res")
+               ContE (if (p2.occurs-var? CBody P) [let P [nil] CBody] CBody)
+            [let VVar NA0
+              [let VVal NA1
+                [let VB NA2
+                  [let (p2.pn-fresh St "$b_set")
+                       [prim-call address-> [[var VB] [prim-call <-address [[var VVar] [num 1]]] [var VVal]]]
+                       [let VRes ContE
+                         [if [prim-call = [[var VRes] [bool false]]]
+                             [let (p2.pn-fresh St "$b_unw")
+                                  [prim-call address->
+                                    [[var VB] [prim-call <-address [[var VVar] [num 1]]] [sym-lit shen.-null-]]]
+                                  [var VRes]]
+                             [var VRes]]]]]]])
+          [direct-call shen.bind! [NA0 NA1 NA2 NA3]]))
+  [direct-call shen.cut [A0 A1 A2 A3]] St ->
+    (let NA0 (p2.norm-expr A0 St)
+         NA1 (p2.norm-expr A1 St)
+         NA2 (p2.norm-expr A2 St)
+         NA3 (p2.norm-expr A3 St)
+      (if (and (p2.atomic-l2? NA0)
+               (and (p2.atomic-l2? NA1)
+                    (and (p2.atomic-l2? NA2)
+                         (and (= (hd NA3) lam)
+                              (let B (hd (tl (tl NA3)))
+                                (and (= (hd B) direct-call)
+                                     (and (= (hd (tl B)) when)
+                                          (let WArgs (hd (tl (tl B)))
+                                            (and (= (p.len WArgs) 5)
+                                                 (and (= (hd WArgs) [bool false])
+                                                      (p2.all-atomic? WArgs)))))))))))
+          [if [prim-call <-address [NA1 [num 1]]]
+              [direct-call shen.lock [NA2 NA1]]
+              [bool false]]
+          [direct-call shen.cut [NA0 NA1 NA2 NA3]]))
+  [direct-call Name Args] St ->
+    (let NArgs (p2.norm-list Args St)
+      (if (and (p2.shallow-pred? Name)
+               (and (= (p.len NArgs) 1)
+                    (let A0 (hd NArgs)
+                      (and (= (hd A0) direct-call)
+                           (and (= (hd (tl A0)) shen.deref)
+                                (= (p.len (hd (tl (tl A0)))) 2))))))
+          [direct-call Name [[direct-call shen.lazyderef (hd (tl (tl (hd NArgs))))]]]
+          [direct-call Name NArgs]))
+  E _ -> E)
+
+(define p2.has-defun?
+  [] _ -> false
+  [[defun Name _ _] | _] Target -> true where (= Name Target)
+  [_ | Rest] Target -> (p2.has-defun? Rest Target))
+
+(define p2.has-ext?
+  [] _ -> false
+  [[Name | _] | _] Target -> true where (= Name Target)
+  [_ | Rest] Target -> (p2.has-ext? Rest Target))
+
+(define p2.norm-defuns
+  [] _ Acc -> (p.rev Acc)
+  [[defun Name Params Body] | Rest] St Acc ->
+    (p2.norm-defuns Rest St [[defun Name Params (p2.norm-expr Body St)] | Acc]))
+
+(define p2.make-deref-eq-defun
+  St ->
+    (let PX (p2.pn-fresh St "$deq_X")
+         PY (p2.pn-fresh St "$deq_Y")
+         PB (p2.pn-fresh St "$deq_B")
+         VDX (p2.pn-fresh St "$deq_DX")
+         VDY (p2.pn-fresh St "$deq_DY")
+      [defun shen-wasm.deref= [PX PY PB]
+        [let VDX [direct-call shen.lazyderef [[var PX] [var PB]]]
+          [let VDY [direct-call shen.lazyderef [[var PY] [var PB]]]
+            [if [prim-call = [[var VDX] [var VDY]]]
+                [bool true]
+                [if [prim-call cons? [[var VDX]]]
+                    [if [prim-call cons? [[var VDY]]]
+                        [if [direct-call shen-wasm.deref=
+                              [[prim-call hd [[var VDX]]] [prim-call hd [[var VDY]]] [var PB]]]
+                            [direct-call shen-wasm.deref=
+                              [[prim-call tl [[var VDX]]] [prim-call tl [[var VDY]]] [var PB]]]
+                            [bool false]]
+                        [bool false]]
+                    [bool false]]]]]]))
+
+(define p2.norm-prolog
+  L2Prog ->
+    (let Defs (hd L2Prog)
+         MainExpr (hd (tl L2Prog))
+         ExtPairs (hd (tl (tl L2Prog)))
+         St (absvector 2)
+      (do (address-> St 0 0)
+          (address-> St 1 false)
+          (let NDefs (p2.norm-defuns Defs St [])
+               NMain (p2.norm-expr MainExpr St)
+               NeedDeq? (<-address St 1)
+               OutDefs (if (and NeedDeq? (not (p2.has-defun? NDefs shen-wasm.deref=)))
+                           (p.append NDefs [(p2.make-deref-eq-defun St)])
+                           NDefs)
+               OutExt (if (and NeedDeq?
+                               (and (not (p2.has-defun? OutDefs shen.lazyderef))
+                                    (not (p2.has-ext? ExtPairs shen.lazyderef))))
+                          (p.append ExtPairs [[shen.lazyderef | 2]])
+                          ExtPairs)
+            [OutDefs NMain OutExt]))))
+
+\\ ============================================================================
+\\ PASS 2c: Bounded L2 Small-Function Inliner + inline-frozen
+\\ ============================================================================
+
+(define p2.in-fresh
+  St Prefix ->
+    (let N (+ (<-address St 0) 1)
+      (do (address-> St 0 N)
+          (intern (cn Prefix (str N))))))
+
+(define p2.count-nodes-list
+  [] N HasC -> [N HasC]
+  [E | Rest] N HasC ->
+    (let R (p2.count-nodes E)
+      (p2.count-nodes-list Rest (+ N (hd R)) (or HasC (hd (tl R))))))
+
+(define p2.count-nodes
+  [if C T E] ->
+    (let R1 (p2.count-nodes C)
+         R2 (p2.count-nodes T)
+         R3 (p2.count-nodes E)
+      [(+ 1 (+ (hd R1) (+ (hd R2) (hd R3))))
+       (or (hd (tl R1)) (or (hd (tl R2)) (hd (tl R3))))])
+  [let _ Init Body] ->
+    (let R1 (p2.count-nodes Init)
+         R2 (p2.count-nodes Body)
+      [(+ 1 (+ (hd R1) (hd R2))) (or (hd (tl R1)) (hd (tl R2)))])
+  [lam _ Body] ->
+    (let R1 (p2.count-nodes Body)
+      [(+ 1 (hd R1)) (hd (tl R1))])
+  [trap B H] ->
+    (let R1 (p2.count-nodes B)
+         R2 (p2.count-nodes H)
+      [(+ 1 (+ (hd R1) (hd R2))) (or (hd (tl R1)) (hd (tl R2)))])
+  [prim-call _ Args] -> (p2.count-nodes-list Args 1 false)
+  [direct-call _ Args] -> (let R (p2.count-nodes-list Args 1 true) [(hd R) true])
+  [closure-call F A] ->
+    (let R1 (p2.count-nodes F)
+         R2 (p2.count-nodes A)
+      [(+ 1 (+ (hd R1) (hd R2))) true])
+  _ -> [1 false])
+
+(define p2.calls-fn-list?
+  [] _ -> false
+  [E | Rest] Target -> (or (p2.calls-fn? E Target) (p2.calls-fn-list? Rest Target)))
+
+(define p2.calls-fn?
+  [if C T E] Tgt -> (or (p2.calls-fn? C Tgt) (or (p2.calls-fn? T Tgt) (p2.calls-fn? E Tgt)))
+  [let _ I B] Tgt -> (or (p2.calls-fn? I Tgt) (p2.calls-fn? B Tgt))
+  [lam _ B] Tgt -> (p2.calls-fn? B Tgt)
+  [trap B H] Tgt -> (or (p2.calls-fn? B Tgt) (p2.calls-fn? H Tgt))
+  [prim-call _ Args] Tgt -> (p2.calls-fn-list? Args Tgt)
+  [direct-call Name Args] Tgt -> (or (= Name Tgt) (p2.calls-fn-list? Args Tgt))
+  [closure-call F A] Tgt -> (or (p2.calls-fn? F Tgt) (p2.calls-fn? A Tgt))
+  _ _ -> false)
+
+(define p2.count-cs-list
+  [] _ -> true
+  [E | Rest] D -> (do (p2.count-cs E D) (p2.count-cs-list Rest D)))
+
+(define p2.count-cs
+  [if C T E] D -> (do (p2.count-cs C D) (p2.count-cs T D) (p2.count-cs E D))
+  [let _ I B] D -> (do (p2.count-cs I D) (p2.count-cs B D))
+  [lam _ B] D -> (p2.count-cs B D)
+  [trap B H] D -> (do (p2.count-cs B D) (p2.count-cs H D))
+  [prim-call _ Args] D -> (p2.count-cs-list Args D)
+  [direct-call Name Args] D ->
+    (do (shen.dict-> D Name (+ (d.get D Name 0) 1))
+        (p2.count-cs-list Args D))
+  [closure-call F A] D -> (do (p2.count-cs F D) (p2.count-cs A D))
+  _ _ -> true)
+
+(define p2.count-cs-defuns
+  [] _ -> true
+  [[defun _ _ Body] | Rest] D -> (do (p2.count-cs Body D) (p2.count-cs-defuns Rest D)))
+
+(define p2.collect-inlinable
+  [] _ _ -> true
+  [[defun Name Params Body] | Rest] CallsD D ->
+    (do (if (and (<= (p.len Params) 6) (not (p2.calls-fn? Body Name)))
+            (let R (p2.count-nodes Body)
+                 Nodes (hd R)
+                 HasC (hd (tl R))
+                 Sites (d.get CallsD Name 0)
+              (if (or (<= Nodes 10)
+                      (and (<= Sites 8)
+                           (or (and (not HasC) (<= Nodes 40)) (<= Nodes 18))))
+                  (shen.dict-> D Name [Params Body])
+                  true))
+            true)
+        (p2.collect-inlinable Rest CallsD D)))
+
+(define p2.ren-lookup
+  [] X -> X
+  [[K | V] | _] K -> V
+  [_ | Rest] X -> (p2.ren-lookup Rest X))
+
+(define p2.alpha-list
+  [] _ _ -> []
+  [E | Rest] Ren St -> [(p2.alpha-clone E Ren St) | (p2.alpha-list Rest Ren St)])
+
+(define p2.alpha-clone
+  [var X] Ren _ -> [var (p2.ren-lookup Ren X)]
+  [if C T E] Ren St -> [if (p2.alpha-clone C Ren St) (p2.alpha-clone T Ren St) (p2.alpha-clone E Ren St)]
+  [let X Init Body] Ren St ->
+    (let NI (p2.alpha-clone Init Ren St)
+         NX (p2.in-fresh St "$in_")
+      [let NX NI (p2.alpha-clone Body [[X | NX] | Ren] St)])
+  [lam P Body] Ren St ->
+    (let NP (p2.in-fresh St "$in_")
+      [lam NP (p2.alpha-clone Body [[P | NP] | Ren] St)])
+  [trap B H] Ren St -> [trap (p2.alpha-clone B Ren St) (p2.alpha-clone H Ren St)]
+  [prim-call Name Args] Ren St -> [prim-call Name (p2.alpha-list Args Ren St)]
+  [direct-call Name Args] Ren St -> [direct-call Name (p2.alpha-list Args Ren St)]
+  [closure-call F A] Ren St -> [closure-call (p2.alpha-clone F Ren St) (p2.alpha-clone A Ren St)]
+  E _ _ -> E)
+
+(define p2.count-uses-list
+  [] _ Acc -> Acc
+  [E | Rest] Name Acc -> (p2.count-uses-list Rest Name (+ Acc (p2.count-uses E Name))))
+
+(define p2.count-uses
+  [var X] Name -> (if (= X Name) 1 0)
+  [if C T E] Name -> (+ (p2.count-uses C Name) (+ (p2.count-uses T Name) (p2.count-uses E Name)))
+  [let X Init Body] Name -> (+ (p2.count-uses Init Name) (if (= X Name) 0 (p2.count-uses Body Name)))
+  [lam P Body] Name -> (if (= P Name) 0 (p2.count-uses Body Name))
+  [trap B H] Name -> (+ (p2.count-uses B Name) (p2.count-uses H Name))
+  [prim-call _ Args] Name -> (p2.count-uses-list Args Name 0)
+  [direct-call _ Args] Name -> (p2.count-uses-list Args Name 0)
+  [closure-call F A] Name -> (+ (p2.count-uses F Name) (p2.count-uses A Name))
+  _ _ -> 0)
+
+(define p2.subst-list
+  [] _ _ _ _ _ -> []
+  [E | Rest] Name Rep FvRep Clone? St ->
+    [(p2.subst-var E Name Rep FvRep Clone? St) | (p2.subst-list Rest Name Rep FvRep Clone? St)])
+
+(define p2.subst-var
+  [var X] Name Rep _ Clone? St ->
+    (if (= X Name)
+        (if Clone? (p2.alpha-clone Rep [] St) Rep)
+        [var X])
+  [if C T E] Name Rep FvRep Clone? St ->
+    [if (p2.subst-var C Name Rep FvRep Clone? St)
+        (p2.subst-var T Name Rep FvRep Clone? St)
+        (p2.subst-var E Name Rep FvRep Clone? St)]
+  [let X Init Body] Name Rep FvRep Clone? St ->
+    (let NI (p2.subst-var Init Name Rep FvRep Clone? St)
+      (if (= X Name)
+          [let X NI Body]
+          (if (p.mem? X FvRep)
+              (let NX (p2.in-fresh St "$sb_")
+                   RB (p2.alpha-clone Body [[X | NX]] St)
+                [let NX NI (p2.subst-var RB Name Rep FvRep Clone? St)])
+              [let X NI (p2.subst-var Body Name Rep FvRep Clone? St)])))
+  [lam P Body] Name Rep FvRep Clone? St ->
+    (if (= P Name)
+        [lam P Body]
+        (if (p.mem? P FvRep)
+            (let NP (p2.in-fresh St "$sb_")
+                 RB (p2.alpha-clone Body [[P | NP]] St)
+              [lam NP (p2.subst-var RB Name Rep FvRep Clone? St)])
+            [lam P (p2.subst-var Body Name Rep FvRep Clone? St)]))
+  [trap B H] Name Rep FvRep Clone? St ->
+    [trap (p2.subst-var B Name Rep FvRep Clone? St) (p2.subst-var H Name Rep FvRep Clone? St)]
+  [prim-call thaw [A0]] Name Rep FvRep Clone? St ->
+    (let NA0 (p2.subst-var A0 Name Rep FvRep Clone? St)
+      (if (= (hd NA0) lam)
+          (let P (hd (tl NA0))
+               B (hd (tl (tl NA0)))
+            (if (p2.occurs-var? B P) [let P [nil] B] B))
+          [prim-call thaw [NA0]]))
+  [prim-call Op Args] Name Rep FvRep Clone? St ->
+    [prim-call Op (p2.subst-list Args Name Rep FvRep Clone? St)]
+  [direct-call Fn Args] Name Rep FvRep Clone? St ->
+    [direct-call Fn (p2.subst-list Args Name Rep FvRep Clone? St)]
+  [closure-call F A] Name Rep FvRep Clone? St ->
+    (let NF (p2.subst-var F Name Rep FvRep Clone? St)
+         NA (p2.subst-var A Name Rep FvRep Clone? St)
+      (if (= (hd NF) lam)
+          [let (hd (tl NF)) NA (hd (tl (tl NF)))]
+          [closure-call NF NA]))
+  E _ _ _ _ _ -> E)
+
+(define p2.make-fresh-params
+  [] _ RenAcc PAcc -> [RenAcc (p.rev PAcc)]
+  [P | Rest] St RenAcc PAcc ->
+    (let NP (p2.in-fresh St "$ip_")
+      (p2.make-fresh-params Rest St [[P | NP] | RenAcc] [NP | PAcc])))
+
+(define p2.bind-inlined-params
+  [] [] Body _ -> Body
+  [P | PRest] [A | ARest] Body St ->
+    (let Inner (p2.bind-inlined-params PRest ARest Body St)
+      (if (and (= (hd A) lam) (= (p2.count-uses Inner P) 1))
+          (let FvA (p3.free-vars A [])
+            (p2.subst-var Inner P A FvA false St))
+          [let P A Inner])))
+
+(define p2.in-rewrite-list
+  [] _ _ _ _ -> []
+  [E | Rest] Depth Active InlD St ->
+    [(p2.in-rewrite E Depth Active InlD St) | (p2.in-rewrite-list Rest Depth Active InlD St)])
+
+(define p2.in-rewrite
+  [if C T E] Depth Active InlD St ->
+    [if (p2.in-rewrite C Depth Active InlD St)
+        (p2.in-rewrite T Depth Active InlD St)
+        (p2.in-rewrite E Depth Active InlD St)]
+  [let X Init Body] Depth Active InlD St ->
+    (let NI (p2.in-rewrite Init Depth Active InlD St)
+         NB (p2.in-rewrite Body Depth Active InlD St)
+      (if (= (hd NI) lam)
+          (let Uses (p2.count-uses NB X)
+            (if (or (= Uses 1)
+                    (and (> Uses 1) (and (<= Uses 3) (<= (hd (p2.count-nodes NI)) 25))))
+                (let FvI (p3.free-vars NI [])
+                     SubB (p2.subst-var NB X NI FvI (> Uses 1) St)
+                  (p2.in-rewrite SubB Depth Active InlD St))
+                [let X NI NB]))
+          [let X NI NB]))
+  [lam P Body] Depth Active InlD St ->
+    [lam P (p2.in-rewrite Body Depth Active InlD St)]
+  [trap B H] Depth Active InlD St ->
+    [trap (p2.in-rewrite B Depth Active InlD St) (p2.in-rewrite H Depth Active InlD St)]
+  [prim-call thaw [A0]] Depth Active InlD St ->
+    (let NA0 (p2.in-rewrite A0 Depth Active InlD St)
+      (if (= (hd NA0) lam)
+          (let P (hd (tl NA0))
+               B (hd (tl (tl NA0)))
+            (if (p2.occurs-var? B P) [let P [nil] B] B))
+          [prim-call thaw [NA0]]))
+  [prim-call = [A0 A1]] Depth Active InlD St ->
+    (let NA0 (p2.in-rewrite A0 Depth Active InlD St)
+         NA1 (p2.in-rewrite A1 Depth Active InlD St)
+      (cond
+        ((and (= (hd NA0) direct-call)
+              (and (= (hd (tl NA0)) shen.deref) (p2.known-atom-lit? NA1)))
+          [prim-call = [[direct-call shen.lazyderef (hd (tl (tl NA0)))] NA1]])
+        ((and (= (hd NA1) direct-call)
+              (and (= (hd (tl NA1)) shen.deref) (p2.known-atom-lit? NA0)))
+          [prim-call = [NA0 [direct-call shen.lazyderef (hd (tl (tl NA1)))]]])
+        (true [prim-call = [NA0 NA1]])))
+  [prim-call Op Args] Depth Active InlD St ->
+    [prim-call Op (p2.in-rewrite-list Args Depth Active InlD St)]
+  [closure-call F A] Depth Active InlD St ->
+    (let NF (p2.in-rewrite F Depth Active InlD St)
+         NA (p2.in-rewrite A Depth Active InlD St)
+      (if (= (hd NF) lam)
+          [let (hd (tl NF)) NA (hd (tl (tl NF)))]
+          [closure-call NF NA]))
+  [direct-call Name Args] Depth Active InlD St ->
+    (let NArgs (p2.in-rewrite-list Args Depth Active InlD St)
+         Tgt (d.get InlD Name *none*)
+      (if (and (not (= Tgt *none*))
+               (and (< Depth 2)
+                    (and (not (p.mem? Name Active))
+                         (= (p.len NArgs) (p.len (hd Tgt))))))
+          (let Params (hd Tgt)
+               TBody (hd (tl Tgt))
+               FP (p2.make-fresh-params Params St [] [])
+               Ren (hd FP)
+               FreshPs (hd (tl FP))
+               Cloned (p2.alpha-clone TBody Ren St)
+               Rewritten (p2.in-rewrite Cloned (+ Depth 1) [Name | Active] InlD St)
+            (p2.bind-inlined-params FreshPs NArgs Rewritten St))
+          [direct-call Name NArgs]))
+  E _ _ _ _ -> E)
+
+(define p2.in-defuns
+  [] _ _ Acc -> (p.rev Acc)
+  [[defun Name Params Body] | Rest] InlD St Acc ->
+    (p2.in-defuns Rest InlD St
+      [[defun Name Params (p2.in-rewrite Body 0 [Name] InlD St)] | Acc]))
+
+(define p2.inline-prog
+  L2Prog ->
+    (let Defs (hd L2Prog)
+         MainExpr (hd (tl L2Prog))
+         ExtPairs (hd (tl (tl L2Prog)))
+         CallsD (shen.dict 1024)
+         InlD (shen.dict 256)
+         St (absvector 1)
+      (do (address-> St 0 0)
+          (p2.count-cs-defuns Defs CallsD)
+          (p2.count-cs MainExpr CallsD)
+          (p2.collect-inlinable Defs CallsD InlD)
+          [(p2.in-defuns Defs InlD St [])
+           (p2.in-rewrite MainExpr 0 [] InlD St)
+           ExtPairs])))
 
 \\ ============================================================================
 \\ PASS 3: Closure Conversion & Lambda Lifting (L2 -> L3)
 \\ ============================================================================
 
+(define p3.bound-inc
+  D X -> (shen.dict-> D X (+ (d.get D X 0) 1)))
+
+(define p3.bound-dec
+  D X -> (let N (- (d.get D X 1) 1)
+           (if (<= N 0) (shen.dict-> D X 0) (shen.dict-> D X N))))
+
+(define p3.bound-init
+  [] _ -> true
+  [X | Xs] D -> (do (p3.bound-inc D X) (p3.bound-init Xs D)))
+
 (define p3.fv-add
-  X Bound FVState ->
-    (if (p.mem? X Bound)
+  X BoundD FVState ->
+    (if (> (d.get BoundD X 0) 0)
         true
         (let Seen (<-address FVState 0)
           (if (d.has? Seen X)
@@ -549,29 +1293,35 @@
 
 (define p3.fv-list
   [] _ _ -> true
-  [E | Rest] Bound FVS -> (do (p3.fv-expr E Bound FVS) (p3.fv-list Rest Bound FVS)))
+  [E | Rest] BoundD FVS -> (do (p3.fv-expr E BoundD FVS) (p3.fv-list Rest BoundD FVS)))
 
 (define p3.fv-expr
-  [var X] Bound FVS -> (p3.fv-add X Bound FVS)
-  [if C T E] Bound FVS -> (do (p3.fv-expr C Bound FVS)
-                              (p3.fv-expr T Bound FVS)
-                              (p3.fv-expr E Bound FVS))
-  [let X Init Body] Bound FVS -> (do (p3.fv-expr Init Bound FVS)
-                                     (p3.fv-expr Body [X | Bound] FVS))
-  [lam X Body] Bound FVS -> (p3.fv-expr Body [X | Bound] FVS)
-  [trap Body Handler] Bound FVS -> (do (p3.fv-expr Body Bound FVS)
-                                       (p3.fv-expr Handler Bound FVS))
-  [prim-call _ Args] Bound FVS -> (p3.fv-list Args Bound FVS)
-  [direct-call _ Args] Bound FVS -> (p3.fv-list Args Bound FVS)
-  [closure-call F A] Bound FVS -> (do (p3.fv-expr F Bound FVS) (p3.fv-expr A Bound FVS))
+  [var X] BoundD FVS -> (p3.fv-add X BoundD FVS)
+  [if C T E] BoundD FVS -> (do (p3.fv-expr C BoundD FVS)
+                               (p3.fv-expr T BoundD FVS)
+                               (p3.fv-expr E BoundD FVS))
+  [let X Init Body] BoundD FVS -> (do (p3.fv-expr Init BoundD FVS)
+                                      (p3.bound-inc BoundD X)
+                                      (p3.fv-expr Body BoundD FVS)
+                                      (p3.bound-dec BoundD X))
+  [lam X Body] BoundD FVS -> (do (p3.bound-inc BoundD X)
+                                 (p3.fv-expr Body BoundD FVS)
+                                 (p3.bound-dec BoundD X))
+  [trap Body Handler] BoundD FVS -> (do (p3.fv-expr Body BoundD FVS)
+                                        (p3.fv-expr Handler BoundD FVS))
+  [prim-call _ Args] BoundD FVS -> (p3.fv-list Args BoundD FVS)
+  [direct-call _ Args] BoundD FVS -> (p3.fv-list Args BoundD FVS)
+  [closure-call F A] BoundD FVS -> (do (p3.fv-expr F BoundD FVS) (p3.fv-expr A BoundD FVS))
   _ _ _ -> true)
 
 (define p3.free-vars
   Expr Bound ->
     (let FVS (absvector 2)
+         BoundD (shen.dict 32)
       (do (address-> FVS 0 (shen.dict 32))
           (address-> FVS 1 (vb.new 8))
-          (p3.fv-expr Expr Bound FVS)
+          (p3.bound-init Bound BoundD)
+          (p3.fv-expr Expr BoundD FVS)
           (vb.to-list (<-address FVS 1)))))
 
 (define p3.fresh-lam
@@ -828,6 +1578,9 @@
   [prim-call Name _] -> (p.pure-prim? Name)
   _ -> false)
 
+(define p6.is-i31?
+  N -> (and (integer? N) (and (>= N -1073741824) (<= N 1073741823))))
+
 (define p6.fold-prim
   + [[num X] [num Y]] -> [atom [num (+ X Y)]]
   - [[num X] [num Y]] -> [atom [num (- X Y)]]
@@ -844,6 +1597,8 @@
   = [[sym-lit S] B] -> [eq-fast sym [sym-lit S] B]
   = [A [bool B]] -> [eq-fast bool A [bool B]]
   = [[bool B] A] -> [eq-fast bool [bool B] A]
+  = [A [num N]] -> [eq-fast i31 A [num N]] where (and (p6.is-i31? N) (not (= N 0)))
+  = [[num N] B] -> [eq-fast i31 [num N] B] where (and (p6.is-i31? N) (not (= N 0)))
   Name Args -> [prim-call Name Args])
 
 (define p6.opt-c
@@ -930,4 +1685,4 @@
 \\ ============================================================================
 
 (define passes.run-all
-  Forms -> (p6.run (p5.run (p4.run (p3.run (p2.run (p1.run Forms)))))))
+  Forms -> (p6.run (p5.run (p4.run (p3.run (p2.inline-prog (p2.norm-prolog (p2.run (p1.run Forms)))))))))

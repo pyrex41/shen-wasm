@@ -124,6 +124,10 @@ export async function bootShen43WasmGC(): Promise<ShenReplSession> {
   instance.clearStdout();
   instance.callExport('shen-wasm.boot-globals');
   instance.callExport('shen.initialise');
+  instance.callExport(
+    'shen-wasm.eval-input',
+    instance.jsToWasm('(shen.execute-store-arity shen-wasm.str-scan 3)')
+  );
   instance.clearStdout();
   instance.callExport('shen.credits');
   const credits = instance.getStdout().join('').trim();

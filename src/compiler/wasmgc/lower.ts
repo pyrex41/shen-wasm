@@ -324,6 +324,8 @@ export function makePass7LowerToWasmGC(
         { module: 'host', name: 'str_try_to_n', sigKey: 'eq->eq', params: [EQ], results: [EQ], watParams: ['eqref'], watResults: ['eqref'] },
         { module: 'host', name: 'str_try_byte_at', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
         { module: 'host', name: 'eval_call_dyn', sigKey: 'i32,eq->eq', params: [I32, EQ], results: [EQ], watParams: ['i32', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'val_hash', sigKey: 'eq,eq->eq', params: [EQ, EQ], results: [EQ], watParams: ['eqref', 'eqref'], watResults: ['eqref'] },
+        { module: 'host', name: 'str_scan', sigKey: 'i32,eq,eq->eq', params: [I32, EQ, EQ], results: [EQ], watParams: ['i32', 'eqref', 'eqref'], watResults: ['eqref'] },
       ];
 
       const IMP = {
@@ -332,7 +334,7 @@ export function makePass7LowerToWasmGC(
         GLOBAL_GET: 10, SIMPLE_ERROR: 11, TRAP_CALL: 12, EVAL_KL: 13,
         GET_TIME: 14, IO_OP: 15, EVAL_APPLY: 16,
         GLOBAL_TRY_GET: 17, STR_TRY_POS: 18, STR_TRY_TLSTR: 19, STR_TRY_TO_N: 20, STR_TRY_BYTE_AT: 21,
-        EVAL_CALL_DYN: 22,
+        EVAL_CALL_DYN: 22, VAL_HASH: 23, STR_SCAN: 24,
       };
 
       const extFnIdx = new Map<string, number>();
@@ -413,20 +415,24 @@ export function makePass7LowerToWasmGC(
         JS_DRIVE_EXIT: importCount + 43,
         JS_DRIVE_ABORT: importCount + 44,
         JS_SET_DYN_FN: importCount + 45,
+        JS_GET_SYM_VALS: importCount + 46,
       };
 
-      const RT_COUNT = 46;
+      const RT_COUNT = 47;
       const userFnBase = importCount + RT_COUNT;
       const userFnIdx = new Map<string, number>();
       prog.functions.forEach((f, i) => {
         userFnIdx.set(f.name, userFnBase + i);
       });
 
-      // Unwind analysis helpers (only non-tail calls can grow the Wasm call stack)
+      // Unwind analysis helpers (only non-tail calls can grow the Wasm call stack).
+      // Once Tarjan SCC finishes, canReturnUnwind narrows DirectCall checks strictly
+      // to callees that can actually return $g_unwind (backwards closure of needsFuelFns U hasDynamicCall).
+      let canReturnUnwind: Set<string> | null = null;
       const cExprCanUnwind = (c: L6_CExpr): boolean => {
         switch (c.tag) {
           case 'DirectCall':
-            return !c.tail && userFnIdx.has(c.fn);
+            return !c.tail && userFnIdx.has(c.fn) && (canReturnUnwind === null || canReturnUnwind.has(c.fn));
           case 'ClosureCall':
             return !c.tail;
           case 'PrimCall':
@@ -661,6 +667,26 @@ export function makePass7LowerToWasmGC(
             needsFuelFns.add(fn.name);
           }
         }
+
+        // Backwards closure of (needsFuelFns U hasDynamicCall) along directEdges:
+        // any user function NOT in this set can never originate or propagate $g_unwind
+        // (redefined cells run through host.eval_call_dyn which drives unwinds to completion).
+        const unwindSet = new Set<string>(needsFuelFns);
+        for (const n of hasDynamicCall) unwindSet.add(n);
+        const uQueue = Array.from(unwindSet);
+        while (uQueue.length > 0) {
+          const cur = uQueue.pop()!;
+          const preds = revEdges.get(cur);
+          if (preds) {
+            for (const p of preds) {
+              if (!unwindSet.has(p)) {
+                unwindSet.add(p);
+                uQueue.push(p);
+              }
+            }
+          }
+        }
+        canReturnUnwind = unwindSet;
       }
 
       // Reserve indices for O2 unboxed i32 worker functions right after user functions!
@@ -708,6 +734,7 @@ export function makePass7LowerToWasmGC(
           SYM_GLOBAL_BASE,
           dynGlobalBase,
           dynCount: redefinableFnNames.length,
+          G_SYM_VALS,
         },
         IMP,
         symbols.length,
@@ -1206,6 +1233,43 @@ export function makePass7LowerToWasmGC(
             emit([OP.I32_OR], 'i32.or ;; fused number?');
             return;
           }
+          if (prim === 'not') {
+            emitAtom(args[0]);
+            emit([OP.CALL, ...uleb128(RT.IS_TRUE)], 'call $rt_is_true');
+            emit([OP.I32_EQZ], 'i32.eqz ;; fused not');
+            return;
+          }
+          if (prim === 'integer?') {
+            const tLoc = allocLocal(`$intchk_${locals.length}`);
+            const fLoc = allocLocal(`$intchkf_${locals.length}`, [VAL.F64], 'f64');
+            emitAtom(args[0]);
+            emit([OP.LOCAL_TEE, ...uleb128(tLoc)], 'local.tee $intchk');
+            emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+            emit([OP.IF, VAL.I32], 'if (result i32)');
+            emit([OP.I32_CONST, 1], '  i32.const 1');
+            emit([OP.ELSE], 'else');
+            emit([OP.LOCAL_GET, ...uleb128(tLoc)], '  local.get $intchk');
+            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.FLOAT)], '  ref.test (ref $Float)');
+            emit([OP.IF, VAL.I32], '  if (result i32)');
+            emit([OP.LOCAL_GET, ...uleb128(tLoc)], '    local.get $intchk');
+            emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.FLOAT)], '    ref.cast (ref $Float)');
+            emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FLOAT), 0], '    struct.get $Float 0');
+            emit([OP.LOCAL_TEE, ...uleb128(fLoc)], '    local.tee $intchkf');
+            emit([OP.LOCAL_GET, ...uleb128(fLoc)], '    local.get $intchkf');
+            emit([OP.F64_SUB], '    f64.sub');
+            emit([OP.F64_CONST, ...encodeF64(0)], '    f64.const 0');
+            emit([OP.F64_EQ], '    f64.eq ;; finite');
+            emit([OP.LOCAL_GET, ...uleb128(fLoc)], '    local.get $intchkf');
+            emit([OP.LOCAL_GET, ...uleb128(fLoc)], '    local.get $intchkf');
+            emit([OP.F64_TRUNC], '    f64.trunc');
+            emit([OP.F64_EQ], '    f64.eq ;; trunc == val');
+            emit([OP.I32_AND], '    i32.and');
+            emit([OP.ELSE], '  else');
+            emit([OP.I32_CONST, 0], '    i32.const 0');
+            emit([OP.END], '  end');
+            emit([OP.END], 'end ;; fused integer?');
+            return;
+          }
           emitPrim(prim, args);
           emit([OP.GLOBAL_GET, ...uleb128(G_TRUE)], 'global.get $g_true');
           emit([OP.REF_EQ], 'ref.eq');
@@ -1314,6 +1378,136 @@ export function makePass7LowerToWasmGC(
               emit([OP.REF_EQ], 'ref.eq');
               emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
               return;
+            case 'not':
+              emitAtom(args[0]);
+              emit([OP.CALL, ...uleb128(RT.IS_TRUE)], 'call $rt_is_true');
+              emit([OP.I32_EQZ], 'i32.eqz');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
+            case 'integer?': {
+              const tLoc = allocLocal(`$intv_${locals.length}`);
+              const fLoc = allocLocal(`$intvf_${locals.length}`, [VAL.F64], 'f64');
+              emitAtom(args[0]);
+              emit([OP.LOCAL_TEE, ...uleb128(tLoc)], 'local.tee $intv');
+              emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+              emit([OP.IF, VAL.I32], 'if (result i32)');
+              emit([OP.I32_CONST, 1], '  i32.const 1');
+              emit([OP.ELSE], 'else');
+              emit([OP.LOCAL_GET, ...uleb128(tLoc)], '  local.get $intv');
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.FLOAT)], '  ref.test (ref $Float)');
+              emit([OP.IF, VAL.I32], '  if (result i32)');
+              emit([OP.LOCAL_GET, ...uleb128(tLoc)], '    local.get $intv');
+              emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.FLOAT)], '    ref.cast (ref $Float)');
+              emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.FLOAT), 0], '    struct.get $Float 0');
+              emit([OP.LOCAL_TEE, ...uleb128(fLoc)], '    local.tee $intvf');
+              emit([OP.LOCAL_GET, ...uleb128(fLoc)], '    local.get $intvf');
+              emit([OP.F64_SUB], '    f64.sub');
+              emit([OP.F64_CONST, ...encodeF64(0)], '    f64.const 0');
+              emit([OP.F64_EQ], '    f64.eq');
+              emit([OP.LOCAL_GET, ...uleb128(fLoc)], '    local.get $intvf');
+              emit([OP.LOCAL_GET, ...uleb128(fLoc)], '    local.get $intvf');
+              emit([OP.F64_TRUNC], '    f64.trunc');
+              emit([OP.F64_EQ], '    f64.eq');
+              emit([OP.I32_AND], '    i32.and');
+              emit([OP.ELSE], '  else');
+              emit([OP.I32_CONST, 0], '    i32.const 0');
+              emit([OP.END], '  end');
+              emit([OP.END], 'end');
+              emit([OP.CALL, ...uleb128(RT.JS_GET_BOOL)], 'call $js_get_bool');
+              return;
+            }
+            case 'hash': {
+              // Fast in-Wasm hash for $Sym and i31 keys with i31 Limit > 1; fallback to host.val_hash
+              const kLoc = allocLocal(`$hk_${locals.length}`);
+              const lLoc = allocLocal(`$hl_${locals.length}`);
+              const limI = allocLocal(`$hlim_${locals.length}`, I32, 'i32');
+              const hI = allocLocal(`$hh_${locals.length}`, I32, 'i32');
+              emitAtom(args[0]);
+              emit([OP.LOCAL_SET, ...uleb128(kLoc)], 'local.set $hk');
+              emitAtom(args[1]);
+              emit([OP.LOCAL_TEE, ...uleb128(lLoc)], 'local.tee $hl');
+              emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], 'ref.test (ref i31)');
+              emit([OP.IF, VAL.EQREF], 'if (result eqref)');
+              emit([OP.LOCAL_GET, ...uleb128(lLoc)], '  local.get $hl');
+              emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '  ref.cast (ref i31)');
+              emit([OP.GC_PREFIX, GC.I31_GET_S], '  i31.get_s');
+              emit([OP.LOCAL_TEE, ...uleb128(limI)], '  local.tee $hlim');
+              emit([OP.I32_CONST, ...sleb128(1)], '  i32.const 1');
+              emit([OP.I32_GT_S], '  i32.gt_s');
+              emit([OP.IF, VAL.EQREF], '  if (result eqref)');
+              emit([OP.LOCAL_GET, ...uleb128(kLoc)], '    local.get $hk');
+              emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], '    ref.test (ref $Sym)');
+              emit([OP.IF, VAL.EQREF], '    if (result eqref)');
+              emit([OP.LOCAL_GET, ...uleb128(kLoc)], '      local.get $hk');
+              emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.SYM)], '      ref.cast (ref $Sym)');
+              emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.SYM), 0], '      struct.get $Sym 0');
+              emit([OP.I32_CONST, ...sleb128(73244475)], '      i32.const 73244475');
+              emit([OP.I32_MUL], '      i32.mul');
+              emit([OP.I32_CONST, ...sleb128(0x7fffffff)], '      i32.const 0x7fffffff');
+              emit([OP.I32_AND], '      i32.and');
+              emit([OP.LOCAL_GET, ...uleb128(limI)], '      local.get $hlim');
+              emit([OP.I32_REM_U], '      i32.rem_u');
+              emit([OP.LOCAL_TEE, ...uleb128(hI)], '      local.tee $hh');
+              emit([OP.I32_EQZ], '      i32.eqz');
+              emit([OP.IF, VAL.I32], '      if (result i32)');
+              emit([OP.I32_CONST, 1], '        i32.const 1');
+              emit([OP.ELSE], '      else');
+              emit([OP.LOCAL_GET, ...uleb128(hI)], '        local.get $hh');
+              emit([OP.END], '      end');
+              emit([OP.GC_PREFIX, GC.REF_I31], '      ref.i31');
+              emit([OP.ELSE], '    else');
+              emit([OP.LOCAL_GET, ...uleb128(kLoc)], '      local.get $hk');
+              emit([OP.GC_PREFIX, GC.REF_TEST, HEAP.I31], '      ref.test (ref i31)');
+              emit([OP.IF, VAL.EQREF], '      if (result eqref)');
+              emit([OP.LOCAL_GET, ...uleb128(kLoc)], '        local.get $hk');
+              emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], '        ref.cast (ref i31)');
+              emit([OP.GC_PREFIX, GC.I31_GET_S], '        i31.get_s');
+              emit([OP.I32_CONST, ...sleb128(73244475)], '        i32.const 73244475');
+              emit([OP.I32_MUL], '        i32.mul');
+              emit([OP.I32_CONST, ...sleb128(0x7fffffff)], '        i32.const 0x7fffffff');
+              emit([OP.I32_AND], '        i32.and');
+              emit([OP.LOCAL_GET, ...uleb128(limI)], '        local.get $hlim');
+              emit([OP.I32_REM_U], '        i32.rem_u');
+              emit([OP.LOCAL_TEE, ...uleb128(hI)], '        local.tee $hh');
+              emit([OP.I32_EQZ], '        i32.eqz');
+              emit([OP.IF, VAL.I32], '        if (result i32)');
+              emit([OP.I32_CONST, 1], '          i32.const 1');
+              emit([OP.ELSE], '        else');
+              emit([OP.LOCAL_GET, ...uleb128(hI)], '          local.get $hh');
+              emit([OP.END], '        end');
+              emit([OP.GC_PREFIX, GC.REF_I31], '        ref.i31');
+              emit([OP.ELSE], '      else');
+              emit([OP.LOCAL_GET, ...uleb128(kLoc)], '        local.get $hk');
+              emit([OP.LOCAL_GET, ...uleb128(lLoc)], '        local.get $hl');
+              emit([OP.CALL, ...uleb128(IMP.VAL_HASH)], '        call $host.val_hash');
+              emit([OP.END], '      end');
+              emit([OP.END], '    end');
+              emit([OP.ELSE], '  else');
+              emit([OP.LOCAL_GET, ...uleb128(kLoc)], '    local.get $hk');
+              emit([OP.LOCAL_GET, ...uleb128(lLoc)], '    local.get $hl');
+              emit([OP.CALL, ...uleb128(IMP.VAL_HASH)], '    call $host.val_hash');
+              emit([OP.END], '  end');
+              emit([OP.ELSE], 'else');
+              emit([OP.LOCAL_GET, ...uleb128(kLoc)], '  local.get $hk');
+              emit([OP.LOCAL_GET, ...uleb128(lLoc)], '  local.get $hl');
+              emit([OP.CALL, ...uleb128(IMP.VAL_HASH)], '  call $host.val_hash');
+              emit([OP.END], 'end');
+              return;
+            }
+            case 'shen-wasm.str-scan': {
+              const m = args[0]?.tag === 'Num' ? Math.trunc(args[0].value) : -1;
+              if (m >= 0) {
+                emit([OP.I32_CONST, ...sleb128(m)], `i32.const ${m}`);
+              } else {
+                emitAtom(args[0]);
+                emit([OP.GC_PREFIX, GC.REF_CAST, HEAP.I31], 'ref.cast (ref i31)');
+                emit([OP.GC_PREFIX, GC.I31_GET_S], 'i31.get_s');
+              }
+              emitAtom(args[1]);
+              emitAtom(args[2]);
+              emit([OP.CALL, ...uleb128(IMP.STR_SCAN)], 'call $host.str_scan');
+              return;
+            }
             case 'cn':
               emitAtom(args[0]); emitAtom(args[1]);
               emit([OP.CALL, ...uleb128(IMP.STR_CN)], 'call $host.str_cn');
@@ -1349,48 +1543,98 @@ export function makePass7LowerToWasmGC(
               emit([OP.CALL, ...uleb128(IMP.INTERN)], 'call $host.intern');
               return;
             case 'set':
-              if (isO2 && !redefinable && args[0]?.tag === 'SymLit') {
-                const sid = options.resolveSymId ? options.resolveSymId(args[0].name) : internSym(args[0].name);
-                if (sid < 8192) {
-                  emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], 'global.get $g_sym_vals');
-                  emit([OP.I32_CONST, ...sleb128(sid)], `i32.const ${sid} ;; '${args[0].name}`);
-                  emitAtom(args[1]);
-                  emit([OP.GC_PREFIX, GC.ARRAY_SET, ...uleb128(TYPE_IDX.VEC)], 'array.set $Vec');
-                  emitAtom(args[1]);
-                  return;
+              if (isO2) {
+                const symValsCapMain = Math.max(16384, symbols.length * 2);
+                if (!isDyn && args[0]?.tag === 'SymLit') {
+                  const sid = internSym(args[0].name);
+                  if (sid < symValsCapMain) {
+                    const vLoc = allocLocal(`$setv_${locals.length}`);
+                    emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], 'global.get $g_sym_vals');
+                    emit([OP.I32_CONST, ...sleb128(sid)], `i32.const ${sid} ;; '${args[0].name}`);
+                    emitAtom(args[1]);
+                    emit([OP.LOCAL_TEE, ...uleb128(vLoc)], 'local.tee $setv');
+                    emit([OP.GC_PREFIX, GC.ARRAY_SET, ...uleb128(TYPE_IDX.VEC)], 'array.set $Vec');
+                    emit([OP.LOCAL_GET, ...uleb128(vLoc)], 'local.get $setv');
+                    return;
+                  }
                 }
+                const sLoc = allocLocal(`$sets_${locals.length}`);
+                const vLoc = allocLocal(`$setv_${locals.length}`);
+                const idLoc = allocLocal(`$setid_${locals.length}`, I32, 'i32');
+                emitAtom(args[0]);
+                emit([OP.LOCAL_SET, ...uleb128(sLoc)], 'local.set $sets');
+                emitAtom(args[1]);
+                emit([OP.LOCAL_SET, ...uleb128(vLoc)], 'local.set $setv');
+                emit([OP.LOCAL_GET, ...uleb128(sLoc)], 'local.get $sets');
+                emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], 'ref.test $Sym');
+                emit([OP.IF, VAL.EQREF], 'if (result eqref)');
+                emit([OP.LOCAL_GET, ...uleb128(sLoc)], '  local.get $sets');
+                emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.SYM)], '  ref.cast $Sym');
+                emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.SYM), 0], '  struct.get $Sym 0');
+                emit([OP.LOCAL_TEE, ...uleb128(idLoc)], '  local.tee $setid');
+                emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '  global.get $g_sym_vals');
+                emit([OP.GC_PREFIX, GC.ARRAY_LEN], '  array.len');
+                emit([OP.I32_LT_U], '  i32.lt_u');
+                emit([OP.IF, VAL.EQREF], '  if (result eqref)');
+                emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '    global.get $g_sym_vals');
+                emit([OP.LOCAL_GET, ...uleb128(idLoc)], '    local.get $setid');
+                emit([OP.LOCAL_GET, ...uleb128(vLoc)], '    local.get $setv');
+                emit([OP.GC_PREFIX, GC.ARRAY_SET, ...uleb128(TYPE_IDX.VEC)], '    array.set $Vec');
+                emit([OP.LOCAL_GET, ...uleb128(vLoc)], '    local.get $setv');
+                emit([OP.ELSE], '  else');
+                emit([OP.LOCAL_GET, ...uleb128(sLoc)], '    local.get $sets');
+                emit([OP.LOCAL_GET, ...uleb128(vLoc)], '    local.get $setv');
+                emit([OP.CALL, ...uleb128(IMP.GLOBAL_SET)], '    call $host.global_set');
+                emit([OP.END], '  end');
+                emit([OP.ELSE], 'else');
+                emit([OP.LOCAL_GET, ...uleb128(sLoc)], '  local.get $sets');
+                emit([OP.LOCAL_GET, ...uleb128(vLoc)], '  local.get $setv');
+                emit([OP.CALL, ...uleb128(IMP.GLOBAL_SET)], '  call $host.global_set');
+                emit([OP.END], 'end');
+                return;
               }
               emitAtom(args[0]); emitAtom(args[1]);
               emit([OP.CALL, ...uleb128(IMP.GLOBAL_SET)], 'call $host.global_set');
               return;
             case 'value':
-              if (isO2 && !redefinable && args[0]?.tag === 'SymLit') {
-                const sid = options.resolveSymId ? options.resolveSymId(args[0].name) : internSym(args[0].name);
-                if (sid < 8192) {
-                  emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
-                  emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '  global.get $g_sym_vals');
-                  emit([OP.I32_CONST, ...sleb128(sid)], `  i32.const ${sid} ;; '${args[0].name}`);
-                  emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '  array.get $Vec');
-                  emit([0xd6, ...uleb128(0)], '  br_on_non_null 0');
-                  emitAtom(args[0]);
-                  emit([OP.CALL, ...uleb128(IMP.GLOBAL_GET)], '  call $host.global_get');
-                  emit([OP.END], 'end');
-                  return;
+              if (isO2) {
+                const symValsCapMain = Math.max(16384, symbols.length * 2);
+                if (!isDyn && args[0]?.tag === 'SymLit') {
+                  const sid = internSym(args[0].name);
+                  if (sid < symValsCapMain) {
+                    emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
+                    emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '  global.get $g_sym_vals');
+                    emit([OP.I32_CONST, ...sleb128(sid)], `  i32.const ${sid} ;; '${args[0].name}`);
+                    emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '  array.get $Vec');
+                    emit([OP.BR_ON_NON_NULL, ...uleb128(0)], '  br_on_non_null 0');
+                    emitAtom(args[0]);
+                    emit([OP.CALL, ...uleb128(IMP.GLOBAL_GET)], '  call $host.global_get');
+                    emit([OP.END], 'end');
+                    return;
+                  }
                 }
-              }
-              if (isO2 && !redefinable && !isDyn) {
+                const sLoc = allocLocal(`$vals_${locals.length}`);
+                const idLoc = allocLocal(`$valid_${locals.length}`, I32, 'i32');
                 emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
                 emitAtom(args[0]);
+                emit([OP.LOCAL_TEE, ...uleb128(sLoc)], '  local.tee $vals');
                 emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], '  ref.test $Sym');
                 emit([OP.IF, 0x40], '  if');
-                emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '    global.get $g_sym_vals');
-                emitAtom(args[0]);
+                emit([OP.LOCAL_GET, ...uleb128(sLoc)], '    local.get $vals');
                 emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.SYM)], '    ref.cast $Sym');
-                emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.SYM), ...uleb128(0)], '    struct.get $Sym 0');
-                emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '    array.get $Vec');
-                emit([0xd6, ...uleb128(1)], '    br_on_non_null 1');
+                emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.SYM), 0], '    struct.get $Sym 0');
+                emit([OP.LOCAL_TEE, ...uleb128(idLoc)], '    local.tee $valid');
+                emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '    global.get $g_sym_vals');
+                emit([OP.GC_PREFIX, GC.ARRAY_LEN], '    array.len');
+                emit([OP.I32_LT_U], '    i32.lt_u');
+                emit([OP.IF, 0x40], '    if');
+                emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '      global.get $g_sym_vals');
+                emit([OP.LOCAL_GET, ...uleb128(idLoc)], '      local.get $valid');
+                emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '      array.get $Vec');
+                emit([OP.BR_ON_NON_NULL, ...uleb128(2)], '      br_on_non_null 2');
+                emit([OP.END], '    end');
                 emit([OP.END], '  end');
-                emitAtom(args[0]);
+                emit([OP.LOCAL_GET, ...uleb128(sLoc)], '  local.get $vals');
                 emit([OP.CALL, ...uleb128(IMP.GLOBAL_GET)], '  call $host.global_get');
                 emit([OP.END], 'end');
                 return;
@@ -1807,19 +2051,29 @@ export function makePass7LowerToWasmGC(
                   }
                   if (prim === 'value' && args.length === 1) {
                     emitNullBranch(() => {
-                      if (isO2 && !redefinable) {
+                      if (isO2) {
+                        const sLoc = allocLocal(`$tvals_${locals.length}`);
+                        const idLoc = allocLocal(`$tvalid_${locals.length}`, I32, 'i32');
                         emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
                         emitAtom(args[0]);
-                        emit([OP.GC_PREFIX, GC.REF_TEST, ...uleb128(TYPE_IDX.SYM)], '  ref.test $Sym');
+                        emit([OP.LOCAL_TEE, ...uleb128(sLoc)], '  local.tee $tvals');
+                        emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], '  ref.test $Sym');
                         emit([OP.IF, 0x40], '  if');
+                        emit([OP.LOCAL_GET, ...uleb128(sLoc)], '    local.get $tvals');
+                        emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.SYM)], '    ref.cast $Sym');
+                        emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.SYM), 0], '    struct.get $Sym 0');
+                        emit([OP.LOCAL_TEE, ...uleb128(idLoc)], '    local.tee $tvalid');
                         emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '    global.get $g_sym_vals');
-                        emitAtom(args[0]);
-                        emit([OP.GC_PREFIX, GC.REF_CAST, ...uleb128(TYPE_IDX.SYM)], '    ref.cast $Sym');
-                        emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.SYM), ...uleb128(0)], '    struct.get $Sym 0');
-                        emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '    array.get $Vec');
-                        emit([0xd6, ...uleb128(1)], '    br_on_non_null 1');
+                        emit([OP.GC_PREFIX, GC.ARRAY_LEN], '    array.len');
+                        emit([OP.I32_LT_U], '    i32.lt_u');
+                        emit([OP.IF, 0x40], '    if');
+                        emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '      global.get $g_sym_vals');
+                        emit([OP.LOCAL_GET, ...uleb128(idLoc)], '      local.get $tvalid');
+                        emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '      array.get $Vec');
+                        emit([OP.BR, ...uleb128(2)], '      br 2');
+                        emit([OP.END], '    end');
                         emit([OP.END], '  end');
-                        emitAtom(args[0]);
+                        emit([OP.LOCAL_GET, ...uleb128(sLoc)], '  local.get $tvals');
                         emit([OP.CALL, ...uleb128(IMP.GLOBAL_TRY_GET)], '  call $host.global_try_get');
                         emit([OP.END], 'end');
                       } else {
@@ -3136,6 +3390,7 @@ interface RuntimeGlobals {
   SYM_GLOBAL_BASE: number;
   dynGlobalBase: number;
   dynCount: number;
+  G_SYM_VALS: number;
 }
 
 function buildRuntimeFunctions(
@@ -3146,7 +3401,7 @@ function buildRuntimeFunctions(
   ERR_STR: Record<string, number>,
   isDyn = false
 ): WasmFuncDef[] {
-  const { G_NIL, G_TRUE, G_FALSE, G_UNWIND, G_FUEL, G_STACK, G_SEG_HEAD, G_SEG_TAIL, G_PENDING, SYM_GLOBAL_BASE, dynGlobalBase, dynCount } = G;
+  const { G_NIL, G_TRUE, G_FALSE, G_UNWIND, G_FUEL, G_STACK, G_SEG_HEAD, G_SEG_TAIL, G_PENDING, SYM_GLOBAL_BASE, dynGlobalBase, dynCount, G_SYM_VALS } = G;
   const EQ = [VAL.EQREF];
   const I32 = [VAL.I32];
   const F64 = [VAL.F64];
@@ -4006,13 +4261,26 @@ function buildRuntimeFunctions(
     [';; redirects mutable function cell slot to redefined REPL function id']
   );
 
+  const jsGetSymVals = mk(
+    '$js_get_sym_vals',
+    'bridge',
+    '$get_sym_vals',
+    [],
+    [EQ],
+    [],
+    ['(result eqref)'],
+    [],
+    [OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)],
+    ['global.get $g_sym_vals']
+  );
+
   return [
     rtToF64, rtFromF64, rtAdd, rtSub, rtMul, rtDiv, rtCmpI32, rtCmp, rtEq, rtEqBool, rtApply1, rtIsTrue, rtThrowErr,
     rtThrowStrId, rtVecNew, rtVecGet, rtVecSet, rtErrToStr,
     jsGetNil, jsGetBool, jsMakeStr, jsGetStr, jsMakeSym, jsGetSymId, jsMakeFloat, jsGetFloat,
     jsMakeCons, jsConsHd, jsConsTl, jsMakeVec, jsVecLen, jsVecGet, jsVecSet, jsMakeErr, jsGetErr, jsTag, jsStaticSym,
     evalTrampoline, jsMakeEvalClosure, rtVecTryGet,
-    rtPushFrame, rtDrive, jsDriveEnter, jsDriveExit, jsDriveAbort, jsSetDynFn,
+    rtPushFrame, rtDrive, jsDriveEnter, jsDriveExit, jsDriveAbort, jsSetDynFn, jsGetSymVals,
   ];
 }
 
@@ -4052,7 +4320,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [0x5f, 0x01, VAL.F64, 0x00],
       [0x5f, 0x01, VAL.I32, 0x00],
       [0x5f, 0x01, VAL.EXTERNREF, 0x00],
-      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, mod.dynamicModule ? 0x00 : 0x01],
+      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x60, 0x02, ...refNullType(TYPE_IDX.ENV), VAL.EQREF, 0x01, VAL.EQREF],
@@ -4151,7 +4419,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       ]);
     }
     // G_SYM_VALS: in-Wasm $Vec global value table indexed by $Sym.id
-    const symValsCap = Math.max(4096, mod.symbols.length * 2);
+    const symValsCap = mod.dynamicModule ? 0 : Math.max(16384, mod.symbols.length * 2);
     globalEntries.push([
       VAL.REF, ...sleb128(TYPE_IDX.VEC), singletonMut,
       OP.I32_CONST, ...sleb128(symValsCap),

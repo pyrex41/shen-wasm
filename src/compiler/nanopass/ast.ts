@@ -83,6 +83,11 @@ export const KL_PRIMITIVES: Record<string, PrimMeta> = {
   close: { name: 'close', arity: 1, pure: false, category: 'io-eval', wasmgcLowering: 'host.close_stream' },
   'pr': { name: 'pr', arity: 2, pure: false, category: 'io-eval', wasmgcLowering: 'host.pr' },
   'write-string': { name: 'write-string', arity: 2, pure: false, category: 'io-eval', wasmgcLowering: 'host.io_op (bulk string write)' },
+  // Inline Shen core predicates, native fast hash, & bulk reader helper
+  not: { name: 'not', arity: 1, pure: false, category: 'predicate', wasmgcLowering: 'call $rt_is_true; i32.eqz -> $Bool' },
+  'integer?': { name: 'integer?', arity: 1, pure: true, category: 'predicate', wasmgcLowering: 'ref.test i31 || finite trunc($Float)' },
+  hash: { name: 'hash', arity: 2, pure: false, category: 'symbol', wasmgcLowering: 'in-Wasm i31/$Sym hash / host.val_hash' },
+  'shen-wasm.str-scan': { name: 'shen-wasm.str-scan', arity: 3, pure: false, category: 'string', wasmgcLowering: 'host.str_scan (bulk KL reader)' },
 };
 
 // ============================================================================

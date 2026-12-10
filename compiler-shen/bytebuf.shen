@@ -236,7 +236,7 @@
                                 (+ 128 (bb.imod Cp 64))]))))
 
 (define bb.utf8-str-loop
-  B Str I -> (let C (trap-error (string->n (pos Str I)) (/. E -1))
+  B Str I -> (let C (shen-wasm.str-scan 4 Str I)
                (if (< C 0)
                    B
                    (do (bb.push-utf8-cp B C)
@@ -303,6 +303,11 @@
                   (address-> (<-address V 2) Len Item)
                   (address-> V 1 (+ Len 1))
                   Len)))
+
+(define vb.pop
+  V -> (let Len (- (<-address V 1) 1)
+         (do (address-> V 1 Len)
+             (<-address (<-address V 2) Len))))
 
 (define vb.to-list-loop
   Data I Acc -> (if (< I 0)

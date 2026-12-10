@@ -15,6 +15,7 @@ import {
   type L0_Program,
   type L1_Expr,
   type L1_Program,
+  type L2_Defun,
   type L2_Expr,
   type L2_Program,
   type L3_Expr,
@@ -596,6 +597,9 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
     for (const d of prog.defuns) scanExternalArities(d.body, new Set(d.params));
     for (const t of prog.topExprs) scanExternalArities(t, new Set());
 
+    const BUILTIN_INLINE_PRIMS = new Set(['hash', 'integer?', 'not', 'empty?', 'symbol?']);
+    let currentDefunName = '';
+
     function resolve(e: L1_Expr, env: Map<string, string>): L2_Expr {
       switch (e.tag) {
         case 'Num': return { tag: 'Num', value: e.value };
@@ -675,8 +679,20 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
             if (boundVar !== undefined) {
               return { tag: 'DynCall', callee: { tag: 'VarRef', name: boundVar }, args: resolvedArgs };
             }
+            // Core fast-path primitives (hash, integer?, not, empty?, symbol?) bypass sys.kl defuns
+            // to eliminate hot Wasm<->JS boundary crossings and shen.explode-h hashing.
+            // Preserve sys.kl symbol? inside string->symbol & symbol? itself for full syntax validation.
+            const forceBuiltinPrim =
+              BUILTIN_INLINE_PRIMS.has(symName) &&
+              !(symName === 'symbol?' && (currentDefunName === 'string->symbol' || currentDefunName === 'symbol?'));
+            if (forceBuiltinPrim) {
+              const prim = KL_PRIMITIVES[symName];
+              if (prim && resolvedArgs.length === prim.arity) {
+                return { tag: 'PrimCall', prim: symName, args: resolvedArgs };
+              }
+            }
             // Explicit (defun ...) definitions in the program take precedence over standalone
-            // KL_PRIMITIVES fallbacks (e.g., Shen 43.7 kernel definitions of symbol?, empty?, hdstr, pr).
+            // KL_PRIMITIVES fallbacks (e.g., Shen 43.7 kernel definitions of hdstr, pr).
             const arity = defunArity.get(symName);
             if (arity !== undefined) {
               if (resolvedArgs.length === arity) {
@@ -937,6 +953,7 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
     };
 
     const defuns = prog.defuns.map((d) => {
+      currentDefunName = d.name;
       const env = new Map<string, string>();
       const params = d.params.map((p) => {
         const fresh = rename(p);
@@ -950,6 +967,7 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
         body: specializeProlog(resolve(d.body, env)),
       };
     });
+    currentDefunName = '';
 
     const topExprs = prog.topExprs.map((e) => specializeProlog(resolve(e, new Map())));
 
@@ -2307,7 +2325,7 @@ export const pass5AnfNormalize: Nanopass<L4_Program, L5_Program> = {
 // ============================================================================
 
 const FUSABLE_BOOL_PRIMS = new Set([
-  '<', '>', '<=', '>=', '=', 'cons?', 'absvector?', 'string?', 'symbol?', 'number?', 'empty?',
+  '<', '>', '<=', '>=', '=', 'cons?', 'absvector?', 'string?', 'symbol?', 'number?', 'empty?', 'not', 'integer?',
 ]);
 
 const L6_SPEC: LanguageSpec<L6_Program> = {

@@ -103,6 +103,10 @@ export function bootShenImage(instance) {
   instance.clearStdout();
   instance.callExport('shen-wasm.boot-globals');
   instance.callExport('shen.initialise');
+  instance.callExport(
+    'shen-wasm.eval-input',
+    instance.jsToWasm('(shen.execute-store-arity shen-wasm.str-scan 3)')
+  );
   instance.clearStdout();
 }
 
