@@ -524,6 +524,13 @@ export async function instantiateWasmGC(
     const selfHostedCompile = exp['fn:wasmgc.compile-dyn-kl'];
     if (typeof selfHostedCompile === 'function') {
       try {
+        const __dbg = (globalThis as { __shenDyn?: { n: number; bytes: number; ms: number; names: Map<string, number> } }).__shenDyn;
+        const __t0 = __dbg ? performance.now() : 0;
+        if (__dbg) {
+          __dbg.n++;
+          __dbg.bytes += klSource.length;
+          for (const m of klSource.matchAll(/\(defun ([^\s()]+)/g)) __dbg.names.set(m[1], (__dbg.names.get(m[1]) ?? 0) + 1);
+        }
         const tuple = runWithDrive(() =>
           (selfHostedCompile as (src: WasmVal) => WasmVal)(exp.$make_str(klSource))
         );
@@ -558,6 +565,7 @@ export async function instantiateWasmGC(
           const arity = Math.trunc(exp.$get_float(exp.$cons_hd(exp.$cons_tl(pair))));
           dynExternalFns[name] = arity;
         }
+        if (__dbg) __dbg.ms += performance.now() - __t0;
         return { binary: dynBinary, symbols: dynSymbols, strings: dynStrings, externalFns: dynExternalFns };
       } catch {
         return null;

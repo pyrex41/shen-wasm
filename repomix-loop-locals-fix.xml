@@ -1,0 +1,1309 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+tools/
+  rosette-superopt/
+    tests.rkt
+    wasm-semantics.rkt
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="tools/rosette-superopt/tests.rkt">
+#lang racket/base
+
+(require rackunit
+         rackunit/text-ui
+         (only-in rosette bitvector->integer bv)
+         "wasm-ir.rkt"
+         "wasm-semantics.rkt"
+         "verify-smt.rkt"
+         "synth-smt.rkt")
+
+;; ============================================================================
+;; RackUnit Test Suite for Racket + Rosette (Z3 SMT) Wasm Superoptimizer
+;; ============================================================================
+
+(define EVEN-ODD-WAT #<<WAT
+(func $even_3f_i32 (param $N_1 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_1
+  i32.eqz
+  if (result eqref)
+    global.get $g_true
+  else
+    local.get $N_1
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $odd_3f_i32
+  end
+)
+(func $odd_3f_i32 (param $N_2 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_2
+  i32.eqz
+  if (result eqref)
+    global.get $g_false
+  else
+    local.get $N_2
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $even_3f_i32
+  end
+)
+WAT
+)
+
+(define EVEN-OPT-VALID-WAT #<<WAT
+(func $even_3f_i32 (param $N_1 i32) (result eqref)
+  local.get $N_1
+  i32.const 0
+  i32.lt_s
+  if
+    throw $i31_overflow
+  end
+  local.get $N_1
+  i32.const 1
+  i32.and
+  i32.eqz
+  if (result eqref)
+    global.get $g_true
+  else
+    global.get $g_false
+  end
+)
+WAT
+)
+
+(define EVEN-OPT-BUGGY-WAT #<<WAT
+(func $even_3f_i32 (param $N_1 i32) (result eqref)
+  local.get $N_1
+  i32.const 1
+  i32.and
+  i32.eqz
+  if (result eqref)
+    global.get $g_true
+  else
+    global.get $g_false
+  end
+)
+WAT
+)
+
+(define TRAP-LOOP-WAT #<<WAT
+(func $trap_2d_loop_i32 (param $N i32) (param $Acc i32) (result i32)
+  (local $ov i32)
+  (local $nextAcc i32)
+  loop (result i32)
+    local.get $N
+    i32.eqz
+    if (result i32)
+      local.get $Acc
+    else
+      local.get $N
+      i32.const 1
+      i32.sub
+      local.tee $ov
+      i32.const 1
+      i32.shl
+      i32.const 1
+      i32.shr_s
+      local.get $ov
+      i32.ne
+      if
+        throw $i31_overflow
+      end
+      local.get $ov
+      local.set $N
+      local.get $Acc
+      i32.const 1
+      i32.add
+      local.tee $nextAcc
+      i32.const 1
+      i32.shl
+      i32.const 1
+      i32.shr_s
+      local.get $nextAcc
+      i32.ne
+      if
+        throw $i31_overflow
+      end
+      local.get $nextAcc
+      local.set $Acc
+      br 1
+    end
+  end
+)
+WAT
+)
+
+(define TRAP-LOOP-OPT-BUGGY-WAT #<<WAT
+(func $trap_2d_loop_i32 (param $N i32) (param $Acc i32) (result i32)
+  local.get $N
+  i32.const 0
+  i32.lt_s
+  if
+    throw $i31_overflow
+  end
+  local.get $Acc
+  local.get $N
+  i32.add
+)
+WAT
+)
+
+(define SUM-TO-WAT #<<WAT
+(func $sum_2d_to_i32 (param $N i32) (param $Acc i32) (result i32)
+  (local $ov i32)
+  loop (result i32)
+    local.get $N
+    i32.const 1
+    i32.lt_s
+    if (result i32)
+      local.get $Acc
+    else
+      local.get $Acc
+      local.get $N
+      i32.add
+      local.tee $ov
+      i32.const 1
+      i32.shl
+      i32.const 1
+      i32.shr_s
+      local.get $ov
+      i32.ne
+      if
+        throw $i31_overflow
+      end
+      local.get $ov
+      local.set $Acc
+      local.get $N
+      i32.const 1
+      i32.sub
+      local.set $N
+      br 1
+    end
+  end
+)
+WAT
+)
+
+(define SUM-TO-OPT-BUGGY-WAT #<<WAT
+(func $sum_2d_to_i32 (param $N i32) (param $Acc i32) (result i32)
+  local.get $N
+  i32.const 1
+  i32.lt_s
+  if
+    local.get $Acc
+    return
+  end
+  local.get $N
+  local.get $N
+  i32.const 1
+  i32.add
+  i32.mul
+  i32.const 1
+  i32.shr_s
+  local.get $Acc
+  i32.add
+)
+WAT
+)
+
+(define FIB-REC-WAT #<<WAT
+(func $fib_i32 (param $N i32) (result i32)
+  (local $ov i32)
+  local.get $N
+  i32.const 2
+  i32.lt_s
+  if (result i32)
+    local.get $N
+  else
+    local.get $N
+    i32.const 1
+    i32.sub
+    call $fib_i32
+    local.get $N
+    i32.const 2
+    i32.sub
+    call $fib_i32
+    i32.add
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+  end
+)
+WAT
+)
+
+(define rosette-superopt-tests
+  (test-suite
+   "Racket + Rosette (Z3 SMT) Wasm Superoptimizer Tests"
+
+   (test-case "Exact Wasm i32/i64 semantics: INT32_MIN / -1 traps while rem_s == 0, shifts masked"
+     (define div-fn (parse-wat-function "(func $d (param $a i32) (param $b i32) (result i32)\n  local.get $a\n  local.get $b\n  i32.div_s\n)"))
+     (define rem-fn (parse-wat-function "(func $r (param $a i32) (param $b i32) (result i32)\n  local.get $a\n  local.get $b\n  i32.rem_s\n)"))
+     (define shl-fn (parse-wat-function "(func $s (param $a i32) (param $b i32) (result i32)\n  local.get $a\n  local.get $b\n  i32.shl\n)"))
+     (define pop-fn (parse-wat-function "(func $p (param $a i32) (result i32)\n  local.get $a\n  i32.popcnt\n)"))
+     (define ext-fn (parse-wat-function "(func $e (param $a i32) (result i32)\n  local.get $a\n  i64.extend_i32_s\n  i64.const 1\n  i64.add\n  i32.wrap_i64\n)"))
+     (check-equal? (outcome-kind (eval-wasm-func div-fn (hash) (list (bv -2147483648 32) (bv -1 32)))) 'trap)
+     (check-equal? (outcome-kind (eval-wasm-func div-fn (hash) (list (bv 10 32) (bv 0 32)))) 'trap)
+     (define rem-min (eval-wasm-func rem-fn (hash) (list (bv -2147483648 32) (bv -1 32))))
+     (check-equal? (outcome-kind rem-min) 'ok)
+     (check-equal? (bitvector->integer (outcome-val rem-min)) 0)
+     ;; Shift masking: 1 << 33 === 1 << 1 === 2
+     (check-equal? (bitvector->integer (outcome-val (eval-wasm-func shl-fn (hash) (list (bv 1 32) (bv 33 32))))) 2)
+     ;; popcnt(0b101101) = 4
+     (check-equal? (bitvector->integer (outcome-val (eval-wasm-func pop-fn (hash) (list (bv #b101101 32))))) 4)
+     ;; extend_i32_s + i64.add + wrap_i64 on -1 -> 0
+     (check-equal? (bitvector->integer (outcome-val (eval-wasm-func ext-fn (hash) (list (bv -1 32))))) 0))
+
+   (test-case "Z3 proves even?$i32 <-> O(1) parity with N < 0 -> throw $i31_overflow UNSAT (total over i31)"
+     (define fns (parse-wat-module EVEN-ODD-WAT))
+     (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+     (define even-orig (car fns))
+     (define even-opt (parse-wat-function EVEN-OPT-VALID-WAT))
+     (define res (verify-wasm-equivalence-smt even-orig even-opt #:env-fns env))
+     (check-true (hash-ref res 'verified))
+     (check-equal? (hash-ref res 'status) "unsat")
+     (check-equal? (hash-ref res 'proofKind) "total"))
+
+   (test-case "Z3 catches buggy even? missing negative guard via concrete counterexample"
+     (define fns (parse-wat-module EVEN-ODD-WAT))
+     (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+     (define even-orig (car fns))
+     (define even-buggy (parse-wat-function EVEN-OPT-BUGGY-WAT))
+     (define res (verify-wasm-equivalence-smt even-orig even-buggy #:env-fns env))
+     (check-false (hash-ref res 'verified))
+     (check-equal? (hash-ref res 'status) "sat")
+     (define ce (hash-ref res 'counterexample))
+     (check-true (< (car (hash-ref ce 'inputs)) 0)))
+
+   (test-case "Z3 catches buggy trap-loop missing i31 overflow check near 2^30 - 1"
+     (define orig (parse-wat-function TRAP-LOOP-WAT))
+     (define buggy (parse-wat-function TRAP-LOOP-OPT-BUGGY-WAT))
+     (define res (verify-wasm-equivalence-smt orig buggy))
+     (check-false (hash-ref res 'verified))
+     (check-equal? (hash-ref res 'status) "sat")
+     (define ce (hash-ref res 'counterexample))
+     (check-equal? (length (hash-ref ce 'inputs)) 2))
+
+   (test-case "Z3 catches buggy sum-to missing i31 overflow check near 2^30 - 1"
+     (define orig (parse-wat-function SUM-TO-WAT))
+     (define buggy (parse-wat-function SUM-TO-OPT-BUGGY-WAT))
+     (define res (verify-wasm-equivalence-smt orig buggy))
+     (check-false (hash-ref res 'verified))
+     (check-equal? (hash-ref res 'status) "sat"))
+
+   (test-case "Offline Rosette synthesizes & Z3-proves O(1) parity rewrite"
+     (define fns (parse-wat-module EVEN-ODD-WAT))
+     (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+     (define syn (synthesize-wasm-smt (car fns) #:env-fns env #:sketch "parity"))
+     (check-true (hash-ref syn 'ok))
+     (check-true (hash-ref (hash-ref syn 'verification) 'verified))
+     (check-equal? (hash-ref (hash-ref syn 'verification) 'proofKind) "total"))
+
+   (test-case "Offline Rosette synthesizes & Z3-proves O(1) closed-form trap-loop and sum-to"
+     (define trap-syn (synthesize-wasm-smt (parse-wat-function TRAP-LOOP-WAT) #:sketch "closed-form"))
+     (check-true (hash-ref trap-syn 'ok))
+     (check-true (hash-ref (hash-ref trap-syn 'verification) 'verified))
+     (check-equal? (hash-ref (hash-ref trap-syn 'verification) 'proofKind) "total")
+
+     (define sum-syn (synthesize-wasm-smt (parse-wat-function SUM-TO-WAT) #:sketch "closed-form"))
+     (check-true (hash-ref sum-syn 'ok))
+     (check-true (hash-ref (hash-ref sum-syn 'verification) 'verified))
+     (check-equal? (hash-ref (hash-ref sum-syn 'verification) 'proofKind) "total"))
+
+   (test-case "Offline Rosette peephole superoptimizer synthesizes x*2 -> x<<1 / x+x (total proof)"
+     (define mul2 (parse-wat-function "(func $mul2 (param $x i32) (result i32)\n  local.get $x\n  i32.const 2\n  i32.mul\n)"))
+     (define syn (synthesize-wasm-smt mul2 #:sketch "peephole"))
+     (check-true (hash-ref syn 'ok))
+     (check-true (hash-ref (hash-ref syn 'verification) 'verified))
+     (check-equal? (hash-ref (hash-ref syn 'verification) 'proofKind) "total"))
+
+    (test-case "Offline Rosette synthesizes iterative fib loop with honest bounded Z3 proof"
+      (define fib-orig (parse-wat-function FIB-REC-WAT))
+      (define syn (synthesize-wasm-smt fib-orig #:sketch "auto"))
+      (check-true (hash-ref syn 'ok))
+      (define ver (hash-ref syn 'verification))
+      (check-true (hash-ref ver 'verified))
+      (check-equal? (hash-ref ver 'proofKind) "bounded"))
+
+    (test-case "Soundness: deceptive even? (breaks at N=10) is refused total proof and caught by Z3"
+      (define deceptive-wat #<<WAT
+(func $even_3f_i32 (param $N_1 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_1
+  i32.const 10
+  i32.eq
+  if
+    global.get $g_false
+    return
+  end
+  local.get $N_1
+  i32.eqz
+  if (result eqref)
+    global.get $g_true
+  else
+    local.get $N_1
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $odd_3f_i32
+  end
+)
+(func $odd_3f_i32 (param $N_2 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_2
+  i32.eqz
+  if (result eqref)
+    global.get $g_false
+  else
+    local.get $N_2
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $even_3f_i32
+  end
+)
+WAT
+      )
+      (define fns (parse-wat-module deceptive-wat))
+      (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+      (define even-bad (car fns))
+      (check-false (detect-inductive-spec even-bad env))
+      (define even-opt (parse-wat-function EVEN-OPT-VALID-WAT))
+      (define res (verify-wasm-equivalence-smt even-bad even-opt #:env-fns env #:bound-lo 0 #:bound-hi 12 #:fuel 20))
+      (check-false (hash-ref res 'verified))
+      (check-equal? (hash-ref res 'status) "sat")
+      (check-equal? (car (hash-ref (hash-ref res 'counterexample) 'inputs)) 10))
+
+    (test-case "Soundness: deceptive mutual callee odd? (breaks at N=10) is refused total proof"
+      (define deceptive-callee-wat #<<WAT
+(func $even_3f_i32 (param $N_1 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_1
+  i32.eqz
+  if (result eqref)
+    global.get $g_true
+  else
+    local.get $N_1
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $odd_3f_i32
+  end
+)
+(func $odd_3f_i32 (param $N_2 i32) (result eqref)
+  (local $ov i32)
+  local.get $N_2
+  i32.const 10
+  i32.eq
+  if
+    global.get $g_true
+    return
+  end
+  local.get $N_2
+  i32.eqz
+  if (result eqref)
+    global.get $g_false
+  else
+    local.get $N_2
+    i32.const 1
+    i32.sub
+    local.tee $ov
+    i32.const 1
+    i32.shl
+    i32.const 1
+    i32.shr_s
+    local.get $ov
+    i32.ne
+    if
+      throw $i31_overflow
+    end
+    local.get $ov
+    return_call $even_3f_i32
+  end
+)
+WAT
+      )
+      (define fns (parse-wat-module deceptive-callee-wat))
+      (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+      (check-false (detect-inductive-spec (car fns) env)))
+
+    (test-case "Soundness: deceptive sum-to (breaks at N=10) is refused total proof"
+      (define deceptive-sum-wat #<<WAT
+(func $sum_2d_to_i32 (param $N i32) (param $Acc i32) (result i32)
+  (local $ov i32)
+  loop (result i32)
+    local.get $N
+    i32.const 10
+    i32.eq
+    if
+      i32.const 999
+      return
+    end
+    local.get $N
+    i32.const 1
+    i32.lt_s
+    if (result i32)
+      local.get $Acc
+    else
+      local.get $Acc
+      local.get $N
+      i32.add
+      local.tee $ov
+      i32.const 1
+      i32.shl
+      i32.const 1
+      i32.shr_s
+      local.get $ov
+      i32.ne
+      if
+        throw $i31_overflow
+      end
+      local.get $ov
+      local.set $Acc
+      local.get $N
+      i32.const 1
+      i32.sub
+      local.set $N
+      br 1
+    end
+  end
+)
+WAT
+      )
+      (define bad-sum (parse-wat-function deceptive-sum-wat))
+      (define env (hash (wasm-func-name bad-sum) bad-sum))
+      (check-false (detect-inductive-spec bad-sum env)))
+
+    (test-case "Soundness: bounded verification returns unknown/fuel-exceeded (never unsat) when fuel runs out"
+      (define fns (parse-wat-module EVEN-ODD-WAT))
+      (define env (for/hash ([f (in-list fns)]) (values (wasm-func-name f) f)))
+      (define even-orig (car fns))
+      (define even-opt (parse-wat-function EVEN-OPT-VALID-WAT))
+      (define res (verify-wasm-equivalence-smt even-orig even-opt #:env-fns env #:bound-lo -2 #:bound-hi 2 #:fuel 4))
+      (check-false (hash-ref res 'verified))
+      (check-equal? (hash-ref res 'status) "unknown")
+      (check-equal? (hash-ref res 'proofKind) "fuel-exceeded"))
+
+    (test-case "Soundness: deceptive loop-carried extra local ($seen) is refused total proof"
+      (define deceptive-loop-local-wat #<<WAT
+(func $sum_to_seen_i32 (param $N i32) (param $Acc i32) (result i32)
+  (local $seen i32)
+  (local $ov i32)
+  loop $self (result i32)
+    local.get $seen
+    i32.const 1
+    i32.eq
+    if
+      i32.const 999
+      return
+    end
+    local.get $N
+    i32.const 1
+    i32.lt_s
+    if (result i32)
+      local.get $Acc
+    else
+      i32.const 1
+      local.set $seen
+      local.get $Acc
+      local.get $N
+      i32.add
+      local.tee $ov
+      i32.const 1
+      i32.shl
+      i32.const 1
+      i32.shr_s
+      local.get $ov
+      i32.ne
+      if
+        throw $i31_overflow
+      end
+      local.get $ov
+      local.set $Acc
+      local.get $N
+      i32.const 1
+      i32.sub
+      local.set $N
+      br 1
+    end
+  end
+)
+WAT
+      )
+      (define bad-loop (parse-wat-function deceptive-loop-local-wat))
+      (define env (hash (wasm-func-name bad-loop) bad-loop))
+      (check-false (detect-inductive-spec bad-loop env)))))
+
+(define failures (run-tests rosette-superopt-tests))
+(when (> failures 0)
+  (exit 1))
+</file>
+
+<file path="tools/rosette-superopt/wasm-semantics.rkt">
+#lang rosette/safe
+
+(require (only-in racket/base
+                  hash-ref hash-has-key? error for/list in-list)
+         "wasm-ir.rkt")
+
+(provide (struct-out outcome)
+         I31-MIN
+         I31-MAX
+         in-i31-range?
+         bv32
+         bv64
+         eval-wasm-func
+         eval-wasm-body
+         eval-wasm-func-1step
+         outcome-equal?
+         i32-clz-bv
+         i32-ctz-bv
+         i32-popcnt-bv
+         i64-clz-bv
+         i64-ctz-bv
+         i64-popcnt-bv)
+
+;; ============================================================================
+;; Exact WebAssembly 3.0 Bitvector Operational Semantics in Rosette
+;; ============================================================================
+
+;; Outcome of evaluating a Wasm function:
+;;   kind ∈ '(ok overflow shen-err trap fuel)
+;;   val  : (bitvector 32) | (bitvector 64) | '$g_true | '$g_false | '$g_nil | #f
+(struct outcome (kind val) #:transparent)
+
+(define (bv32 n) (bv n 32))
+(define (bv64 n) (bv n 64))
+
+(define I31-MIN (bv -1073741824 32))
+(define I31-MAX (bv 1073741823 32))
+(define INT32-MIN (bv -2147483648 32))
+(define INT64-MIN (bv -9223372036854775808 64))
+
+(define (in-i31-range? x)
+  (and (bvsge x I31-MIN) (bvsle x I31-MAX)))
+
+(define (outcome-equal? a b)
+  (and (eq? (outcome-kind a) (outcome-kind b))
+       (if (eq? (outcome-kind a) 'ok)
+           (equal? (outcome-val a) (outcome-val b))
+           #t)))
+
+;; Pure bitvector unary bit-count ops (exact Wasm semantics, branch-minimal for Z3)
+(define (i32-clz-bv x)
+  (let loop ([i 31] [acc (bv32 0)] [seen #f])
+    (if (< i 0)
+        acc
+        (let* ([bit (bit i x)]
+               [is1 (bveq bit (bv 1 1))]
+               [next-seen (or seen is1)]
+               [next-acc (if next-seen acc (bvadd acc (bv32 1)))])
+          (loop (- i 1) next-acc next-seen)))))
+
+(define (i32-ctz-bv x)
+  (let loop ([i 0] [acc (bv32 0)] [seen #f])
+    (if (= i 32)
+        acc
+        (let* ([bit (bit i x)]
+               [is1 (bveq bit (bv 1 1))]
+               [next-seen (or seen is1)]
+               [next-acc (if next-seen acc (bvadd acc (bv32 1)))])
+          (loop (+ i 1) next-acc next-seen)))))
+
+(define (i32-popcnt-bv x)
+  (let loop ([i 0] [acc (bv32 0)])
+    (if (= i 32)
+        acc
+        (loop (+ i 1) (bvadd acc (zero-extend (bit i x) (bitvector 32)))))))
+
+(define (i64-clz-bv x)
+  (let loop ([i 63] [acc (bv64 0)] [seen #f])
+    (if (< i 0)
+        acc
+        (let* ([bit (bit i x)]
+               [is1 (bveq bit (bv 1 1))]
+               [next-seen (or seen is1)]
+               [next-acc (if next-seen acc (bvadd acc (bv64 1)))])
+          (loop (- i 1) next-acc next-seen)))))
+
+(define (i64-ctz-bv x)
+  (let loop ([i 0] [acc (bv64 0)] [seen #f])
+    (if (= i 64)
+        acc
+        (let* ([bit (bit i x)]
+               [is1 (bveq bit (bv 1 1))]
+               [next-seen (or seen is1)]
+               [next-acc (if next-seen acc (bvadd acc (bv64 1)))])
+          (loop (+ i 1) next-acc next-seen)))))
+
+(define (i64-popcnt-bv x)
+  (let loop ([i 0] [acc (bv64 0)])
+    (if (= i 64)
+        acc
+        (loop (+ i 1) (bvadd acc (zero-extend (bit i x) (bitvector 64)))))))
+
+(define (bool->i32 b) (if b (bv32 1) (bv32 0)))
+(define (i32->bool x) (not (bveq x (bv32 0))))
+
+;; Evaluation control signals:
+;;   (ctl-ok stack locals fuel)
+;;   (ctl-br depth val-or-#f locals fuel)
+;;   (ctl-ret val locals fuel)
+;;   (ctl-exn kind fuel)  ; kind ∈ '(overflow shen-err trap fuel)
+(struct ctl-ok (stack locals fuel) #:transparent)
+(struct ctl-br (depth val locals fuel) #:transparent)
+(struct ctl-ret (val locals fuel) #:transparent)
+(struct ctl-exn (kind fuel) #:transparent)
+
+(define (list-set-idx lst idx v)
+  (if (= idx 0)
+      (cons v (cdr lst))
+      (cons (car lst) (list-set-idx (cdr lst) (- idx 1) v))))
+
+(define (list-get-idx lst idx)
+  (if (= idx 0)
+      (car lst)
+      (list-get-idx (cdr lst) (- idx 1))))
+
+(define (default-local-val ty)
+  (cond
+    [(eq? ty 'i32) (bv32 0)]
+    [(eq? ty 'i64) (bv64 0)]
+    [else '$g_nil]))
+
+(define (eval-unop op a)
+  (cond
+    [(eq? op 'i32.eqz) (bool->i32 (bveq a (bv32 0)))]
+    [(eq? op 'i32.clz) (i32-clz-bv a)]
+    [(eq? op 'i32.ctz) (i32-ctz-bv a)]
+    [(eq? op 'i32.popcnt) (i32-popcnt-bv a)]
+    [(eq? op 'i64.eqz) (bool->i32 (bveq a (bv64 0)))]
+    [(eq? op 'i64.clz) (i64-clz-bv a)]
+    [(eq? op 'i64.ctz) (i64-ctz-bv a)]
+    [(eq? op 'i64.popcnt) (i64-popcnt-bv a)]
+    [(eq? op 'i32.wrap_i64) (extract 31 0 a)]
+    [(eq? op 'i64.extend_i32_s) (sign-extend a (bitvector 64))]
+    [(eq? op 'i64.extend_i32_u) (zero-extend a (bitvector 64))]
+    [else (error 'wasm-semantics "unknown unary op: ~a" op)]))
+
+;; Returns (cons 'ok val) or (cons 'trap #f)
+(define (eval-binop op a b)
+  (cond
+    ;; i32 comparisons
+    [(eq? op 'i32.eq)   (cons 'ok (bool->i32 (bveq a b)))]
+    [(eq? op 'i32.ne)   (cons 'ok (bool->i32 (not (bveq a b))))]
+    [(eq? op 'i32.lt_s) (cons 'ok (bool->i32 (bvslt a b)))]
+    [(eq? op 'i32.lt_u) (cons 'ok (bool->i32 (bvult a b)))]
+    [(eq? op 'i32.gt_s) (cons 'ok (bool->i32 (bvsgt a b)))]
+    [(eq? op 'i32.gt_u) (cons 'ok (bool->i32 (bvugt a b)))]
+    [(eq? op 'i32.le_s) (cons 'ok (bool->i32 (bvsle a b)))]
+    [(eq? op 'i32.le_u) (cons 'ok (bool->i32 (bvule a b)))]
+    [(eq? op 'i32.ge_s) (cons 'ok (bool->i32 (bvsge a b)))]
+    [(eq? op 'i32.ge_u) (cons 'ok (bool->i32 (bvuge a b)))]
+    ;; i64 comparisons
+    [(eq? op 'i64.eq)   (cons 'ok (bool->i32 (bveq a b)))]
+    [(eq? op 'i64.ne)   (cons 'ok (bool->i32 (not (bveq a b))))]
+    [(eq? op 'i64.lt_s) (cons 'ok (bool->i32 (bvslt a b)))]
+    [(eq? op 'i64.lt_u) (cons 'ok (bool->i32 (bvult a b)))]
+    [(eq? op 'i64.gt_s) (cons 'ok (bool->i32 (bvsgt a b)))]
+    [(eq? op 'i64.gt_u) (cons 'ok (bool->i32 (bvugt a b)))]
+    [(eq? op 'i64.le_s) (cons 'ok (bool->i32 (bvsle a b)))]
+    [(eq? op 'i64.le_u) (cons 'ok (bool->i32 (bvule a b)))]
+    [(eq? op 'i64.ge_s) (cons 'ok (bool->i32 (bvsge a b)))]
+    [(eq? op 'i64.ge_u) (cons 'ok (bool->i32 (bvuge a b)))]
+    ;; i32 arithmetic & bitops
+    [(eq? op 'i32.add) (cons 'ok (bvadd a b))]
+    [(eq? op 'i32.sub) (cons 'ok (bvsub a b))]
+    [(eq? op 'i32.mul) (cons 'ok (bvmul a b))]
+    [(eq? op 'i32.div_s)
+     (if (or (bveq b (bv32 0)) (and (bveq a INT32-MIN) (bveq b (bv32 -1))))
+         (cons 'trap #f)
+         (cons 'ok (bvsdiv a b)))]
+    [(eq? op 'i32.div_u)
+     (if (bveq b (bv32 0))
+         (cons 'trap #f)
+         (cons 'ok (bvudiv a b)))]
+    [(eq? op 'i32.rem_s)
+     ;; Crucial Wasm rule: INT32_MIN rem_s -1 === 0 (does NOT trap!)
+     (if (bveq b (bv32 0))
+         (cons 'trap #f)
+         (if (and (bveq a INT32-MIN) (bveq b (bv32 -1)))
+             (cons 'ok (bv32 0))
+             (cons 'ok (bvsrem a b))))]
+    [(eq? op 'i32.rem_u)
+     (if (bveq b (bv32 0))
+         (cons 'trap #f)
+         (cons 'ok (bvurem a b)))]
+    [(eq? op 'i32.and) (cons 'ok (bvand a b))]
+    [(eq? op 'i32.or)  (cons 'ok (bvor a b))]
+    [(eq? op 'i32.xor) (cons 'ok (bvxor a b))]
+    [(eq? op 'i32.shl)   (cons 'ok (bvshl a (bvand b (bv32 31))))]
+    [(eq? op 'i32.shr_s) (cons 'ok (bvashr a (bvand b (bv32 31))))]
+    [(eq? op 'i32.shr_u) (cons 'ok (bvlshr a (bvand b (bv32 31))))]
+    [(eq? op 'i32.rotl)  (cons 'ok (bvrol a (bvand b (bv32 31))))]
+    [(eq? op 'i32.rotr)  (cons 'ok (bvror a (bvand b (bv32 31))))]
+    ;; i64 arithmetic & bitops
+    [(eq? op 'i64.add) (cons 'ok (bvadd a b))]
+    [(eq? op 'i64.sub) (cons 'ok (bvsub a b))]
+    [(eq? op 'i64.mul) (cons 'ok (bvmul a b))]
+    [(eq? op 'i64.div_s)
+     (if (or (bveq b (bv64 0)) (and (bveq a INT64-MIN) (bveq b (bv64 -1))))
+         (cons 'trap #f)
+         (cons 'ok (bvsdiv a b)))]
+    [(eq? op 'i64.div_u)
+     (if (bveq b (bv64 0))
+         (cons 'trap #f)
+         (cons 'ok (bvudiv a b)))]
+    [(eq? op 'i64.rem_s)
+     (if (bveq b (bv64 0))
+         (cons 'trap #f)
+         (if (and (bveq a INT64-MIN) (bveq b (bv64 -1)))
+             (cons 'ok (bv64 0))
+             (cons 'ok (bvsrem a b))))]
+    [(eq? op 'i64.rem_u)
+     (if (bveq b (bv64 0))
+         (cons 'trap #f)
+         (cons 'ok (bvurem a b)))]
+    [(eq? op 'i64.and) (cons 'ok (bvand a b))]
+    [(eq? op 'i64.or)  (cons 'ok (bvor a b))]
+    [(eq? op 'i64.xor) (cons 'ok (bvxor a b))]
+    [(eq? op 'i64.shl)   (cons 'ok (bvshl a (bvand b (bv64 63))))]
+    [(eq? op 'i64.shr_s) (cons 'ok (bvashr a (bvand b (bv64 63))))]
+    [(eq? op 'i64.shr_u) (cons 'ok (bvlshr a (bvand b (bv64 63))))]
+    [(eq? op 'i64.rotl)  (cons 'ok (bvrol a (bvand b (bv64 63))))]
+    [(eq? op 'i64.rotr)  (cons 'ok (bvror a (bvand b (bv64 63))))]
+    [else (error 'wasm-semantics "unknown binary op: ~a" op)]))
+
+(define (pop-n stack n)
+  (let loop ([s stack] [k n] [acc '()])
+    (if (= k 0)
+        (cons acc s)
+        (loop (cdr s) (- k 1) (cons (car s) acc)))))
+
+;; Evaluate a sequence of structured instructions with concrete loop/call fuel bound
+(define (eval-seq instrs stack locals fuel env-fns label-arities)
+  (cond
+    [(null? instrs) (ctl-ok stack locals fuel)]
+    [else
+     (define res (eval-instr (car instrs) stack locals fuel env-fns label-arities))
+     (cond
+       [(ctl-ok? res)
+        (eval-seq (cdr instrs) (ctl-ok-stack res) (ctl-ok-locals res) (ctl-ok-fuel res) env-fns label-arities)]
+       [else res])]))
+
+(define (eval-instr ins stack locals fuel env-fns label-arities)
+  (cond
+    [(ins-const? ins)
+     (define v (if (eq? (ins-const-type ins) 'i64)
+                   (bv64 (ins-const-val ins))
+                   (bv32 (ins-const-val ins))))
+     (ctl-ok (cons v stack) locals fuel)]
+
+    [(ins-local? ins)
+     (define op (ins-local-op ins))
+     (define idx (ins-local-idx ins))
+     (cond
+       [(eq? op 'get)
+        (ctl-ok (cons (list-get-idx locals idx) stack) locals fuel)]
+       [(eq? op 'set)
+        (ctl-ok (cdr stack) (list-set-idx locals idx (car stack)) fuel)]
+       [else ; tee
+        (ctl-ok stack (list-set-idx locals idx (car stack)) fuel)])]
+
+    [(ins-global-get? ins)
+     (ctl-ok (cons (ins-global-get-name ins) stack) locals fuel)]
+
+    [(ins-unop? ins)
+     (ctl-ok (cons (eval-unop (ins-unop-op ins) (car stack)) (cdr stack)) locals fuel)]
+
+    [(ins-binop? ins)
+     (define b (car stack))
+     (define a (car (cdr stack)))
+     (define r (eval-binop (ins-binop-op ins) a b))
+     (if (eq? (car r) 'trap)
+         (ctl-exn 'trap fuel)
+         (ctl-ok (cons (cdr r) (cdr (cdr stack))) locals fuel))]
+
+    [(ins-simple? ins)
+     (define op (ins-simple-op ins))
+     (cond
+       [(eq? op 'nop) (ctl-ok stack locals fuel)]
+       [(eq? op 'unreachable) (ctl-exn 'trap fuel)]
+       [(eq? op 'drop) (ctl-ok (cdr stack) locals fuel)]
+       [(eq? op 'select)
+        (define c (car stack))
+        (define v2 (car (cdr stack)))
+        (define v1 (car (cdr (cdr stack))))
+        (ctl-ok (cons (if (i32->bool c) v1 v2) (cdr (cdr (cdr stack)))) locals fuel)]
+       [(eq? op 'return)
+        (ctl-ret (if (pair? stack) (car stack) #f) locals fuel)]
+       [else (error 'wasm-semantics "unknown simple op: ~a" op)])]
+
+    [(ins-throw? ins)
+     (define tag (ins-throw-tag ins))
+     (cond
+       [(eq? tag '$i31_overflow) (ctl-exn 'overflow fuel)]
+       [(eq? tag '$shen_err) (ctl-exn 'shen-err fuel)]
+       [else (ctl-exn 'trap fuel)])]
+
+    [(ins-br? ins)
+     (define depth (ins-br-depth ins))
+     (define do-branch?
+       (if (eq? (ins-br-op ins) 'br) #t (i32->bool (car stack))))
+     (define rem-stack
+       (if (eq? (ins-br-op ins) 'br) stack (cdr stack)))
+     (if do-branch?
+         (let ([arity (if (< depth (length label-arities))
+                          (list-get-idx label-arities depth)
+                          1)])
+           (ctl-br depth (if (= arity 1) (car rem-stack) #f) locals fuel))
+         (ctl-ok rem-stack locals fuel))]
+
+    [(ins-block? ins)
+     (define rty (ins-block-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define res (eval-seq (ins-block-body ins) stack locals fuel env-fns (cons arity label-arities)))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) stack) stack)
+                    (ctl-br-locals res)
+                    (ctl-br-fuel res))
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) (ctl-br-fuel res)))]
+       [else res])]
+
+    [(ins-loop? ins)
+     (define body (ins-loop-body ins))
+     ;; Loops branch back to entry with arity 0 (no loop params in flat subset)
+     (define next-arities (cons 0 label-arities))
+     (let loop-iter ([cur-locals locals] [cur-fuel fuel])
+       (if (<= cur-fuel 0)
+           (ctl-exn 'fuel 0)
+           (let ([res (eval-seq body stack cur-locals (- cur-fuel 1) env-fns next-arities)])
+             (cond
+               [(ctl-ok? res) res]
+               [(ctl-br? res)
+                (if (= (ctl-br-depth res) 0)
+                    (loop-iter (ctl-br-locals res) (ctl-br-fuel res))
+                    (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) (ctl-br-fuel res)))]
+               [else res]))))]
+
+    [(ins-if? ins)
+     (define cond-val (car stack))
+     (define rem-stack (cdr stack))
+     (define rty (ins-if-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define next-arities (cons arity label-arities))
+     (define res
+       (if (i32->bool cond-val)
+           (eval-seq (ins-if-then-body ins) rem-stack locals fuel env-fns next-arities)
+           (eval-seq (ins-if-else-body ins) rem-stack locals fuel env-fns next-arities)))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) rem-stack) rem-stack)
+                    (ctl-br-locals res)
+                    (ctl-br-fuel res))
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) (ctl-br-fuel res)))]
+       [else res])]
+
+    [(ins-try-table? ins)
+     (define rty (ins-try-table-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define res (eval-seq (ins-try-table-body ins) stack locals fuel env-fns (cons arity label-arities)))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) stack) stack)
+                    (ctl-br-locals res)
+                    (ctl-br-fuel res))
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) (ctl-br-fuel res)))]
+       [(and (ctl-exn? res) (eq? (ctl-exn-kind res) 'shen-err))
+        ;; Match catch $shen_err clause if present
+        (let find-catch ([cs (ins-try-table-catches ins)])
+          (cond
+            [(null? cs) res]
+            [(or (eq? (caar cs) '$shen_err) (eq? (caar cs) 'catch_all))
+             (define d (cdar cs))
+             ;; Catch transfers to enclosing block depth d (inside try_table body depth d refers to outer depth d)
+             (ctl-br d '$g_nil locals (ctl-exn-fuel res))]
+            [else (find-catch (cdr cs))]))]
+       [else res])]
+
+    [(ins-call? ins)
+     (define target (ins-call-target ins))
+     (define callee (hash-ref env-fns target #f))
+     (unless callee
+       (error 'wasm-semantics "unknown callee function: ~a" target))
+     (define n-params (length (wasm-func-params callee)))
+     (define popped (pop-n stack n-params))
+     (define call-args (car popped))
+     (define rem-stack (cdr popped))
+     (if (<= fuel 0)
+         (ctl-exn 'fuel 0)
+         (let ([out (eval-wasm-func callee env-fns call-args (- fuel 1))])
+           (cond
+             [(eq? (outcome-kind out) 'ok)
+              (if (ins-call-tail? ins)
+                  (ctl-ret (outcome-val out) locals (- fuel 1))
+                  (ctl-ok (cons (outcome-val out) rem-stack) locals (- fuel 1)))]
+             [else
+              (ctl-exn (outcome-kind out) (- fuel 1))])))]
+
+    [else (error 'wasm-semantics "unknown instruction node: ~a" ins)]))
+
+(define (eval-wasm-body body init-locals result-type env-fns fuel)
+  (define arity (if (eq? result-type 'void) 0 1))
+  (define res (eval-seq body '() init-locals fuel env-fns (list arity)))
+  (cond
+    [(ctl-ok? res)
+     (outcome 'ok (if (pair? (ctl-ok-stack res)) (car (ctl-ok-stack res)) #f))]
+    [(ctl-ret? res)
+     (outcome 'ok (ctl-ret-val res))]
+    [(ctl-br? res)
+     (if (= (ctl-br-depth res) 0)
+         (outcome 'ok (ctl-br-val res))
+         (outcome 'trap #f))]
+    [(ctl-exn? res)
+     (outcome (ctl-exn-kind res) #f)]
+    [else (outcome 'trap #f)]))
+
+(define (eval-wasm-func fn env-fns args [fuel 64])
+  (define init-extra
+    (for/list ([l (in-list (wasm-func-locals fn))])
+      (default-local-val (cdr l))))
+  (define init-locals (append args init-extra))
+  (eval-wasm-body (wasm-func-body fn) init-locals (wasm-func-result-type fn) env-fns fuel))
+
+;; ============================================================================
+;; Sound 1-Step Symbolic Unfolder (for Proving `orig` Satisfies Recurrences)
+;; ============================================================================
+;; Symbolically executes EXACTLY ONE step of `fn` over arbitrary symbolic inputs:
+;;   - Returns (outcome 'ok val) / (outcome 'overflow #f) / (outcome 'trap #f)
+;;     when the step finishes without recursing or looping.
+;;   - Returns (outcome 'step-call (cons target call-args)) on a tail `return_call`
+;;     (or `call` in tail position).
+;;   - Returns (outcome 'step-loop next-param-args) on a back-edge `(br 0)` of a
+;;     single top-level loop in tail position.
+;;   - Returns (outcome 'unsupported #f) on any non-tail call, nested loop, or
+;;     loop followed by extra instructions, ensuring soundness (never falsely
+;;     certifies an arbitrary complex control-flow graph).
+
+(struct ctl-step-call (target args) #:transparent)
+(struct ctl-step-loop (next-args) #:transparent)
+
+(define (take-first-n lst n)
+  (if (= n 0)
+      '()
+      (cons (car lst) (take-first-n (cdr lst) (- n 1)))))
+
+(define (eval-seq-1step instrs stack locals env-fns label-arities n-params tail-pos? in-loop?)
+  (cond
+    [(null? instrs) (ctl-ok stack locals 1)]
+    [else
+     (define last? (null? (cdr instrs)))
+     (define ins-tail? (and tail-pos? last?))
+     (define res (eval-instr-1step (car instrs) stack locals env-fns label-arities n-params ins-tail? in-loop?))
+     (cond
+       [(ctl-ok? res)
+        (eval-seq-1step (cdr instrs) (ctl-ok-stack res) (ctl-ok-locals res) env-fns label-arities n-params tail-pos? in-loop?)]
+       [else res])]))
+
+(define (eval-instr-1step ins stack locals env-fns label-arities n-params tail-pos? in-loop?)
+  (cond
+    [(ins-const? ins)
+     (define v (if (eq? (ins-const-type ins) 'i64)
+                   (bv64 (ins-const-val ins))
+                   (bv32 (ins-const-val ins))))
+     (ctl-ok (cons v stack) locals 1)]
+
+    [(ins-local? ins)
+     (define op (ins-local-op ins))
+     (define idx (ins-local-idx ins))
+     (cond
+       [(eq? op 'get) (ctl-ok (cons (list-get-idx locals idx) stack) locals 1)]
+       [(eq? op 'set) (ctl-ok (cdr stack) (list-set-idx locals idx (car stack)) 1)]
+       [else          (ctl-ok stack (list-set-idx locals idx (car stack)) 1)])]
+
+    [(ins-global-get? ins)
+     (ctl-ok (cons (ins-global-get-name ins) stack) locals 1)]
+
+    [(ins-unop? ins)
+     (ctl-ok (cons (eval-unop (ins-unop-op ins) (car stack)) (cdr stack)) locals 1)]
+
+    [(ins-binop? ins)
+     (define b (car stack))
+     (define a (car (cdr stack)))
+     (define r (eval-binop (ins-binop-op ins) a b))
+     (if (eq? (car r) 'trap)
+         (ctl-exn 'trap 1)
+         (ctl-ok (cons (cdr r) (cdr (cdr stack))) locals 1))]
+
+    [(ins-simple? ins)
+     (define op (ins-simple-op ins))
+     (cond
+       [(eq? op 'nop) (ctl-ok stack locals 1)]
+       [(eq? op 'unreachable) (ctl-exn 'trap 1)]
+       [(eq? op 'drop) (ctl-ok (cdr stack) locals 1)]
+       [(eq? op 'select)
+        (define c (car stack))
+        (define v2 (car (cdr stack)))
+        (define v1 (car (cdr (cdr stack))))
+        (ctl-ok (cons (if (i32->bool c) v1 v2) (cdr (cdr (cdr stack)))) locals 1)]
+       [(eq? op 'return)
+        (ctl-ret (if (pair? stack) (car stack) #f) locals 1)]
+       [else (ctl-exn 'unsupported 1)])]
+
+    [(ins-throw? ins)
+     (define tag (ins-throw-tag ins))
+     (cond
+       [(eq? tag '$i31_overflow) (ctl-exn 'overflow 1)]
+       [(eq? tag '$shen_err) (ctl-exn 'shen-err 1)]
+       [else (ctl-exn 'trap 1)])]
+
+    [(ins-br? ins)
+     (define depth (ins-br-depth ins))
+     (define do-branch? (if (eq? (ins-br-op ins) 'br) #t (i32->bool (car stack))))
+     (define rem-stack (if (eq? (ins-br-op ins) 'br) stack (cdr stack)))
+     (if do-branch?
+         (let ([arity (if (< depth (length label-arities))
+                          (list-get-idx label-arities depth)
+                          1)])
+           (ctl-br depth (if (= arity 1) (car rem-stack) #f) locals 1))
+         (ctl-ok rem-stack locals 1))]
+
+    [(ins-block? ins)
+     (define rty (ins-block-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define res (eval-seq-1step (ins-block-body ins) stack locals env-fns (cons arity label-arities) n-params tail-pos? in-loop?))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) stack) stack)
+                    (ctl-br-locals res)
+                    1)
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+       [else res])]
+
+    [(ins-loop? ins)
+     ;; Only unfold a single top-level loop in tail position (no nested loops or trailing work)
+     (if (or in-loop? (not tail-pos?))
+         (ctl-exn 'unsupported 1)
+         (let ([res (eval-seq-1step (ins-loop-body ins) stack locals env-fns (cons 0 label-arities) n-params #t #t)])
+           (cond
+             [(ctl-ok? res) res]
+             [(ctl-br? res)
+              (if (= (ctl-br-depth res) 0)
+                  (ctl-step-loop (take-first-n (ctl-br-locals res) n-params))
+                  (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+             [else res])))]
+
+    [(ins-if? ins)
+     (define cond-val (car stack))
+     (define rem-stack (cdr stack))
+     (define rty (ins-if-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define next-arities (cons arity label-arities))
+     (define res
+       (if (i32->bool cond-val)
+           (eval-seq-1step (ins-if-then-body ins) rem-stack locals env-fns next-arities n-params tail-pos? in-loop?)
+           (eval-seq-1step (ins-if-else-body ins) rem-stack locals env-fns next-arities n-params tail-pos? in-loop?)))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) rem-stack) rem-stack)
+                    (ctl-br-locals res)
+                    1)
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+       [else res])]
+
+    [(ins-try-table? ins)
+     (define rty (ins-try-table-result-type ins))
+     (define arity (if (eq? rty 'void) 0 1))
+     (define res (eval-seq-1step (ins-try-table-body ins) stack locals env-fns (cons arity label-arities) n-params tail-pos? in-loop?))
+     (cond
+       [(ctl-ok? res) res]
+       [(ctl-br? res)
+        (if (= (ctl-br-depth res) 0)
+            (ctl-ok (if (= arity 1) (cons (ctl-br-val res) stack) stack)
+                    (ctl-br-locals res)
+                    1)
+            (ctl-br (- (ctl-br-depth res) 1) (ctl-br-val res) (ctl-br-locals res) 1))]
+       [(and (ctl-exn? res) (eq? (ctl-exn-kind res) 'shen-err))
+        (let find-catch ([cs (ins-try-table-catches ins)])
+          (cond
+            [(null? cs) res]
+            [(or (eq? (caar cs) '$shen_err) (eq? (caar cs) 'catch_all))
+             (ctl-br (cdar cs) '$g_nil locals 1)]
+            [else (find-catch (cdr cs))]))]
+       [else res])]
+
+    [(ins-call? ins)
+     (define target (ins-call-target ins))
+     (define callee (hash-ref env-fns target #f))
+     (cond
+       [(not callee) (ctl-exn 'unsupported 1)]
+       [(or (ins-call-tail? ins) tail-pos?)
+        (define n-cparams (length (wasm-func-params callee)))
+        (define popped (pop-n stack n-cparams))
+        (ctl-step-call target (car popped))]
+       [else (ctl-exn 'unsupported 1)])]
+
+    [else (ctl-exn 'unsupported 1)]))
+
+(define (seq-has-loop? instrs)
+  (ormap (lambda (ins)
+           (cond
+             [(ins-loop? ins) #t]
+             [(ins-block? ins) (seq-has-loop? (ins-block-body ins))]
+             [(ins-if? ins)
+              (or (seq-has-loop? (ins-if-then-body ins))
+                  (seq-has-loop? (ins-if-else-body ins)))]
+             [else #f]))
+         instrs))
+
+(define (symbolic-local-val ty)
+  (cond
+    [(eq? ty 'i32) (define-symbolic* v (bitvector 32)) v]
+    [(eq? ty 'i64) (define-symbolic* v (bitvector 64)) v]
+    [else (default-local-val ty)]))
+
+(define (eval-wasm-func-1step fn env-fns args)
+  (define n-params (length (wasm-func-params fn)))
+  (define has-loop? (seq-has-loop? (wasm-func-body fn)))
+  (define init-extra
+    (for/list ([l (in-list (wasm-func-locals fn))])
+      (if has-loop?
+          (symbolic-local-val (cdr l))
+          (default-local-val (cdr l)))))
+  (define init-locals (append args init-extra))
+  (define arity (if (eq? (wasm-func-result-type fn) 'void) 0 1))
+  (define res (eval-seq-1step (wasm-func-body fn) '() init-locals env-fns (list arity) n-params #t #f))
+  (cond
+    [(ctl-ok? res)
+     (outcome 'ok (if (pair? (ctl-ok-stack res)) (car (ctl-ok-stack res)) #f))]
+    [(ctl-ret? res)
+     (outcome 'ok (ctl-ret-val res))]
+    [(ctl-br? res)
+     (if (= (ctl-br-depth res) 0)
+         (outcome 'ok (ctl-br-val res))
+         (outcome 'trap #f))]
+    [(ctl-step-call? res)
+     (outcome 'step-call (cons (ctl-step-call-target res) (ctl-step-call-args res)))]
+    [(ctl-step-loop? res)
+     (outcome 'step-loop (ctl-step-loop-next-args res))]
+    [(ctl-exn? res)
+     (outcome (ctl-exn-kind res) #f)]
+    [else (outcome 'unsupported #f)]))
+</file>
+
+</files>
