@@ -87,6 +87,8 @@ export interface WasmFuncDef {
 export interface LowerWasmGCOptions {
   deepCalls?: boolean;
   redefinable?: boolean;
+  dynamicModule?: boolean;
+  resolveSymId?: (name: string) => number;
 }
 
 export interface L7_WasmGCModule {
@@ -94,9 +96,11 @@ export interface L7_WasmGCModule {
   optLevel: CompileOptLevel;
   deepCalls: boolean;
   redefinable: boolean;
+  dynamicModule?: boolean;
   redefinableFnNames: string[];
   zeroCapClosFnIdxs?: number[];
   symbols: string[];
+  symbolIds?: number[];
   strings: string[];
   imports: WasmImport[];
   functions: WasmFuncDef[];
@@ -185,6 +189,7 @@ export function makePass7LowerToWasmGC(
 ): Nanopass<L6_Program, L7_WasmGCModule> {
   const deepCalls = Boolean(options.deepCalls);
   const redefinable = Boolean(options.redefinable);
+  const isDyn = Boolean(options.dynamicModule);
 
   return {
     id: 'lower-wasmgc',
@@ -488,7 +493,8 @@ export function makePass7LowerToWasmGC(
         },
         IMP,
         symbols.length,
-        ERR_STR
+        ERR_STR,
+        isDyn
       );
 
       let tailCallInstructions = 0;
@@ -1101,7 +1107,7 @@ export function makePass7LowerToWasmGC(
               emit([OP.CALL, ...uleb128(IMP.INTERN)], 'call $host.intern');
               return;
             case 'set':
-              if (isO2 && !redefinable && args[0]?.tag === 'SymLit') {
+              if (isO2 && !redefinable && !isDyn && args[0]?.tag === 'SymLit') {
                 const sid = internSym(args[0].name);
                 emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], 'global.get $g_sym_vals');
                 emit([OP.I32_CONST, ...sleb128(sid)], `i32.const ${sid} ;; '${args[0].name}`);
@@ -1114,7 +1120,7 @@ export function makePass7LowerToWasmGC(
               emit([OP.CALL, ...uleb128(IMP.GLOBAL_SET)], 'call $host.global_set');
               return;
             case 'value':
-              if (isO2 && !redefinable && args[0]?.tag === 'SymLit') {
+              if (isO2 && !redefinable && !isDyn && args[0]?.tag === 'SymLit') {
                 const sid = internSym(args[0].name);
                 emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
                 emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '  global.get $g_sym_vals');
@@ -1126,7 +1132,7 @@ export function makePass7LowerToWasmGC(
                 emit([OP.END], 'end');
                 return;
               }
-              if (isO2 && !redefinable) {
+              if (isO2 && !redefinable && !isDyn) {
                 emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
                 emitAtom(args[0]);
                 emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.SYM)], '  ref.test $Sym');
@@ -1148,7 +1154,7 @@ export function makePass7LowerToWasmGC(
               return;
             case 'simple-error':
               emitAtom(args[0]);
-              if (isO2) {
+              if (isO2 && !isDyn) {
                 emit([OP.CALL, ...uleb128(RT.THROW_ERR)], 'call $rt_throw_err ;; native Wasm throw $shen_err');
               } else {
                 emit([OP.CALL, ...uleb128(IMP.SIMPLE_ERROR)], 'call $host.simple_error');
@@ -2652,14 +2658,49 @@ export function makePass7LowerToWasmGC(
         };
       });
 
+      if (isDyn) {
+        const initBytes: number[] = [
+          OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.NIL), OP.GLOBAL_SET, ...uleb128(G_NIL),
+          OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.BOOL), OP.GLOBAL_SET, ...uleb128(G_TRUE),
+          OP.LOCAL_GET, 2, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.BOOL), OP.GLOBAL_SET, ...uleb128(G_FALSE),
+        ];
+        for (let i = 0; i < symbols.length; i++) {
+          initBytes.push(
+            OP.LOCAL_GET, 3,
+            OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.VEC),
+            OP.I32_CONST, ...sleb128(i),
+            OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC),
+            OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.SYM),
+            OP.GLOBAL_SET, ...uleb128(SYM_GLOBAL_BASE + i)
+          );
+        }
+        initBytes.push(OP.END);
+        auxFuncs.push({
+          name: '$js_init_singletons',
+          watName: '$js_init_singletons',
+          exportName: '$init_singletons',
+          kind: 'bridge',
+          params: [EQ, EQ, EQ, EQ],
+          results: [],
+          watParams: ['(param $nil eqref)', '(param $t eqref)', '(param $f eqref)', '(param $syms eqref)'],
+          watResults: [],
+          locals: [],
+          bodyBytes: initBytes,
+          watLines: [';; binds $g_nil, $g_true, $g_false, and all $sym_i globals to host kernel singletons'],
+          referencedAsFuncref: false,
+        });
+      }
+
       return {
         lang: 'L7: WasmGC-IR',
         optLevel: prog.optLevel,
         deepCalls,
         redefinable,
+        dynamicModule: isDyn,
         redefinableFnNames,
         zeroCapClosFnIdxs,
         symbols,
+        symbolIds: options.resolveSymId ? symbols.map((s) => options.resolveSymId!(s)) : undefined,
         strings,
         imports,
         functions: [...rtFuncs, ...userFuncs, ...workerFuncs, ...f64WorkerFuncs, ...auxFuncs],
@@ -2741,7 +2782,8 @@ function buildRuntimeFunctions(
   G: RuntimeGlobals,
   IMP: Record<string, number>,
   symbolCount: number,
-  ERR_STR: Record<string, number>
+  ERR_STR: Record<string, number>,
+  isDyn = false
 ): WasmFuncDef[] {
   const { G_NIL, G_TRUE, G_FALSE, G_UNWIND, G_FUEL, G_STACK, G_SEG_HEAD, G_SEG_TAIL, G_PENDING, SYM_GLOBAL_BASE, dynGlobalBase, dynCount } = G;
   const EQ = [VAL.EQREF];
@@ -3072,20 +3114,23 @@ function buildRuntimeFunctions(
   );
 
   // Native Wasm 3.0 throw helper for simple-error (zero JS call when msg is $Str!)
+  // In dynamic modules, route through host.simple_error so the kernel's $err_tag is thrown.
   const rtThrowErr = mk(
     '$rt_throw_err', 'runtime', undefined, [EQ], [EQ], ['(param $msg eqref)'], ['(result eqref)'], [],
-    [
-      OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.STR),
-      OP.IF, VAL.EXTERNREF,
-        OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.STR), OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.STR), 0,
-      OP.ELSE,
-        OP.LOCAL_GET, 0, OP.CALL, ...uleb128(IMP.VAL_TO_STR),
-        OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.STR), OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.STR), 0,
-      OP.END,
-      OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.ERR),
-      OP.THROW, ...uleb128(TAG_IDX.SHEN_ERR),
-    ],
-    [';; wraps message in $Err and throws native Wasm tag $shen_err']
+    isDyn
+      ? [OP.LOCAL_GET, 0, OP.CALL, ...uleb128(IMP.SIMPLE_ERROR)]
+      : [
+          OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.STR),
+          OP.IF, VAL.EXTERNREF,
+            OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.STR), OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.STR), 0,
+          OP.ELSE,
+            OP.LOCAL_GET, 0, OP.CALL, ...uleb128(IMP.VAL_TO_STR),
+            OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.STR), OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.STR), 0,
+          OP.END,
+          OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.ERR),
+          OP.THROW, ...uleb128(TAG_IDX.SHEN_ERR),
+        ],
+    [isDyn ? ';; routes error through host.simple_error for kernel $err_tag' : ';; wraps message in $Err and throws native Wasm tag $shen_err']
   );
 
   const rtThrowStrId = mk(
@@ -3716,10 +3761,11 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
       OP.END,
     ];
+    const singletonMut = mod.dynamicModule ? 0x01 : 0x00;
     const globalEntries: number[][] = [
-      [VAL.REF, ...sleb128(TYPE_IDX.NIL), 0x00, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.NIL), OP.END],
-      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), 0x00, OP.I32_CONST, 1, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
-      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), 0x00, OP.I32_CONST, 0, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
+      [VAL.REF, ...sleb128(TYPE_IDX.NIL), singletonMut, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.NIL), OP.END],
+      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 1, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
+      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 0, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
       [VAL.REF, ...sleb128(TYPE_IDX.UNWIND), 0x00, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.UNWIND), OP.END],
       [VAL.I32, 0x01, OP.I32_CONST, ...sleb128(512), OP.END],
       nullFrameGlobal(), // G_STACK
@@ -3728,9 +3774,10 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       nullFrameGlobal(), // G_PENDING
     ];
     for (let i = 0; i < mod.symbols.length; i++) {
+      const symId = mod.symbolIds ? (mod.symbolIds[i] ?? i) : i;
       globalEntries.push([
-        VAL.REF, ...sleb128(TYPE_IDX.SYM), 0x00,
-        OP.I32_CONST, ...sleb128(i),
+        VAL.REF, ...sleb128(TYPE_IDX.SYM), singletonMut,
+        OP.I32_CONST, ...sleb128(symId),
         OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.SYM),
         OP.END,
       ]);

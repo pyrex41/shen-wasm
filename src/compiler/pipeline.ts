@@ -33,6 +33,8 @@ export interface CompileOptions {
   optLevel?: CompileOptLevel;
   deepCalls?: boolean;
   redefinable?: boolean;
+  dynamicModule?: boolean;
+  resolveSymId?: (name: string) => number;
 }
 
 export interface CompilationResult {
@@ -109,7 +111,15 @@ export function compileKLambdaToWasmGC(
     snapshots.push(r6.snapshot);
 
     stage = 'Pass 7: Lower to WasmGC IR';
-    const r7 = runNanopass(makePass7LowerToWasmGC({ deepCalls, redefinable }), r6.output);
+    const r7 = runNanopass(
+      makePass7LowerToWasmGC({
+        deepCalls,
+        redefinable,
+        dynamicModule: options.dynamicModule,
+        resolveSymId: options.resolveSymId,
+      }),
+      r6.output
+    );
     snapshots.push(r7.snapshot);
 
     stage = 'Pass 8: Emit WasmGC Binary & WAT';

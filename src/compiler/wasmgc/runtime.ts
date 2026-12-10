@@ -6,6 +6,7 @@
  */
 
 import type { L8_WasmGCArtifact } from './lower';
+import { compileKLambdaToWasmGC } from '../pipeline';
 
 export type WasmVal = unknown;
 
@@ -399,6 +400,126 @@ export async function instantiateWasmGC(
     body: WasmVal;
     ast: DynAst;
     compiled?: (...args: WasmVal[]) => WasmVal;
+  }
+
+  function klValToSource(v: WasmVal): string | null {
+    const tag = exp.$tag(v);
+    if (tag === 0) return '()';
+    if (tag === 1) return 'true';
+    if (tag === 2) return 'false';
+    if (tag === 3 || tag === 4) {
+      const n = exp.$get_float(v);
+      return Number.isFinite(n) ? String(n) : null;
+    }
+    if (tag === 5) {
+      const name = getSymName(v);
+      if (name.length === 0 || /[\s()[\]";]/.test(name)) return null;
+      return name;
+    }
+    if (tag === 6) {
+      const s = exp.$get_str(v);
+      if (s.includes('"')) return null;
+      return `"${s}"`;
+    }
+    if (tag === 7) {
+      const parts: string[] = [];
+      let cur = v;
+      while (exp.$tag(cur) === 7) {
+        const part = klValToSource(exp.$cons_hd(cur));
+        if (part === null) return null;
+        parts.push(part);
+        cur = exp.$cons_tl(cur);
+      }
+      if (exp.$tag(cur) !== 0) return null; // improper list
+      return `(${parts.join(' ')})`;
+    }
+    return null;
+  }
+
+  function compileDynDefunToWasmGC(
+    fnName: string,
+    params: string[],
+    bodyNode: WasmVal
+  ): ((...args: WasmVal[]) => WasmVal) | undefined {
+    if (fnName.length === 0 || /[\s()[\]";]/.test(fnName)) return undefined;
+    for (const p of params) {
+      if (p.length === 0 || /[\s()[\]";]/.test(p)) return undefined;
+    }
+    const bodySrc = klValToSource(bodyNode);
+    if (bodySrc === null) return undefined;
+    const klSource = `(defun ${fnName} (${params.join(' ')}) ${bodySrc})`;
+    const res = compileKLambdaToWasmGC(klSource, {
+      optLevel: 'O2',
+      deepCalls: true,
+      dynamicModule: true,
+      resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
+    });
+    if (!res.ok || !res.artifact || !res.artifact.valid) return undefined;
+    const dynArtifact = res.artifact;
+    const dynStrCache: Array<WasmVal | undefined> = new Array(dynArtifact.strings.length);
+    const dynKernelImports: Record<string, (...args: WasmVal[]) => WasmVal> = {};
+    for (const extName of Object.keys(dynArtifact.externalFns)) {
+      dynKernelImports[extName] = (...args: WasmVal[]) => {
+        const dyn = dynamicFns.get(extName);
+        if (dyn) return invokeDynamicDefun(dyn, args);
+        const kfn = exp[`fn:${extName}`];
+        if (typeof kfn === 'function') {
+          const fn = kfn as (...a: WasmVal[]) => WasmVal;
+          const arity = fn.length;
+          if (args.length === arity) return runWithDrive(() => fn(...args));
+          const invokeCompiled = (curArgs: WasmVal[]): WasmVal => {
+            if (curArgs.length < arity) {
+              return makeEvalClosure((nextArg: WasmVal) => invokeCompiled([...curArgs, nextArg]));
+            }
+            let r = runWithDrive(() => fn(...curArgs.slice(0, arity)));
+            for (let i = arity; i < curArgs.length; i++) r = applyCallable(r, curArgs[i]);
+            return r;
+          };
+          return invokeCompiled(args);
+        }
+        raiseShenError(`undefined function: ${extName}`);
+      };
+    }
+    const dynImports = {
+      host: {
+        ...hostImports.host,
+        const_str: (idx: number) => {
+          if (dynStrCache[idx] === undefined) {
+            dynStrCache[idx] = exp.$make_str(dynArtifact.strings[idx] ?? '');
+          }
+          return dynStrCache[idx];
+        },
+      },
+      ...(Object.keys(dynKernelImports).length > 0 ? { kernel: dynKernelImports } : {}),
+    };
+    try {
+      const dynMod = new WebAssembly.Module(dynArtifact.binary as BufferSource);
+      const dynInst = new WebAssembly.Instance(dynMod, dynImports as WebAssembly.Imports);
+      const dynExp = dynInst.exports as unknown as BridgeExports & {
+        $init_singletons?: (nil: WasmVal, t: WasmVal, f: WasmVal, syms: WasmVal) => void;
+      };
+      if (typeof dynExp.$init_singletons === 'function') {
+        const symsVec = exp.$make_vec(dynArtifact.symbols.length);
+        for (let i = 0; i < dynArtifact.symbols.length; i++) {
+          exp.$vec_set(symsVec, i, internSymbol(dynArtifact.symbols[i]));
+        }
+        dynExp.$init_singletons(exp.$get_nil(), exp.$get_bool(1), exp.$get_bool(0), symsVec);
+      }
+      const exportedFn = dynExp[`fn:${fnName}`];
+      if (typeof exportedFn !== 'function') return undefined;
+      const wasmFn = exportedFn as (...args: WasmVal[]) => WasmVal;
+      return (...args: WasmVal[]) => {
+        const saved = dynExp.$drive_enter();
+        try {
+          return dynExp.$drive_exit(wasmFn(...args), saved);
+        } catch (e) {
+          dynExp.$drive_abort(saved);
+          throw e;
+        }
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   function compileDynDefun(fnName: string, params: string[], ast: DynAst): ((...args: WasmVal[]) => WasmVal) | undefined {
@@ -953,7 +1074,8 @@ export async function instantiateWasmGC(
           const fnName = getSymName(list[1]);
           const params = listToArray(list[2]).map((p) => getSymName(p));
           const ast = extractDynAst(list[3]);
-          const def: DynDefun = { params, body: list[3], ast, compiled: compileDynDefun(fnName, params, ast) };
+          const compiled = compileDynDefunToWasmGC(fnName, params, list[3]) ?? compileDynDefun(fnName, params, ast);
+          const def: DynDefun = { params, body: list[3], ast, compiled };
           dynamicFns.set(fnName, def);
           const slot = dynSlotByName.get(fnName);
           if (slot !== undefined) {
