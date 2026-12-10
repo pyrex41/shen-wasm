@@ -41,6 +41,12 @@
   Src DeepCalls? Redef? ->
     (wasmgc.compile-kl-forms (kl.read-all-str Src) DeepCalls? Redef?))
 
+(define wasmgc.compile-dyn-kl
+  Src ->
+    (let Forms (kl.read-all-str Src)
+         L6 (passes.run-all Forms)
+      (lower.compile-l6-dyn L6)))
+
 (define wasmgc.compile-files
   InPaths OutPath DeepCalls? Redef? ->
     (let Forms (wasmgc.read-kl-files-h InPaths [])

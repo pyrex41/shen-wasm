@@ -40,6 +40,7 @@
 (define l.ctx-err-ids   Ctx -> (<-address Ctx 13))
 (define l.ctx-zclos-map Ctx -> (<-address Ctx 14))
 (define l.ctx-zclos-fns Ctx -> (<-address Ctx 15))
+(define l.ctx-dyn?      Ctx -> (<-address Ctx 16))
 
 (define l.intern-zero-cap-closure
   Ctx TargetIdx ->
@@ -691,6 +692,12 @@
                     (w.emit1 B (w.op-else))
                       (l.emit-atoms F Args)
                       (w.emit-u B (w.op-call) TargetIdx)
+                      (if (l.ctx-dyn? Ctx)
+                          (do (w.emit-u B (w.op-global-get) (w.g-fuel))
+                              (w.emit-s B (w.op-i32-const) 1)
+                              (w.emit1 B (w.op-i32-add))
+                              (w.emit-u B (w.op-global-set) (w.g-fuel)))
+                          true)
                     (w.emit1 B (w.op-end)))))
 
 (define l.emit-direct-call
@@ -1330,23 +1337,28 @@
   Ctx Out ->
     (do
       (let B (bb.new 48)
-        (do (w.emit-u B (w.op-local-get) 0) (w.emit-gc-s B (w.gc-ref-test) (w.ty-str))
-            (w.emit2 B (w.op-if) (w.val-externref))
-              (w.emit-u B (w.op-local-get) 0) (w.emit-gc-s B (w.gc-ref-cast) (w.ty-str)) (w.emit-gc-uu B (w.gc-struct-get) (w.ty-str) 0)
-            (w.emit1 B (w.op-else))
-              (w.emit-u B (w.op-local-get) 0) (w.emit-u B (w.op-call) (w.imp-val-to-str))
-              (w.emit-gc-s B (w.gc-ref-cast) (w.ty-str)) (w.emit-gc-uu B (w.gc-struct-get) (w.ty-str) 0)
-            (w.emit1 B (w.op-end))
-            (w.emit-gc-u B (w.gc-struct-new) (w.ty-err))
-            (w.emit-u B (w.op-throw) (w.tag-shen-err))
+        (do (if (l.ctx-dyn? Ctx)
+                (do (w.emit-u B (w.op-local-get) 0)
+                    (w.emit-u B (w.op-call) (w.imp-simple-error)))
+                (do (w.emit-u B (w.op-local-get) 0) (w.emit-gc-s B (w.gc-ref-test) (w.ty-str))
+                    (w.emit2 B (w.op-if) (w.val-externref))
+                      (w.emit-u B (w.op-local-get) 0) (w.emit-gc-s B (w.gc-ref-cast) (w.ty-str)) (w.emit-gc-uu B (w.gc-struct-get) (w.ty-str) 0)
+                    (w.emit1 B (w.op-else))
+                      (w.emit-u B (w.op-local-get) 0) (w.emit-u B (w.op-call) (w.imp-val-to-str))
+                      (w.emit-gc-s B (w.gc-ref-cast) (w.ty-str)) (w.emit-gc-uu B (w.gc-struct-get) (w.ty-str) 0)
+                    (w.emit1 B (w.op-end))
+                    (w.emit-gc-u B (w.gc-struct-new) (w.ty-err))
+                    (w.emit-u B (w.op-throw) (w.tag-shen-err))))
             (w.emit1 B (w.op-end))
             (vb.push Out (l.mk-wfunc "" [eqref] [eqref] [] B false))))
       (let B (bb.new 16)
         (do (w.emit-u B (w.op-local-get) 0)
             (w.emit-u B (w.op-call) (w.imp-const-str))
-            (w.emit-gc-s B (w.gc-ref-cast) (w.ty-str)) (w.emit-gc-uu B (w.gc-struct-get) (w.ty-str) 0)
-            (w.emit-gc-u B (w.gc-struct-new) (w.ty-err))
-            (w.emit-u B (w.op-throw) (w.tag-shen-err))
+            (if (l.ctx-dyn? Ctx)
+                (w.emit-u B (w.op-call) (w.imp-simple-error))
+                (do (w.emit-gc-s B (w.gc-ref-cast) (w.ty-str)) (w.emit-gc-uu B (w.gc-struct-get) (w.ty-str) 0)
+                    (w.emit-gc-u B (w.gc-struct-new) (w.ty-err))
+                    (w.emit-u B (w.op-throw) (w.tag-shen-err))))
             (w.emit1 B (w.op-end))
             (vb.push Out (l.mk-wfunc "" [i32] [eqref] [] B false))))
       (let B (bb.new 64)
@@ -1681,11 +1693,11 @@
   B V I N -> (do (bb.uleb128 B (vb.get V I)) (l.emit-uleb-vb B V (+ I 1) N)))
 
 (define l.emit-sym-globals
-  _ I N -> true where (>= I N)
-  S I N ->
-    (do (w.emit-ref-null-ty S (w.ty-sym)) (bb.push S 0)
+  _ I N _ -> true where (>= I N)
+  S I N Mut ->
+    (do (w.emit-ref-null-ty S (w.ty-sym)) (bb.push S Mut)
         (w.emit-s S (w.op-i32-const) I) (w.emit-gc-u S (w.gc-struct-new) (w.ty-sym)) (w.emit1 S (w.op-end))
-        (l.emit-sym-globals S (+ I 1) N)))
+        (l.emit-sym-globals S (+ I 1) N Mut)))
 
 (define l.emit-dyn-globals
   _ I N -> true where (>= I N)
@@ -1705,21 +1717,22 @@
         (l.emit-zclos-globals S ZClosFns (+ I 1) N)))
 
 (define l.build-global-section
-  SymCount DynCount ZClosFns ->
+  SymCount DynCount ZClosFns Dyn? ->
     (let S (bb.new 512)
          ZCount (vb.len ZClosFns)
+         SingMut (if Dyn? 1 0)
       (do
         (bb.uleb128 S (+ (+ (+ (w.g-base-count) SymCount) DynCount) ZCount))
-        (w.emit-ref-null-ty S (w.ty-nil)) (bb.push S 0) (w.emit-gc-u S (w.gc-struct-new) (w.ty-nil)) (w.emit1 S (w.op-end))
-        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S 0) (w.emit-s S (w.op-i32-const) 1) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
-        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S 0) (w.emit-s S (w.op-i32-const) 0) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
+        (w.emit-ref-null-ty S (w.ty-nil)) (bb.push S SingMut) (w.emit-gc-u S (w.gc-struct-new) (w.ty-nil)) (w.emit1 S (w.op-end))
+        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S SingMut) (w.emit-s S (w.op-i32-const) 1) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
+        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S SingMut) (w.emit-s S (w.op-i32-const) 0) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-unwind)) (bb.push S 0) (w.emit-gc-u S (w.gc-struct-new) (w.ty-unwind)) (w.emit1 S (w.op-end))
         (bb.push S (w.val-i32)) (bb.push S 1) (w.emit-s S (w.op-i32-const) 2048) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
-        (l.emit-sym-globals S 0 SymCount)
+        (l.emit-sym-globals S 0 SymCount SingMut)
         (l.emit-dyn-globals S 0 DynCount)
         (l.emit-zclos-globals S ZClosFns 0 ZCount)
         S)))
@@ -1912,8 +1925,33 @@
   Dst Src I N -> true where (>= I N)
   Dst Src I N -> (do (vb.push Dst (vb.get Src I)) (l.append-vb Dst Src (+ I 1) N)))
 
-(define lower.compile-l6
-  L6Prog DeepCalls? Redef? ->
+(define l.emit-init-syms
+  _ I N -> true where (>= I N)
+  B I N ->
+    (do (w.emit-u B (w.op-local-get) 3)
+        (w.emit-gc-s B (w.gc-ref-cast) (w.ty-vec))
+        (w.emit-s B (w.op-i32-const) I)
+        (w.emit-gc-u B (w.gc-array-get) (w.ty-vec))
+        (w.emit-gc-s B (w.gc-ref-cast) (w.ty-sym))
+        (w.emit-u B (w.op-global-set) (+ (w.g-base-count) I))
+        (l.emit-init-syms B (+ I 1) N)))
+
+(define l.build-init-singletons
+  SymCount ->
+    (let B (bb.new (+ 48 (* SymCount 16)))
+      (do (w.emit-u B (w.op-local-get) 0) (w.emit-gc-s B (w.gc-ref-cast) (w.ty-nil)) (w.emit-u B (w.op-global-set) (w.g-nil))
+          (w.emit-u B (w.op-local-get) 1) (w.emit-gc-s B (w.gc-ref-cast) (w.ty-bool)) (w.emit-u B (w.op-global-set) (w.g-true))
+          (w.emit-u B (w.op-local-get) 2) (w.emit-gc-s B (w.gc-ref-cast) (w.ty-bool)) (w.emit-u B (w.op-global-set) (w.g-false))
+          (l.emit-init-syms B 0 SymCount)
+          (w.emit1 B (w.op-end))
+          (l.mk-wfunc "$init_singletons" [eqref eqref eqref eqref eqref] [] [] B false))))
+
+(define l.ext-pairs-to-lists
+  [] -> []
+  [[Name | Arity] | Rest] -> [[(str Name) Arity] | (l.ext-pairs-to-lists Rest)])
+
+(define lower.compile-l6-impl
+  L6Prog DeepCalls? Redef? Dyn? ->
     (let Fns (hd L6Prog)
          ExtPairs (hd (tl L6Prog))
          SymTbl (tbl.new 1024)
@@ -1929,7 +1967,7 @@
          ErrIds (l.preintern-errors StrTbl)
          ZClosMap (shen.dict 256)
          ZClosFns (vb.new 128)
-         Ctx (absvector 16)
+         Ctx (absvector 17)
       (do
                                   (address-> Ctx 0 DeepCalls?)
                                   (address-> Ctx 1 Redef?)
@@ -1947,6 +1985,7 @@
                                   (address-> Ctx 13 ErrIds)
                                   (address-> Ctx 14 ZClosMap)
                                   (address-> Ctx 15 ZClosFns)
+                                  (address-> Ctx 16 Dyn?)
                                   (l.register-ext-imports ExtPairs (w.imp-base-count) ExtIdx)
                                   (l.register-user-fns Fns UserBase UserIdx Redef? DynMap DynNames)
                                   (l.prescan-fns Ctx Fns)
@@ -1955,7 +1994,21 @@
                                       (l.build-runtime-funcs Ctx AllFns)
                                       (l.lower-user-fns Ctx Fns AllFns)
                                       (l.append-vb AllFns AuxFuncs 0 (vb.len AuxFuncs))
-                                      (lower.serialize Ctx ExtPairs AllFns))))))
+                                      (if Dyn?
+                                          (vb.push AllFns (l.build-init-singletons (tbl.len SymTbl)))
+                                          true)
+                                      [(lower.serialize Ctx ExtPairs AllFns)
+                                       (vb.to-list (<-address SymTbl 1))
+                                       (vb.to-list (<-address StrTbl 1))
+                                       (l.ext-pairs-to-lists ExtPairs)])))))
+
+(define lower.compile-l6
+  L6Prog DeepCalls? Redef? ->
+    (hd (lower.compile-l6-impl L6Prog DeepCalls? Redef? false)))
+
+(define lower.compile-l6-dyn
+  L6Prog ->
+    (lower.compile-l6-impl L6Prog true false true))
 
 (define lower.serialize
   Ctx ExtPairs AllFns ->
@@ -1993,7 +2046,7 @@
                                         (bb.push TagSec 0) (bb.uleb128 TagSec OvTagTy)
                                         (bb.section Out (w.sec-tag) TagSec)))
                                   (bb.section Out (w.sec-global)
-                                    (l.build-global-section (tbl.len (l.ctx-sym-tbl Ctx)) (vb.len (l.ctx-dyn-names Ctx)) (l.ctx-zclos-fns Ctx)))
+                                    (l.build-global-section (tbl.len (l.ctx-sym-tbl Ctx)) (vb.len (l.ctx-dyn-names Ctx)) (l.ctx-zclos-fns Ctx) (l.ctx-dyn? Ctx)))
                                   (let ExpSec (bb.new 1024)
                                     (do (bb.uleb128 ExpSec (vb.len ExpVB))
                                         (l.emit-exports-h ExpSec ExpVB 0 (vb.len ExpVB))

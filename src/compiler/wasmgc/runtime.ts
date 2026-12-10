@@ -505,18 +505,69 @@ export async function instantiateWasmGC(
         .map(([, src]) => src);
       if (extras.length > 0) klSource = `${extras.join('\n')}\n${klSource}`;
     }
-    const res = compileKLambdaToWasmGC(klSource, {
-      optLevel: 'O2',
-      deepCalls: true,
-      dynamicModule: true,
-      resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
-    });
-    if (!res.ok || !res.artifact || !res.artifact.valid) return false;
-    const dynArtifact = res.artifact;
-    const dynStrCache: Array<WasmVal | undefined> = new Array(dynArtifact.strings.length);
+    let dynBinary: Uint8Array;
+    let dynSymbols: string[];
+    let dynStrings: string[];
+    let dynExternalFns: Record<string, number>;
+
+    const selfHostedCompile = exp['fn:wasmgc.compile-dyn-kl'];
+    if (typeof selfHostedCompile === 'function') {
+      try {
+        const tuple = runWithDrive(() =>
+          (selfHostedCompile as (src: WasmVal) => WasmVal)(exp.$make_str(klSource))
+        );
+        const bbVal = exp.$cons_hd(tuple);
+        const rest1 = exp.$cons_tl(tuple);
+        const symsList = exp.$cons_hd(rest1);
+        const rest2 = exp.$cons_tl(rest1);
+        const strsList = exp.$cons_hd(rest2);
+        const extList = exp.$cons_hd(exp.$cons_tl(rest2));
+
+        const len = Math.trunc(exp.$get_float(exp.$vec_get(bbVal, 1)));
+        const dataVec = exp.$vec_get(bbVal, 2);
+        dynBinary = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          dynBinary[i] = exp.$get_float(exp.$vec_get(dataVec, i)) & 0xff;
+        }
+
+        dynSymbols = [];
+        for (let cur = symsList; exp.$tag(cur) === 7; cur = exp.$cons_tl(cur)) {
+          dynSymbols.push(exp.$get_str(exp.$cons_hd(cur)));
+        }
+
+        dynStrings = [];
+        for (let cur = strsList; exp.$tag(cur) === 7; cur = exp.$cons_tl(cur)) {
+          dynStrings.push(exp.$get_str(exp.$cons_hd(cur)));
+        }
+
+        dynExternalFns = {};
+        for (let cur = extList; exp.$tag(cur) === 7; cur = exp.$cons_tl(cur)) {
+          const pair = exp.$cons_hd(cur);
+          const name = exp.$get_str(exp.$cons_hd(pair));
+          const arity = Math.trunc(exp.$get_float(exp.$cons_hd(exp.$cons_tl(pair))));
+          dynExternalFns[name] = arity;
+        }
+      } catch {
+        return false;
+      }
+    } else {
+      const res = compileKLambdaToWasmGC(klSource, {
+        optLevel: 'O2',
+        deepCalls: true,
+        dynamicModule: true,
+        resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
+      });
+      if (!res.ok || !res.artifact || !res.artifact.valid) return false;
+      dynBinary = res.artifact.binary;
+      dynSymbols = res.artifact.symbols;
+      dynStrings = res.artifact.strings;
+      dynExternalFns = res.artifact.externalFns;
+    }
+
+    const dynStrCache: Array<WasmVal | undefined> = new Array(dynStrings.length);
     const dynKernelImports: Record<string, (...args: WasmVal[]) => WasmVal> = {};
     const linkedDynDeps: string[] = [];
-    for (const [extName, extArity] of Object.entries(dynArtifact.externalFns)) {
+    for (const [extName, extArity] of Object.entries(dynExternalFns)) {
       const extDyn = dynamicFns.get(extName);
       if (extDyn && extDyn.wasmFn && extDyn.params.length === extArity) {
         dynKernelImports[extName] = extDyn.wasmFn;
@@ -556,7 +607,7 @@ export async function instantiateWasmGC(
         ...hostImports.host,
         const_str: (idx: number) => {
           if (dynStrCache[idx] === undefined) {
-            dynStrCache[idx] = exp.$make_str(dynArtifact.strings[idx] ?? '');
+            dynStrCache[idx] = exp.$make_str(dynStrings[idx] ?? '');
           }
           return dynStrCache[idx];
         },
@@ -564,15 +615,15 @@ export async function instantiateWasmGC(
       ...(Object.keys(dynKernelImports).length > 0 ? { kernel: dynKernelImports } : {}),
     };
     try {
-      const dynMod = new WebAssembly.Module(dynArtifact.binary as BufferSource);
+      const dynMod = new WebAssembly.Module(dynBinary as BufferSource);
       const dynInst = new WebAssembly.Instance(dynMod, dynImports as WebAssembly.Imports);
       const dynExp = dynInst.exports as unknown as BridgeExports & {
         $init_singletons?: (nil: WasmVal, t: WasmVal, f: WasmVal, syms: WasmVal, symVals: WasmVal) => void;
       };
       if (typeof dynExp.$init_singletons === 'function') {
-        const symsVec = exp.$make_vec(dynArtifact.symbols.length);
-        for (let i = 0; i < dynArtifact.symbols.length; i++) {
-          exp.$vec_set(symsVec, i, internSymbol(dynArtifact.symbols[i]));
+        const symsVec = exp.$make_vec(dynSymbols.length);
+        for (let i = 0; i < dynSymbols.length; i++) {
+          exp.$vec_set(symsVec, i, internSymbol(dynSymbols[i]));
         }
         dynExp.$init_singletons(exp.$get_nil(), exp.$get_bool(1), exp.$get_bool(0), symsVec, getSharedSymVals());
       }
