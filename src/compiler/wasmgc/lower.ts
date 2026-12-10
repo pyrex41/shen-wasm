@@ -48,7 +48,7 @@ export const TYPE_IDX = {
   VEC: 6,      // (array (mut eqref))
   ENV: 7,      // (array (mut eqref))
   FN1: 8,      // (func (param (ref null $Env) eqref) (result eqref))
-  CLOSURE: 9,  // (struct (field (ref null $Fn1)) (field (ref null $Env)))
+  CLOSURE: 9,  // (struct (field (ref $Fn1)) (field (ref null $Env)))
   ERR: 10,     // (struct (field externref))
   UNWIND: 11,  // (struct)
   FRAME: 12,   // (struct (field (ref null $Fn1)) (field (ref null $Env)) (field i32) (field (mut (ref null $Frame))))
@@ -4056,7 +4056,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [0x5e, VAL.EQREF, 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x60, 0x02, ...refNullType(TYPE_IDX.ENV), VAL.EQREF, 0x01, VAL.EQREF],
-      [0x5f, 0x02, ...refNullType(TYPE_IDX.FN1), 0x00, ...refNullType(TYPE_IDX.ENV), 0x00],
+      [0x5f, 0x02, ...(mod.dynamicModule ? refNullType(TYPE_IDX.FN1) : [VAL.REF, ...sleb128(TYPE_IDX.FN1)]), 0x00, ...refNullType(TYPE_IDX.ENV), 0x00],
       [0x5f, 0x01, VAL.EXTERNREF, 0x00],
       [0x5f, 0x00], // TYPE_IDX.UNWIND = 11
       [
@@ -4296,7 +4296,7 @@ function renderWAT(mod: L7_WasmGCModule): string {
     '    (type $Vec     (array (mut eqref)))',
     '    (type $Env     (array (mut eqref)))',
     '    (type $Fn1     (func (param (ref null $Env) eqref) (result eqref)))',
-    '    (type $Closure (struct (field (ref null $Fn1)) (field (ref null $Env))))',
+    `    (type $Closure (struct (field ${mod.dynamicModule ? '(ref null $Fn1)' : '(ref $Fn1)'}) (field (ref null $Env))))`,
     '    (type $Err     (struct (field externref)))',
     '    (type $Unwind  (struct))',
     '    (type $Frame   (struct (field (ref null $Fn1)) (field (ref null $Env)) (field i32) (field (mut (ref null $Frame)))))',
