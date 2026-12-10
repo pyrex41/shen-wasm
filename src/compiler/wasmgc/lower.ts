@@ -59,6 +59,8 @@ export const TAG_IDX = {
   I31_OVERFLOW: 1, // (tag $i31_overflow)
 } as const;
 
+const GC_BR_ON_CAST = 0x18;
+
 export interface WasmImport {
   module: string;
   name: string;
@@ -841,17 +843,29 @@ export function makePass7LowerToWasmGC(
               emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
               return;
             }
+            emit([OP.BLOCK, VAL.REF, ...sleb128(TYPE_IDX.CONS)], 'block (result (ref $Cons)) ;; br_on_cast fused cons check');
             emitAtom(arg);
-            emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CONS)], 'ref.test (ref $Cons)');
-            emit([OP.I32_EQZ], 'i32.eqz');
-            emit([OP.IF, 0x40], 'if ;; trap-free Shen error check');
+            emit([OP.GC_PREFIX, GC_BR_ON_CAST, 0x01, 0x00, HEAP.EQ, ...sleb128(TYPE_IDX.CONS)], '  br_on_cast 0 eqref (ref $Cons)');
+            emit([OP.DROP], '  drop');
             emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CONS)], `  i32.const ${ERR_STR.NOT_CONS}`);
             emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
             emit([OP.DROP], '  drop');
+            emit([OP.UNREACHABLE], '  unreachable');
             emit([OP.END], 'end');
-            emitAtom(arg);
-            emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CONS)], 'ref.cast (ref $Cons)');
             emit([OP.LOCAL_TEE, ...uleb128(cLoc)], `local.tee $cons_${sanitizeWatName(arg.name).slice(1)}`);
+            emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
+            return;
+          }
+          if (isO2) {
+            emit([OP.BLOCK, VAL.REF, ...sleb128(TYPE_IDX.CONS)], 'block (result (ref $Cons)) ;; br_on_cast fused cons check');
+            emitAtom(arg);
+            emit([OP.GC_PREFIX, GC_BR_ON_CAST, 0x01, 0x00, HEAP.EQ, ...sleb128(TYPE_IDX.CONS)], '  br_on_cast 0 eqref (ref $Cons)');
+            emit([OP.DROP], '  drop');
+            emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CONS)], `  i32.const ${ERR_STR.NOT_CONS}`);
+            emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+            emit([OP.DROP], '  drop');
+            emit([OP.UNREACHABLE], '  unreachable');
+            emit([OP.END], 'end');
             emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CONS), fieldIdx], `struct.get $Cons ${fieldIdx}`);
             return;
           }
@@ -1785,7 +1799,17 @@ export function makePass7LowerToWasmGC(
             }
             case 'ClosureCall': {
               const cLoc = getTmpClos();
-              if (c.callee.tag === 'VarRef') {
+              if (isO2) {
+                emit([OP.BLOCK, VAL.REF, ...sleb128(TYPE_IDX.CLOSURE)], 'block (result (ref $Closure)) ;; br_on_cast fused closure check');
+                emitAtom(c.callee);
+                emit([OP.GC_PREFIX, GC_BR_ON_CAST, 0x01, 0x00, HEAP.EQ, ...sleb128(TYPE_IDX.CLOSURE)], '  br_on_cast 0 eqref (ref $Closure)');
+                emit([OP.DROP], '  drop');
+                emit([OP.I32_CONST, ...sleb128(ERR_STR.NOT_CLOSURE)], `  i32.const ${ERR_STR.NOT_CLOSURE}`);
+                emit([OP.CALL, ...uleb128(RT.THROW_STR_ID)], '  call $rt_throw_str_id');
+                emit([OP.DROP], '  drop');
+                emit([OP.UNREACHABLE], '  unreachable');
+                emit([OP.END], 'end');
+              } else if (c.callee.tag === 'VarRef') {
                 emitAtom(c.callee);
                 emit([OP.GC_PREFIX, GC.REF_TEST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.test (ref $Closure)');
                 emit([OP.I32_EQZ], 'i32.eqz');
@@ -1795,6 +1819,7 @@ export function makePass7LowerToWasmGC(
                 emit([OP.DROP], '  drop');
                 emit([OP.END], 'end');
                 emitAtom(c.callee);
+                emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.cast (ref $Closure)');
               } else {
                 const chkLoc = allocLocal(`$clos_chk_${locals.length}`);
                 emitAtom(c.callee);
@@ -1807,8 +1832,8 @@ export function makePass7LowerToWasmGC(
                 emit([OP.DROP], '  drop');
                 emit([OP.END], 'end');
                 emit([OP.LOCAL_GET, ...uleb128(chkLoc)], 'local.get $clos_chk');
+                emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.cast (ref $Closure)');
               }
-              emit([OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.CLOSURE)], 'ref.cast (ref $Closure)');
               emit([OP.LOCAL_TEE, ...uleb128(cLoc)], 'local.tee $tmp_clos');
               emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 1], 'struct.get $Closure 1 ;; env');
               emitAtom(c.arg);
@@ -1971,6 +1996,40 @@ export function makePass7LowerToWasmGC(
               consCacheStack.pop();
               loopDepth--;
               emit([OP.END], 'end');
+            }
+          } else if (
+            isO2 &&
+            a.init.tag === 'MakeClosure' &&
+            a.body.tag === 'Halt' &&
+            a.body.expr.tag === 'ClosureCall' &&
+            a.body.expr.callee.tag === 'VarRef' &&
+            a.body.expr.callee.name === a.name &&
+            !(a.body.expr.arg.tag === 'VarRef' && a.body.expr.arg.name === a.name)
+          ) {
+            // Direct closure-call beta-reduction: skip $Closure allocation & call_ref
+            const targetIdx = userFnIdx.get(a.init.fnId);
+            if (targetIdx === undefined) throw new Error(`Codegen error: missing closure fn ${a.init.fnId}`);
+            if (a.init.captures.length === 0) {
+              emit([OP.REF_NULL, ...sleb128(TYPE_IDX.ENV)], 'ref.null $Env ;; beta-reduced closure');
+            } else {
+              for (const cap of a.init.captures) emitAtom(cap);
+              emit(
+                [OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(a.init.captures.length)],
+                `array.new_fixed $Env ${a.init.captures.length} ;; beta-reduced closure`
+              );
+            }
+            emitAtom(a.body.expr.arg);
+            if (a.body.expr.tail) {
+              tailCallInstructions++;
+              if (cfg.canUnwind && isDyn) {
+                emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
+                emit([OP.I32_CONST, 1], 'i32.const 1');
+                emit([OP.I32_ADD], 'i32.add');
+                emit([OP.GLOBAL_SET, ...uleb128(G_FUEL)], 'global.set $g_fuel');
+              }
+              emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(a.init.fnId)} ;; beta-reduced`);
+            } else {
+              emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(a.init.fnId)} ;; beta-reduced`);
             }
           } else {
             emitCExpr(a.init, false);

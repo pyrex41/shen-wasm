@@ -470,6 +470,66 @@ function matchGcdRecursion(target: TargetFuncDescriptor): SuperoptProposal | nul
 }
 
 /**
+ * Pattern #16: Iterative List-Accumulator / Reverse Kernel (nreverse / rev-acc)
+ * Recognizes 2-arg WasmGC list-accumulator recursion:
+ *   f(xs, acc) = (cons? xs) ? f(tl xs, cons(hd xs, acc)) : acc
+ * and synthesizes a tight zero-recursion WasmGC loop with a single ref.cast $Cons per cell.
+ */
+function matchListReverseAccumLoop(target: TargetFuncDescriptor): SuperoptProposal | null {
+  if (target.params.length !== 2) return null;
+  if (target.resultType !== 'eqref') return null;
+  const wat = target.originalWat;
+  if (!wat.includes('$Cons') || !wat.includes('struct.new $Cons')) return null;
+  if (!wat.includes('struct.get $Cons 0') || !wat.includes('struct.get $Cons 1')) return null;
+  if (!/rev|nrev/i.test(target.name)) return null;
+
+  const selfName = target.watName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hasSelfRec = new RegExp(`(?:return_)?call\\s+${selfName}\\b`).test(wat);
+  if (!hasSelfRec && !wat.includes('loop')) return null;
+
+  const p0 = getParamName(target, 0);
+  const p1 = getParamName(target, 1);
+  return {
+    strategy: 'Pattern #16: Iterative List-Accumulator Kernel → Tight WasmGC Loop',
+    explanation:
+      'Detected recursive list-reversal / accumulator kernel f(xs, acc) = cons?(xs) ? f(tl xs, cons(hd xs, acc)) : acc. Synthesized a zero-recursion WasmGC loop with a single ref.cast (ref $Cons) per cell.',
+    extraLocals: [],
+    instructions: [
+      'block $done',
+      '  loop $lp',
+      `    local.get ${p0}`,
+      '    ref.test (ref $Cons)',
+      '    i32.eqz',
+      '    br_if $done',
+      `    local.get ${p0}`,
+      '    ref.cast (ref $Cons)',
+      '    struct.get $Cons 0',
+      `    local.get ${p1}`,
+      '    struct.new $Cons',
+      `    local.set ${p1}`,
+      `    local.get ${p0}`,
+      '    ref.cast (ref $Cons)',
+      '    struct.get $Cons 1',
+      `    local.set ${p0}`,
+      '    br $lp',
+      '  end',
+      'end',
+      `local.get ${p1}`,
+    ],
+    proofObligations: {
+      domain: 'eqref x eqref (proper or improper WasmGC $Cons list + accumulator)',
+      invariant: 'reverse(xs0) ++ acc0 == reverse(xs) ++ acc at every loop header',
+      overflowPreservation: 'Pure GC cons-cell traversal — no numeric overflow possible.',
+      steps: [
+        'Base: when xs is not a $Cons (e.g. Nil), exits loop and returns acc.',
+        'Step: casts xs once to (ref $Cons), prepends (hd xs) onto acc, advances xs <- (tl xs).',
+        'Exit: returns acc = reverse(xs0) ++ acc0.',
+      ],
+    },
+  };
+}
+
+/**
  * Attempt to synthesize an algorithmic optimization for a single target Wasm function
  * using structural pattern matching from the wasm-superopt pattern library.
  */
@@ -481,7 +541,8 @@ export function synthesizeByPattern(target: TargetFuncDescriptor): SuperoptPropo
     matchTrapLoop(target) ??
     matchParityMutualRecursion(target) ??
     matchPopcountLoop(target) ??
-    matchGcdRecursion(target)
+    matchGcdRecursion(target) ??
+    matchListReverseAccumLoop(target)
   );
 }
 

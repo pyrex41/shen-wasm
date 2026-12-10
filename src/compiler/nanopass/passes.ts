@@ -744,6 +744,198 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
       }
     }
 
+    const ensureExt = (fnName: string, arity: number) => {
+      if (!defunArity.has(fnName) && externalFns[fnName] === undefined) {
+        externalFns[fnName] = arity;
+      }
+    };
+
+    const isKnownAtomLit = (e: L2_Expr): boolean =>
+      e.tag === 'Num' || e.tag === 'Str' || e.tag === 'Bool' || e.tag === 'Nil' || e.tag === 'SymLit';
+
+    const isKnownNonPvar = (e: L2_Expr): boolean =>
+      isKnownAtomLit(e) || (e.tag === 'PrimCall' && e.prim === 'cons' && e.args.length === 2);
+
+    const isAtomicL2 = (e: L2_Expr): boolean =>
+      isKnownAtomLit(e) || e.tag === 'VarRef' || e.tag === 'FnRef';
+
+    const isPureL2 = (e: L2_Expr): boolean => {
+      if (isAtomicL2(e) || e.tag === 'Lambda') return true;
+      if (e.tag === 'PrimCall' && e.prim === 'cons') return e.args.every(isPureL2);
+      return false;
+    };
+
+    const atomsEqual = (a: L2_Expr, b: L2_Expr): boolean => {
+      if (a.tag !== b.tag) return false;
+      switch (a.tag) {
+        case 'Num': return a.value === (b as typeof a).value;
+        case 'Str': return a.value === (b as typeof a).value;
+        case 'Bool': return a.value === (b as typeof a).value;
+        case 'Nil': return true;
+        case 'SymLit': return a.name === (b as typeof a).name;
+        default: return false;
+      }
+    };
+
+    const makeThaw = (k: L2_Expr): L2_Expr => {
+      if (k.tag === 'Lambda' && k.param.startsWith('_freeze_')) {
+        return k.body;
+      }
+      return { tag: 'PrimCall', prim: 'thaw', args: [k] };
+    };
+
+    const specializeProlog = (e: L2_Expr): L2_Expr => {
+      switch (e.tag) {
+        case 'Num':
+        case 'Str':
+        case 'Bool':
+        case 'Nil':
+        case 'SymLit':
+        case 'VarRef':
+        case 'FnRef':
+          return e;
+        case 'If':
+          return {
+            tag: 'If',
+            test: specializeProlog(e.test),
+            conseq: specializeProlog(e.conseq),
+            alt: specializeProlog(e.alt),
+          };
+        case 'Let':
+          return {
+            tag: 'Let',
+            name: e.name,
+            init: specializeProlog(e.init),
+            body: specializeProlog(e.body),
+          };
+        case 'Lambda':
+          return {
+            tag: 'Lambda',
+            param: e.param,
+            body: specializeProlog(e.body),
+          };
+        case 'TrapError':
+          return {
+            tag: 'TrapError',
+            body: specializeProlog(e.body),
+            handler: specializeProlog(e.handler),
+          };
+        case 'DynCall':
+          return {
+            tag: 'DynCall',
+            callee: specializeProlog(e.callee),
+            args: e.args.map(specializeProlog),
+          };
+        case 'PrimCall': {
+          const args = e.args.map(specializeProlog);
+          // Beta-reduce (thaw (lambda _freeze_N E)) -> E
+          if (e.prim === 'thaw' && args.length === 1 && args[0].tag === 'Lambda' && args[0].param.startsWith('_freeze_')) {
+            return args[0].body;
+          }
+          return { tag: 'PrimCall', prim: e.prim, args };
+        }
+        case 'DirectCall': {
+          const args = e.args.map(specializeProlog);
+
+          // (a) Eliminate shen.lazyderef on known non-pvar literals or cons cells:
+          //     A Prolog variable is always an absvector with shen.pvar at index 0.
+          if (e.fn === 'shen.lazyderef' && args.length === 2) {
+            const [x, p] = args;
+            if (isKnownNonPvar(x) && isPureL2(p)) {
+              return x;
+            }
+          }
+
+          // (b) Specialize shen.lzy= on statically known atom literals or cons spines.
+          if (e.fn === 'shen.lzy=' && args.length === 4) {
+            const [x, y, p, k] = args;
+
+            // Both sides are known atom literals -> constant fold unification
+            if (isKnownAtomLit(x) && isKnownAtomLit(y) && isPureL2(p)) {
+              return atomsEqual(x, y) ? makeThaw(k) : { tag: 'Bool', value: false };
+            }
+
+            // One side is a known atom literal -> inline (= lit other) + pvar check,
+            // eliminating cons? checks and generic shen.lzy= call.
+            if (isKnownAtomLit(x) || isKnownAtomLit(y)) {
+              const lit = isKnownAtomLit(x) ? x : y;
+              const other = isKnownAtomLit(x) ? y : x;
+              ensureExt('shen.pvar?', 1);
+              ensureExt('shen.bind!', 4);
+
+              const build = (otherRef: L2_Expr, pRef: L2_Expr, kRef: L2_Expr): L2_Expr => ({
+                tag: 'If',
+                test: { tag: 'PrimCall', prim: '=', args: [lit, otherRef] },
+                conseq: makeThaw(kRef),
+                alt: {
+                  tag: 'If',
+                  test: { tag: 'DirectCall', fn: 'shen.pvar?', args: [otherRef] },
+                  conseq: { tag: 'DirectCall', fn: 'shen.bind!', args: [otherRef, lit, pRef, kRef] },
+                  alt: { tag: 'Bool', value: false },
+                },
+              });
+
+              let res: L2_Expr;
+              const otherVar = isAtomicL2(other) ? null : rename('_u_val');
+              const pVar = isAtomicL2(p) ? null : rename('_u_p');
+              const kIsFreeze = k.tag === 'Lambda' && k.param.startsWith('_freeze_');
+              const kVar = isAtomicL2(k) || kIsFreeze ? null : rename('_u_k');
+
+              res = build(
+                otherVar ? { tag: 'VarRef', name: otherVar } : other,
+                pVar ? { tag: 'VarRef', name: pVar } : p,
+                kVar ? { tag: 'VarRef', name: kVar } : k,
+              );
+              if (kVar) res = { tag: 'Let', name: kVar, init: k, body: res };
+              if (pVar) res = { tag: 'Let', name: pVar, init: p, body: res };
+              if (otherVar) res = { tag: 'Let', name: otherVar, init: other, body: res };
+              return res;
+            }
+
+            // Both sides are statically known cons cells -> unroll one spine step
+            // without cons? checks and recursively specialize inner steps.
+            if (
+              x.tag === 'PrimCall' && x.prim === 'cons' && x.args.length === 2 &&
+              y.tag === 'PrimCall' && y.prim === 'cons' && y.args.length === 2
+            ) {
+              ensureExt('shen.lazyderef', 2);
+              const [h1, t1] = x.args;
+              const [h2, t2] = y.args;
+              const pVar = isAtomicL2(p) ? null : rename('_u_p');
+              const pRef: L2_Expr = pVar ? { tag: 'VarRef', name: pVar } : p;
+              const innerFreeze: L2_Expr = {
+                tag: 'Lambda',
+                param: rename('_freeze_'),
+                body: {
+                  tag: 'DirectCall',
+                  fn: 'shen.lzy=',
+                  args: [
+                    { tag: 'DirectCall', fn: 'shen.lazyderef', args: [t1, pRef] },
+                    { tag: 'DirectCall', fn: 'shen.lazyderef', args: [t2, pRef] },
+                    pRef,
+                    k,
+                  ],
+                },
+              };
+              const unrolled: L2_Expr = specializeProlog({
+                tag: 'DirectCall',
+                fn: 'shen.lzy=',
+                args: [
+                  { tag: 'DirectCall', fn: 'shen.lazyderef', args: [h1, pRef] },
+                  { tag: 'DirectCall', fn: 'shen.lazyderef', args: [h2, pRef] },
+                  pRef,
+                  innerFreeze,
+                ],
+              });
+              return pVar ? { tag: 'Let', name: pVar, init: p, body: unrolled } : unrolled;
+            }
+          }
+
+          return { tag: 'DirectCall', fn: e.fn, args };
+        }
+      }
+    };
+
     const defuns = prog.defuns.map((d) => {
       const env = new Map<string, string>();
       const params = d.params.map((p) => {
@@ -755,11 +947,11 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
         tag: 'Defun' as const,
         name: d.name,
         params,
-        body: resolve(d.body, env),
+        body: specializeProlog(resolve(d.body, env)),
       };
     });
 
-    const topExprs = prog.topExprs.map((e) => resolve(e, new Map()));
+    const topExprs = prog.topExprs.map((e) => specializeProlog(resolve(e, new Map())));
 
     return {
       lang: 'L2: KL-Alpha',
