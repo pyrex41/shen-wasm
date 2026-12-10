@@ -436,13 +436,54 @@ export async function instantiateWasmGC(
     return null;
   }
 
+  const DIRECT_KERNEL_LINK_SAFE = new Set<string>([
+    'shen.pvar?', 'shen.lazyderef', 'shen.bindv', 'shen.unwind',
+    'shen.gc', 'shen.decrement-ticket', 'shen.newpv', 'shen.ticket-number',
+    'shen.nextticket', 'shen.make-prolog-variable', 'shen.unlocked?',
+  ]);
   const pendingWasmBatch = new Set<string>();
+
+  // Tiny Shen 43.7 Prolog runtime helpers (~20 one-line defuns from prolog.kl).
+  // Bundled into dynamic WasmGC batches that use Prolog so unification/binding/deref
+  // run 100% in-module with zero Wasm<->JS crossings and full L2 inlining.
+  const PROLOG_HELPER_DEFS: ReadonlyArray<[string, string]> = [
+    ['shen.unlocked?', '(defun shen.unlocked? (V1901) (<-address V1901 1))'],
+    ['shen.pvar?', '(defun shen.pvar? (V2109) (and (absvector? V2109) (= (trap-error (<-address V2109 0) (lambda Z2110 shen.not-pvar)) shen.pvar)))'],
+    ['shen.lazyderef', '(defun shen.lazyderef (V2111 V2112) (if (shen.pvar? V2111) (let W2113 (<-address V2112 (<-address V2111 1)) (if (= W2113 shen.-null-) V2111 (shen.lazyderef W2113 V2112))) V2111))'],
+    ['shen.deref', '(defun shen.deref (V2114 V2115) (cond ((cons? V2114) (cons (shen.deref (hd V2114) V2115) (shen.deref (tl V2114) V2115))) (true (if (shen.pvar? V2114) (let W2116 (<-address V2115 (<-address V2114 1)) (if (= W2116 shen.-null-) V2114 (shen.deref W2116 V2115))) V2114))))'],
+    ['shen.bind!', '(defun shen.bind! (V2117 V2118 V2119 V2120) (let W2121 (shen.bindv V2117 V2118 V2119) (let W2122 (thaw V2120) (if (= W2122 false) (shen.unwind V2117 V2119 W2122) W2122))))'],
+    ['shen.bindv', '(defun shen.bindv (V2123 V2124 V2125) (address-> V2125 (<-address V2123 1) V2124))'],
+    ['shen.unwind', '(defun shen.unwind (V2126 V2127 V2128) (do (address-> V2127 (<-address V2126 1) shen.-null-) V2128))'],
+    ['shen.gc', '(defun shen.gc (V2140 V2141) (if (= V2141 false) (let W2142 (shen.ticket-number V2140) (do (shen.decrement-ticket W2142 V2140) V2141)) V2141))'],
+    ['shen.decrement-ticket', '(defun shen.decrement-ticket (V2143 V2144) (address-> V2144 1 (- V2143 1)))'],
+    ['shen.newpv', '(defun shen.newpv (V2145) (let W2146 (shen.ticket-number V2145) (let W2147 (shen.make-prolog-variable W2146) (let W2148 (shen.nextticket V2145 W2146) W2147))))'],
+    ['shen.ticket-number', '(defun shen.ticket-number (V2149) (<-address V2149 1))'],
+    ['shen.nextticket', '(defun shen.nextticket (V2150 V2151) (let W2152 (address-> V2150 V2151 shen.-null-) (address-> W2152 1 (+ V2151 1))))'],
+    ['shen.make-prolog-variable', '(defun shen.make-prolog-variable (V2153) (address-> (address-> (absvector 2) 0 shen.pvar) 1 V2153))'],
+    ['shen.incinfs', '(defun shen.incinfs () (set shen.*infs* (+ 1 (value shen.*infs*))))'],
+    ['shen.occurs-check?', '(defun shen.occurs-check? (V2191 V2192) (cond ((= V2191 V2192) true) ((cons? V2192) (or (shen.occurs-check? V2191 (hd V2192)) (shen.occurs-check? V2191 (tl V2192)))) (true false)))'],
+    ['shen.lzy=!', '(defun shen.lzy=! (V2167 V2168 V2169 V2170) (cond ((= V2167 V2168) (thaw V2170)) ((and (shen.pvar? V2167) (not (shen.occurs-check? V2167 (shen.deref V2168 V2169)))) (shen.bind! V2167 V2168 V2169 V2170)) ((and (shen.pvar? V2168) (not (shen.occurs-check? V2168 (shen.deref V2167 V2169)))) (shen.bind! V2168 V2167 V2169 V2170)) ((and (cons? V2167) (cons? V2168)) (shen.lzy=! (shen.lazyderef (hd V2167) V2169) (shen.lazyderef (hd V2168) V2169) V2169 (freeze (shen.lzy=! (shen.lazyderef (tl V2167) V2169) (shen.lazyderef (tl V2168) V2169) V2169 V2170)))) (true false)))'],
+    ['shen.lzy=', '(defun shen.lzy= (V2182 V2183 V2184 V2185) (cond ((= V2182 V2183) (thaw V2185)) ((shen.pvar? V2182) (shen.bind! V2182 V2183 V2184 V2185)) ((shen.pvar? V2183) (shen.bind! V2183 V2182 V2184 V2185)) ((and (cons? V2182) (cons? V2183)) (shen.lzy= (shen.lazyderef (hd V2182) V2184) (shen.lazyderef (hd V2183) V2184) V2184 (freeze (shen.lzy= (shen.lazyderef (tl V2182) V2184) (shen.lazyderef (tl V2183) V2184) V2184 V2185)))) (true false)))'],
+    ['return', '(defun return (V2204 V2205 V2206 V2207 V2208) (shen.deref V2204 V2205))'],
+    ['when', '(defun when (V2215 V2216 V2217 V2218 V2219) (if V2215 (thaw V2219) false))'],
+    ['is', '(defun is (V2220 V2221 V2222 V2223 V2224 V2225) (shen.lzy= (shen.lazyderef V2220 V2222) (shen.lazyderef V2221 V2222) V2222 V2225))'],
+    ['is!', '(defun is! (V2226 V2227 V2228 V2229 V2230 V2231) (shen.lzy=! (shen.lazyderef V2226 V2228) (shen.lazyderef V2227 V2228) V2228 V2231))'],
+    ['bind', '(defun bind (V2236 V2237 V2238 V2239 V2240 V2241) (shen.bind! V2236 V2237 V2238 V2241))'],
+    ['var?', '(defun var? (V2242 V2243 V2244 V2245 V2246) (if (shen.pvar? (shen.lazyderef V2242 V2243)) (thaw V2246) false))'],
+  ];
 
   function instantiateDynWasmBatch(
     entries: Array<{ fnName: string; def: DynDefun; source: string }>
   ): boolean {
     if (entries.length === 0) return false;
-    const klSource = entries.map((e) => e.source).join('\n');
+    let klSource = entries.map((e) => e.source).join('\n');
+    if (klSource.includes('shen.lazyderef') || klSource.includes('shen.newpv') || klSource.includes('shen.bind!')) {
+      const entryNames = new Set(entries.map((e) => e.fnName));
+      const extras = PROLOG_HELPER_DEFS
+        .filter(([name]) => !entryNames.has(name) && !dynamicFns.has(name))
+        .map(([, src]) => src);
+      if (extras.length > 0) klSource = `${extras.join('\n')}\n${klSource}`;
+    }
     const res = compileKLambdaToWasmGC(klSource, {
       optLevel: 'O2',
       deepCalls: true,
@@ -453,7 +494,14 @@ export async function instantiateWasmGC(
     const dynArtifact = res.artifact;
     const dynStrCache: Array<WasmVal | undefined> = new Array(dynArtifact.strings.length);
     const dynKernelImports: Record<string, (...args: WasmVal[]) => WasmVal> = {};
-    for (const extName of Object.keys(dynArtifact.externalFns)) {
+    for (const [extName, extArity] of Object.entries(dynArtifact.externalFns)) {
+      if (DIRECT_KERNEL_LINK_SAFE.has(extName) && !dynamicFns.has(extName)) {
+        const kfn = exp[`fn:${extName}`];
+        if (typeof kfn === 'function' && (kfn as (...a: WasmVal[]) => WasmVal).length === extArity) {
+          dynKernelImports[extName] = kfn as (...a: WasmVal[]) => WasmVal;
+          continue;
+        }
+      }
       dynKernelImports[extName] = (...args: WasmVal[]) => {
         const dyn = dynamicFns.get(extName);
         if (dyn) return invokeDynamicDefun(dyn, args);
