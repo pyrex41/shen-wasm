@@ -110,15 +110,33 @@ export async function instantiateWasmGC(
   const globalsById: WasmVal[] = new Array(artifact.symbols.length).fill(GLOBAL_UNSET);
   const symNameById: string[] = [...artifact.symbols];
 
+  const SHARED_SYM_VALS_CAP = 8192;
+  let sharedSymVals: WasmVal | null = null;
+  function getSharedSymVals(): WasmVal {
+    if (sharedSymVals === null) {
+      sharedSymVals = exp.$make_vec(SHARED_SYM_VALS_CAP);
+      for (let i = 0; i < Math.min(globalsById.length, SHARED_SYM_VALS_CAP); i++) {
+        const v = globalsById[i];
+        if (v !== undefined && v !== GLOBAL_UNSET) exp.$vec_set(sharedSymVals, i, v);
+      }
+    }
+    return sharedSymVals;
+  }
+
   function getGlobalFast(sym: WasmVal): WasmVal {
     if (exp.$tag(sym) === 5) {
       const id = exp.$get_sym_id(sym);
+      if (sharedSymVals !== null && id < SHARED_SYM_VALS_CAP) {
+        const sv = exp.$vec_get(sharedSymVals, id);
+        if (sv !== null && sv !== undefined) return sv;
+      }
       const v = globalsById[id];
       if (v !== undefined && v !== GLOBAL_UNSET) return v;
       const name = symNameById[id] ?? `sym#${id}`;
       if (!globals.has(name)) raiseShenError(`global variable ${name} has no value`);
       const mv = globals.get(name);
       globalsById[id] = mv;
+      if (sharedSymVals !== null && id < SHARED_SYM_VALS_CAP) exp.$vec_set(sharedSymVals, id, mv);
       return mv;
     }
     const name = getSymName(sym);
@@ -130,6 +148,7 @@ export async function instantiateWasmGC(
     if (exp.$tag(sym) === 5) {
       const id = exp.$get_sym_id(sym);
       globalsById[id] = val;
+      if (sharedSymVals !== null && id < SHARED_SYM_VALS_CAP) exp.$vec_set(sharedSymVals, id, val);
       const name = symNameById[id];
       if (name !== undefined) globals.set(name, val);
       return val;
@@ -539,14 +558,14 @@ export async function instantiateWasmGC(
       const dynMod = new WebAssembly.Module(dynArtifact.binary as BufferSource);
       const dynInst = new WebAssembly.Instance(dynMod, dynImports as WebAssembly.Imports);
       const dynExp = dynInst.exports as unknown as BridgeExports & {
-        $init_singletons?: (nil: WasmVal, t: WasmVal, f: WasmVal, syms: WasmVal) => void;
+        $init_singletons?: (nil: WasmVal, t: WasmVal, f: WasmVal, syms: WasmVal, symVals: WasmVal) => void;
       };
       if (typeof dynExp.$init_singletons === 'function') {
         const symsVec = exp.$make_vec(dynArtifact.symbols.length);
         for (let i = 0; i < dynArtifact.symbols.length; i++) {
           exp.$vec_set(symsVec, i, internSymbol(dynArtifact.symbols[i]));
         }
-        dynExp.$init_singletons(exp.$get_nil(), exp.$get_bool(1), exp.$get_bool(0), symsVec);
+        dynExp.$init_singletons(exp.$get_nil(), exp.$get_bool(1), exp.$get_bool(0), symsVec, getSharedSymVals());
       }
       for (const { fnName, def } of entries) {
         const exportedFn = dynExp[`fn:${fnName}`];

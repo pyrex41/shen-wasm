@@ -1108,30 +1108,34 @@ export function makePass7LowerToWasmGC(
               emit([OP.CALL, ...uleb128(IMP.INTERN)], 'call $host.intern');
               return;
             case 'set':
-              if (isO2 && !redefinable && !isDyn && args[0]?.tag === 'SymLit') {
-                const sid = internSym(args[0].name);
-                emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], 'global.get $g_sym_vals');
-                emit([OP.I32_CONST, ...sleb128(sid)], `i32.const ${sid} ;; '${args[0].name}`);
-                emitAtom(args[1]);
-                emit([OP.GC_PREFIX, GC.ARRAY_SET, ...uleb128(TYPE_IDX.VEC)], 'array.set $Vec');
-                emitAtom(args[1]);
-                return;
+              if (isO2 && !redefinable && args[0]?.tag === 'SymLit') {
+                const sid = options.resolveSymId ? options.resolveSymId(args[0].name) : internSym(args[0].name);
+                if (sid < 8192) {
+                  emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], 'global.get $g_sym_vals');
+                  emit([OP.I32_CONST, ...sleb128(sid)], `i32.const ${sid} ;; '${args[0].name}`);
+                  emitAtom(args[1]);
+                  emit([OP.GC_PREFIX, GC.ARRAY_SET, ...uleb128(TYPE_IDX.VEC)], 'array.set $Vec');
+                  emitAtom(args[1]);
+                  return;
+                }
               }
               emitAtom(args[0]); emitAtom(args[1]);
               emit([OP.CALL, ...uleb128(IMP.GLOBAL_SET)], 'call $host.global_set');
               return;
             case 'value':
-              if (isO2 && !redefinable && !isDyn && args[0]?.tag === 'SymLit') {
-                const sid = internSym(args[0].name);
-                emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
-                emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '  global.get $g_sym_vals');
-                emit([OP.I32_CONST, ...sleb128(sid)], `  i32.const ${sid} ;; '${args[0].name}`);
-                emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '  array.get $Vec');
-                emit([0xd6, ...uleb128(0)], '  br_on_non_null 0');
-                emitAtom(args[0]);
-                emit([OP.CALL, ...uleb128(IMP.GLOBAL_GET)], '  call $host.global_get');
-                emit([OP.END], 'end');
-                return;
+              if (isO2 && !redefinable && args[0]?.tag === 'SymLit') {
+                const sid = options.resolveSymId ? options.resolveSymId(args[0].name) : internSym(args[0].name);
+                if (sid < 8192) {
+                  emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
+                  emit([OP.GLOBAL_GET, ...uleb128(G_SYM_VALS)], '  global.get $g_sym_vals');
+                  emit([OP.I32_CONST, ...sleb128(sid)], `  i32.const ${sid} ;; '${args[0].name}`);
+                  emit([OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.VEC)], '  array.get $Vec');
+                  emit([0xd6, ...uleb128(0)], '  br_on_non_null 0');
+                  emitAtom(args[0]);
+                  emit([OP.CALL, ...uleb128(IMP.GLOBAL_GET)], '  call $host.global_get');
+                  emit([OP.END], 'end');
+                  return;
+                }
               }
               if (isO2 && !redefinable && !isDyn) {
                 emit([OP.BLOCK, VAL.EQREF], 'block (result eqref)');
@@ -2683,6 +2687,7 @@ export function makePass7LowerToWasmGC(
           OP.LOCAL_GET, 0, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.NIL), OP.GLOBAL_SET, ...uleb128(G_NIL),
           OP.LOCAL_GET, 1, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.BOOL), OP.GLOBAL_SET, ...uleb128(G_TRUE),
           OP.LOCAL_GET, 2, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.BOOL), OP.GLOBAL_SET, ...uleb128(G_FALSE),
+          OP.LOCAL_GET, 4, OP.GC_PREFIX, GC.REF_CAST, ...sleb128(TYPE_IDX.VEC), OP.GLOBAL_SET, ...uleb128(G_SYM_VALS),
         ];
         for (let i = 0; i < symbols.length; i++) {
           initBytes.push(
@@ -2700,13 +2705,13 @@ export function makePass7LowerToWasmGC(
           watName: '$js_init_singletons',
           exportName: '$init_singletons',
           kind: 'bridge',
-          params: [EQ, EQ, EQ, EQ],
+          params: [EQ, EQ, EQ, EQ, EQ],
           results: [],
-          watParams: ['(param $nil eqref)', '(param $t eqref)', '(param $f eqref)', '(param $syms eqref)'],
+          watParams: ['(param $nil eqref)', '(param $t eqref)', '(param $f eqref)', '(param $syms eqref)', '(param $sym_vals eqref)'],
           watResults: [],
           locals: [],
           bodyBytes: initBytes,
-          watLines: [';; binds $g_nil, $g_true, $g_false, and all $sym_i globals to host kernel singletons'],
+          watLines: [';; binds $g_nil, $g_true, $g_false, $g_sym_vals, and all $sym_i globals to host singletons'],
           referencedAsFuncref: false,
         });
       }
@@ -3812,7 +3817,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
     // G_SYM_VALS: in-Wasm $Vec global value table indexed by $Sym.id
     const symValsCap = Math.max(4096, mod.symbols.length * 2);
     globalEntries.push([
-      VAL.REF, ...sleb128(TYPE_IDX.VEC), 0x00,
+      VAL.REF, ...sleb128(TYPE_IDX.VEC), singletonMut,
       OP.I32_CONST, ...sleb128(symValsCap),
       OP.GC_PREFIX, GC.ARRAY_NEW_DEFAULT, ...uleb128(TYPE_IDX.VEC),
       OP.END,
