@@ -469,6 +469,9 @@ export async function instantiateWasmGC(
     'shen.pvar?', 'shen.lazyderef', 'shen.bindv', 'shen.unwind',
     'shen.gc', 'shen.decrement-ticket', 'shen.newpv', 'shen.ticket-number',
     'shen.nextticket', 'shen.make-prolog-variable', 'shen.unlocked?',
+    'not', 'empty?', 'symbol?', 'integer?', 'boolean?', 'vector?', 'tuple?',
+    'variable?', 'shen.unlock', 'shen.parse-failure?', 'shen.parse-failure',
+    'shen.incinfs', 'shen.infs', 'shen.sng?', 'shen.dbl?', 'shen.prolog-vector',
   ]);
   const pendingWasmBatch = new Set<string>();
   const batchDependents = new Map<string, Set<string>>();
@@ -506,6 +509,8 @@ export async function instantiateWasmGC(
     'shen.unlocked?', 'shen.pvar?', 'shen.lazyderef', 'shen.bindv', 'shen.unwind',
     'shen.gc', 'shen.decrement-ticket', 'shen.newpv', 'shen.ticket-number',
     'shen.nextticket', 'shen.make-prolog-variable', 'shen.incinfs',
+    'shen.deref', 'shen.occurs-check?', 'shen.bind!', 'shen.lzy=', 'shen.lzy=!',
+    'bind', 'is', 'is!', 'when', 'return', 'var?',
   ]);
   let prologHelperCache: Map<string, { wasmFn: (...args: WasmVal[]) => WasmVal; drivenFn: (...args: WasmVal[]) => WasmVal }> | null = null;
   let prologHelperInitFailed = false;
@@ -601,13 +606,14 @@ export async function instantiateWasmGC(
       const inst = new WebAssembly.Instance(mod, {
         host: {
           ...hostImports.host,
+          ...(exp.$err_tag ? { err_tag: exp.$err_tag } : {}),
           const_str: (idx: number) => {
             if (dynStrCache[idx] === undefined) dynStrCache[idx] = exp.$make_str(compiled.strings[idx] ?? '');
             return dynStrCache[idx];
           },
         },
         ...(Object.keys(dynKernelImports).length > 0 ? { kernel: dynKernelImports } : {}),
-      } as WebAssembly.Imports);
+      } as unknown as WebAssembly.Imports);
       const pExp = inst.exports as unknown as BridgeExports & {
         $init_singletons?: (nil: WasmVal, t: WasmVal, f: WasmVal, syms: WasmVal, symVals: WasmVal) => void;
       };
@@ -648,6 +654,7 @@ export async function instantiateWasmGC(
   // that tail-call the target function directly (zero JS eval_apply crossings for main kernel functions).
   const curryModuleByArity = new Map<number, WebAssembly.Module>();
   const etaClosureCache = new Map<string, WasmVal>();
+  const etaTablesByFn = new Map<string, Array<{ arity: number; tbl: WebAssembly.Table }>>();
 
   function getCurryModule(arity: number): WebAssembly.Module {
     const existing = curryModuleByArity.get(arity);
@@ -677,7 +684,12 @@ export async function instantiateWasmGC(
     const targetType = [0x60, ...encodeVec(targetParams), ...encodeVec([[VAL.EQREF]])]; // type 13
     const makeType = [0x60, ...encodeVec([]), ...encodeVec([[VAL.EQREF]])]; // type 14
     const typeSec = encodeVec([[0x4e, ...encodeVec(coreTypes)], targetType, makeType]);
-    const importSec = encodeVec([[...encodeName('target'), ...encodeName('f'), 0x00, ...uleb128(13)]]);
+    // Import 0: target.f (fallback JS trampoline, func type 13)
+    // Import 1: target.tbl (1-slot funcref table for direct Wasm-to-Wasm tail call once compiled)
+    const importSec = encodeVec([
+      [...encodeName('target'), ...encodeName('f'), 0x00, ...uleb128(13)],
+      [...encodeName('target'), ...encodeName('tbl'), 0x01, 0x70, 0x00, 0x01],
+    ]);
     // Func 0: imported target.f
     // Func 1..arity: step closures (type TYPE_IDX.FN1 = 8)
     // Func arity+1: $make (type 14)
@@ -703,12 +715,21 @@ export async function instantiateWasmGC(
         body.push(OP.GC_PREFIX, GC.ARRAY_NEW_FIXED, ...uleb128(TYPE_IDX.ENV), ...uleb128(s + 1));
         body.push(OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CLOSURE));
       } else {
-        // Final step: unpack arity - 1 args from $env + param 1, return_call 0
+        // Final step: if table[0] is non-null, direct return_call_indirect Wasm-to-Wasm; else return_call 0 (JS fallback)
+        body.push(OP.I32_CONST, 0, 0x25, 0x00, 0xd1); // i32.const 0; table.get 0; ref.is_null
+        body.push(OP.IF, VAL.EQREF);
         for (let j = 0; j < arity - 1; j++) {
           body.push(OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(j), OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV));
         }
         body.push(OP.LOCAL_GET, 1);
         body.push(OP.RETURN_CALL, ...uleb128(0));
+        body.push(OP.ELSE);
+        for (let j = 0; j < arity - 1; j++) {
+          body.push(OP.LOCAL_GET, 0, OP.I32_CONST, ...sleb128(j), OP.GC_PREFIX, GC.ARRAY_GET, ...uleb128(TYPE_IDX.ENV));
+        }
+        body.push(OP.LOCAL_GET, 1);
+        body.push(OP.I32_CONST, 0, 0x13, ...uleb128(13), 0x00); // i32.const 0; return_call_indirect (type 13) (table 0)
+        body.push(OP.END);
       }
       body.push(OP.END);
       codeEntries.push([...uleb128(body.length), ...body]);
@@ -738,9 +759,26 @@ export async function instantiateWasmGC(
     return mod;
   }
 
-  function makeNativeCurryClosure(arity: number, targetFn: (...args: WasmVal[]) => WasmVal): WasmVal {
+  function makeNativeCurryClosure(
+    arity: number,
+    targetFn: (...args: WasmVal[]) => WasmVal,
+    initialWasmFn?: (...args: WasmVal[]) => WasmVal,
+    fnNameForPatch?: string
+  ): WasmVal {
     const mod = getCurryModule(arity);
-    const inst = new WebAssembly.Instance(mod, { target: { f: targetFn } } as WebAssembly.Imports);
+    const tbl = new WebAssembly.Table({ element: 'anyfunc', initial: 1 });
+    if (initialWasmFn) {
+      try { tbl.set(0, initialWasmFn as unknown as Function); } catch {}
+    }
+    if (fnNameForPatch) {
+      let list = etaTablesByFn.get(fnNameForPatch);
+      if (!list) {
+        list = [];
+        etaTablesByFn.set(fnNameForPatch, list);
+      }
+      list.push({ arity, tbl });
+    }
+    const inst = new WebAssembly.Instance(mod, { target: { f: targetFn, tbl } } as unknown as WebAssembly.Imports);
     return (inst.exports.$make as () => WasmVal)();
   }
 
@@ -847,6 +885,7 @@ export async function instantiateWasmGC(
     const dynImports = {
       host: {
         ...hostImports.host,
+        ...(exp.$err_tag ? { err_tag: exp.$err_tag } : {}),
         const_str: (idx: number) => {
           if (dynStrCache[idx] === undefined) {
             dynStrCache[idx] = exp.$make_str(dynStrings[idx] ?? '');
@@ -858,7 +897,7 @@ export async function instantiateWasmGC(
     };
     try {
       const dynMod = new WebAssembly.Module(dynBinary as BufferSource);
-      const dynInst = new WebAssembly.Instance(dynMod, dynImports as WebAssembly.Imports);
+      const dynInst = new WebAssembly.Instance(dynMod, dynImports as unknown as WebAssembly.Imports);
       const dynExp = dynInst.exports as unknown as BridgeExports & {
         $init_singletons?: (nil: WasmVal, t: WasmVal, f: WasmVal, syms: WasmVal, symVals: WasmVal) => void;
       };
@@ -874,6 +913,15 @@ export async function instantiateWasmGC(
         if (typeof exportedFn === 'function') {
           const wasmFn = exportedFn as (...args: WasmVal[]) => WasmVal;
           def.wasmFn = wasmFn;
+          // Patch any existing native curried eta-wrapper tables for direct Wasm-to-Wasm tail calls!
+          const tables = etaTablesByFn.get(fnName);
+          if (tables) {
+            for (const entry of tables) {
+              if (entry.arity === def.params.length) {
+                try { entry.tbl.set(0, wasmFn as unknown as Function); } catch {}
+              }
+            }
+          }
           def.compiled = (...args: WasmVal[]) => {
             const saved = dynExp.$drive_enter();
             try {
@@ -1163,6 +1211,9 @@ export async function instantiateWasmGC(
     }
     if (op === 'freeze' && list.length === 2) {
       return { k: 'frz', b: extractDynAst(list[1]) };
+    }
+    if (op === 'type' && list.length === 3) {
+      return extractDynAst(list[1]);
     }
     if (op === 'and' && list.length === 3) {
       return { k: 'and', a: extractDynAst(list[1]), b: extractDynAst(list[2]) };
@@ -1492,6 +1543,12 @@ export async function instantiateWasmGC(
           for (const k of Array.from(etaClosureCache.keys())) {
             if (k.startsWith(`${fnName}#`)) etaClosureCache.delete(k);
           }
+          const existingTables = etaTablesByFn.get(fnName);
+          if (existingTables) {
+            for (const entry of existingTables) {
+              try { entry.tbl.set(0, null); } catch {}
+            }
+          }
           pendingWasmBatch.add(fnName);
           const invalidQueue = [fnName];
           const visited = new Set<string>(invalidQueue);
@@ -1531,7 +1588,16 @@ export async function instantiateWasmGC(
               const cached = etaClosureCache.get(cacheKey);
               if (cached !== undefined) return cached;
               const dynDef = dynamicFns.get(fnName);
-              if (dynDef && dynDef.params.length === arity) {
+              const kfn = exp[`fn:${fnName}`];
+              if (!dynDef && typeof kfn === 'function' && (kfn as (...a: WasmVal[]) => WasmVal).length === arity) {
+                const clos = makeNativeCurryClosure(arity, kfn as (...a: WasmVal[]) => WasmVal, kfn as (...a: WasmVal[]) => WasmVal);
+                etaClosureCache.set(cacheKey, clos);
+                return clos;
+              }
+              // Even if `fnName` has not been defined yet (Shen 43.7 calls shen.update-lambdatable
+              // BEFORE evaluating `(defun fnName ...)`!), build a native WasmGC curried $Closure
+              // whose 1-slot funcref table gets patched for direct Wasm-to-Wasm calls once compiled.
+              if (!dynDef || dynDef.params.length === arity) {
                 const targetFn = (...args: WasmVal[]) => {
                   const cur = dynamicFns.get(fnName);
                   if (cur) {
@@ -1542,13 +1608,7 @@ export async function instantiateWasmGC(
                   if (typeof kf === 'function') return runWithDrive(() => (kf as (...a: WasmVal[]) => WasmVal)(...args));
                   raiseShenError(`undefined function: ${fnName}`);
                 };
-                const clos = makeNativeCurryClosure(arity, targetFn);
-                etaClosureCache.set(cacheKey, clos);
-                return clos;
-              }
-              const kfn = exp[`fn:${fnName}`];
-              if (!dynDef && typeof kfn === 'function' && (kfn as (...a: WasmVal[]) => WasmVal).length === arity) {
-                const clos = makeNativeCurryClosure(arity, kfn as (...a: WasmVal[]) => WasmVal);
+                const clos = makeNativeCurryClosure(arity, targetFn, dynDef?.wasmFn, fnName);
                 etaClosureCache.set(cacheKey, clos);
                 return clos;
               }
@@ -1586,6 +1646,9 @@ export async function instantiateWasmGC(
           const bodyExpr = list[1];
           const capturedEnv = new Map(lexEnv);
           return makeEvalClosure(() => evalKlValue(bodyExpr, new Map(capturedEnv)));
+        }
+        if (op === 'type' && list.length === 3) {
+          return evalKlValue(list[1], lexEnv);
         }
         if (op === 'if') {
           const cond = evalKlValue(list[1], lexEnv);

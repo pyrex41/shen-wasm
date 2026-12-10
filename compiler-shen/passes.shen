@@ -295,6 +295,7 @@
   lambda -> true
   freeze -> true
   trap-error -> true
+  type -> true
   defun -> true
   _ -> false)
 
@@ -334,6 +335,7 @@
   [thaw [freeze Body]] -> (p1.desugar Body)
   [[lambda X Body] Arg] -> [let X (p1.desugar Arg) (p1.desugar Body)]
   [trap-error Body Handler] -> [trap (p1.desugar Body) (p1.desugar Handler)]
+  [type Expr _] -> (p1.desugar Expr)
   [Fn | Args] -> [app (p1.desugar Fn) (p1.desugar-list Args)])
 
 (define p1.split-forms-h

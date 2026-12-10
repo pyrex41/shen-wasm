@@ -129,6 +129,34 @@ async function main() {
     '20000'
   );
 
+  // 6b. Dynamic compile trap-error & unbound value regressions
+  check(
+    'Dynamic define: trap-error catches primitive error',
+    '(define p3 X -> (trap-error (+ 1 (hd X)) (/. E 7))) (p3 [])',
+    '7'
+  );
+  check(
+    'Dynamic define: trap-error catches error from called function',
+    '(define bad-hd X -> (hd X)) (define p4 X -> (trap-error (+ 1 (bad-hd X)) (/. E 7))) (p4 [])',
+    '7'
+  );
+  {
+    const t0 = performance.now();
+    const res = runShen('(define v1 X -> (cons 1 (value X))) (v1 zzz-unbound)');
+    assert.equal(res.ok, false, `Expected unbound value to error, got output: ${res.out}`);
+    assert.ok(
+      (res.err || '').includes('has no value'),
+      `Expected 'has no value' error, got: ${res.err}`
+    );
+    passed++;
+    console.log(`  PASS [${(performance.now() - t0).toFixed(0)}ms] Dynamic define: unbound value raises error`);
+  }
+  check(
+    'Trap-error catches unbound value inside cons',
+    '(trap-error (cons 1 (value zzz-unbound)) (/. E oops))',
+    'oops'
+  );
+
   // 7. Official vendor/shen-43.7/tests/ programs
   const testsDir = path.join(ROOT, 'vendor', 'shen-43.7', 'tests');
   if (fs.existsSync(testsDir)) {
@@ -151,6 +179,22 @@ async function main() {
     loadOfficial('change.shen', '(count-change 10)', '11');
     loadOfficial('unification.shen', '(unify [f X a] [f b Y])', '[[Y | a] [X | b]]');
     loadOfficial('calculator.shen', '(do-calculation [[num 3] + [[num 4] * [num 5]]])', '23');
+
+    // 8. Official Shen 43.7 full kernel test harness (runme.shen)
+    if (fs.existsSync(path.join(testsDir, 'runme.shen'))) {
+      const t0 = performance.now();
+      const { instance: harnessInst } = await instantiateStandaloneWasm(STAGE2_WASM, testsDir);
+      bootShenImage(harnessInst);
+      harnessInst.clearStdout();
+      harnessInst.callExport('shen-wasm.eval-input', harnessInst.jsToWasm('(load "runme.shen")'));
+      const harnessOut = harnessInst.getStdout().join('');
+      assert.ok(
+        harnessOut.includes('failed ... 0') && harnessOut.includes('pass rate ... 100%'),
+        `Official runme.shen harness did not achieve 100% pass rate:\n${harnessOut.slice(-1500)}`
+      );
+      passed++;
+      console.log(`  PASS [${(performance.now() - t0).toFixed(0)}ms] Official Shen 43.7 kernel test harness (runme.shen: 100% pass rate)`);
+    }
   }
 
   console.log(`\nALL ${passed} SHEN 43.7 STAGE-2 CERTIFICATION TESTS PASSED!`);

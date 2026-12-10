@@ -280,6 +280,12 @@ export function sexprToL0(s: SExpr): L0_Expr {
             }
             return { tag: 'Freeze', body: sexprToL0(items[1]) };
           }
+          case 'type': {
+            if (items.length !== 3) {
+              throw new Error(`'type' expects 2 arguments`);
+            }
+            return sexprToL0(items[1]);
+          }
           case 'trap-error': {
             if (items.length !== 3) {
               throw new Error(`'trap-error' expects 2 arguments`);

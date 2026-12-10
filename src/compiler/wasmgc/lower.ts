@@ -4373,16 +4373,29 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       0x00,
       ...uleb128(importTypeIdxs[i]),
     ]);
+    if (mod.dynamicModule) {
+      importEntries.push([
+        ...encodeName('host'),
+        ...encodeName('err_tag'),
+        0x04,
+        0x00,
+        ...uleb128(errTagTypeIdx),
+      ]);
+    }
     const importSecPayload = encodeVec(importEntries);
 
     // Function Section (id = 3)
     const funcSecPayload = encodeVec(funcTypeIdxs.map((t) => uleb128(t)));
 
     // Tag Section (id = 13 / 0x0D) — must appear before Global Section (6)!
-    const tagSecPayload = encodeVec([
-      [0x00, ...uleb128(errTagTypeIdx)], // tag 0: $shen_err (param eqref)
-      [0x00, ...uleb128(ovTagTypeIdx)],  // tag 1: $i31_overflow ()
-    ]);
+    const tagSecPayload = mod.dynamicModule
+      ? encodeVec([
+          [0x00, ...uleb128(ovTagTypeIdx)],  // tag 1: $i31_overflow () (tag 0 is imported $shen_err)
+        ])
+      : encodeVec([
+          [0x00, ...uleb128(errTagTypeIdx)], // tag 0: $shen_err (param eqref)
+          [0x00, ...uleb128(ovTagTypeIdx)],  // tag 1: $i31_overflow ()
+        ]);
 
     // Global Section (id = 6): 0..8 fixed globals + symbols + optional mutable function cells
     const nullFrameGlobal = (): number[] => [
