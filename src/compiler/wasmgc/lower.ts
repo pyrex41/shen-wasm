@@ -612,6 +612,7 @@ export function makePass7LowerToWasmGC(
           allocLocal: (name: string, type?: number[], watType?: string) => number
         ) => void;
         wrapInDrive?: boolean;
+        canUnwind?: boolean;
       }): {
         locals: Array<{ type: number[]; watType: string; name: string }>;
         bodyBytes: number[];
@@ -1766,6 +1767,12 @@ export function makePass7LowerToWasmGC(
               if (targetIdx === undefined) throw new Error(`Codegen error: unresolved direct call target ${c.fn}`);
               if (c.tail) {
                 tailCallInstructions++;
+                if (cfg.canUnwind && isDyn) {
+                  emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
+                  emit([OP.I32_CONST, 1], 'i32.const 1');
+                  emit([OP.I32_ADD], 'i32.add');
+                  emit([OP.GLOBAL_SET, ...uleb128(G_FUEL)], 'global.set $g_fuel');
+                }
                 emit([OP.RETURN_CALL, ...uleb128(targetIdx)], `return_call ${sanitizeWatName(c.fn)}`);
               } else {
                 emit([OP.CALL, ...uleb128(targetIdx)], `call ${sanitizeWatName(c.fn)}`);
@@ -1805,6 +1812,12 @@ export function makePass7LowerToWasmGC(
               emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 0], 'struct.get $Closure 0 ;; fn');
               if (c.tail) {
                 tailCallInstructions++;
+                if (cfg.canUnwind && isDyn) {
+                  emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
+                  emit([OP.I32_CONST, 1], 'i32.const 1');
+                  emit([OP.I32_ADD], 'i32.add');
+                  emit([OP.GLOBAL_SET, ...uleb128(G_FUEL)], 'global.set $g_fuel');
+                }
                 emit([OP.RETURN_CALL_REF, ...uleb128(TYPE_IDX.FN1)], 'return_call_ref $Fn1');
               } else {
                 emit([OP.CALL_REF, ...uleb128(TYPE_IDX.FN1)], 'call_ref $Fn1');
@@ -1985,6 +1998,12 @@ export function makePass7LowerToWasmGC(
         } else {
           emitAExpr(cfg.body, true);
         }
+        if (cfg.canUnwind && isDyn) {
+          emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
+          emit([OP.I32_CONST, 1], 'i32.const 1');
+          emit([OP.I32_ADD], 'i32.add');
+          emit([OP.GLOBAL_SET, ...uleb128(G_FUEL)], 'global.set $g_fuel');
+        }
         emit([OP.END], '');
 
         return {
@@ -2084,6 +2103,7 @@ export function makePass7LowerToWasmGC(
           selfParamNames: fn.params,
           body: fn.body,
           wrapInDrive: deepCalls && fn.kind === 'entry',
+          canUnwind: fnCanUnwind,
           prelude: (emit) => {
             // 1. Mutable function cell check (allows REPL redefinition & tracking of compiled kernel defuns!)
             if (redefinable && fn.kind === 'defun') {

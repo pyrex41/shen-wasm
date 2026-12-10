@@ -436,25 +436,20 @@ export async function instantiateWasmGC(
     return null;
   }
 
-  function compileDynDefunToWasmGC(
-    fnName: string,
-    params: string[],
-    bodyNode: WasmVal
-  ): ((...args: WasmVal[]) => WasmVal) | undefined {
-    if (fnName.length === 0 || /[\s()[\]";]/.test(fnName)) return undefined;
-    for (const p of params) {
-      if (p.length === 0 || /[\s()[\]";]/.test(p)) return undefined;
-    }
-    const bodySrc = klValToSource(bodyNode);
-    if (bodySrc === null) return undefined;
-    const klSource = `(defun ${fnName} (${params.join(' ')}) ${bodySrc})`;
+  const pendingWasmBatch = new Set<string>();
+
+  function instantiateDynWasmBatch(
+    entries: Array<{ fnName: string; def: DynDefun; source: string }>
+  ): boolean {
+    if (entries.length === 0) return false;
+    const klSource = entries.map((e) => e.source).join('\n');
     const res = compileKLambdaToWasmGC(klSource, {
       optLevel: 'O2',
       deepCalls: true,
       dynamicModule: true,
       resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
     });
-    if (!res.ok || !res.artifact || !res.artifact.valid) return undefined;
+    if (!res.ok || !res.artifact || !res.artifact.valid) return false;
     const dynArtifact = res.artifact;
     const dynStrCache: Array<WasmVal | undefined> = new Array(dynArtifact.strings.length);
     const dynKernelImports: Record<string, (...args: WasmVal[]) => WasmVal> = {};
@@ -505,20 +500,55 @@ export async function instantiateWasmGC(
         }
         dynExp.$init_singletons(exp.$get_nil(), exp.$get_bool(1), exp.$get_bool(0), symsVec);
       }
-      const exportedFn = dynExp[`fn:${fnName}`];
-      if (typeof exportedFn !== 'function') return undefined;
-      const wasmFn = exportedFn as (...args: WasmVal[]) => WasmVal;
-      return (...args: WasmVal[]) => {
-        const saved = dynExp.$drive_enter();
-        try {
-          return dynExp.$drive_exit(wasmFn(...args), saved);
-        } catch (e) {
-          dynExp.$drive_abort(saved);
-          throw e;
+      for (const { fnName, def } of entries) {
+        const exportedFn = dynExp[`fn:${fnName}`];
+        if (typeof exportedFn === 'function') {
+          const wasmFn = exportedFn as (...args: WasmVal[]) => WasmVal;
+          def.compiled = (...args: WasmVal[]) => {
+            const saved = dynExp.$drive_enter();
+            try {
+              return dynExp.$drive_exit(wasmFn(...args), saved);
+            } catch (e) {
+              dynExp.$drive_abort(saved);
+              throw e;
+            }
+          };
         }
-      };
+      }
+      return true;
     } catch {
-      return undefined;
+      return false;
+    }
+  }
+
+  function compilePendingWasmBatch(): void {
+    const names = Array.from(pendingWasmBatch);
+    pendingWasmBatch.clear();
+    const serializable: Array<{ fnName: string; def: DynDefun; source: string }> = [];
+    const fallback: Array<{ fnName: string; def: DynDefun }> = [];
+    for (const fnName of names) {
+      const def = dynamicFns.get(fnName);
+      if (!def || def.compiled) continue;
+      if (fnName.length === 0 || /[\s()[\]";]/.test(fnName) || def.params.some((p) => p.length === 0 || /[\s()[\]";]/.test(p))) {
+        fallback.push({ fnName, def });
+        continue;
+      }
+      const bodySrc = klValToSource(def.body);
+      if (bodySrc === null) {
+        fallback.push({ fnName, def });
+        continue;
+      }
+      serializable.push({ fnName, def, source: `(defun ${fnName} (${def.params.join(' ')}) ${bodySrc})` });
+    }
+    if (serializable.length > 0 && !instantiateDynWasmBatch(serializable)) {
+      for (const item of serializable) {
+        if (!instantiateDynWasmBatch([item])) {
+          item.def.compiled = compileDynDefun(item.fnName, item.def.params, item.def.ast);
+        }
+      }
+    }
+    for (const { fnName, def } of fallback) {
+      def.compiled = compileDynDefun(fnName, def.params, def.ast);
     }
   }
 
@@ -977,6 +1007,9 @@ export async function instantiateWasmGC(
     const extraArgs = args.slice(def.params.length);
     let res: WasmVal;
     while (true) {
+      if (!curDef.compiled && pendingWasmBatch.size > 0) {
+        compilePendingWasmBatch();
+      }
       if (curDef.compiled) {
         res = curDef.compiled(...curArgs);
       } else {
@@ -1074,9 +1107,9 @@ export async function instantiateWasmGC(
           const fnName = getSymName(list[1]);
           const params = listToArray(list[2]).map((p) => getSymName(p));
           const ast = extractDynAst(list[3]);
-          const compiled = compileDynDefunToWasmGC(fnName, params, list[3]) ?? compileDynDefun(fnName, params, ast);
-          const def: DynDefun = { params, body: list[3], ast, compiled };
+          const def: DynDefun = { params, body: list[3], ast };
           dynamicFns.set(fnName, def);
+          pendingWasmBatch.add(fnName);
           const slot = dynSlotByName.get(fnName);
           if (slot !== undefined) {
             const dynId = dynFnById.length;
