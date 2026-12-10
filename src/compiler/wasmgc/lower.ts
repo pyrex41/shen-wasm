@@ -523,7 +523,7 @@ export function makePass7LowerToWasmGC(
 
       const trmcFns = new Set<string>();
       for (const fn of prog.functions) {
-        if (canUseTrmc(fn)) trmcFns.add(fn.name);
+        if (!isDyn && canUseTrmc(fn)) trmcFns.add(fn.name);
       }
 
       // Idea #1: SCC-Scoped Fuel Analysis (Tarjan's SCC on DirectCall graph + dynamic call reachability).
@@ -4052,7 +4052,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [0x5f, 0x01, VAL.F64, 0x00],
       [0x5f, 0x01, VAL.I32, 0x00],
       [0x5f, 0x01, VAL.EXTERNREF, 0x00],
-      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, 0x01],
+      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, mod.dynamicModule ? 0x00 : 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x60, 0x02, ...refNullType(TYPE_IDX.ENV), VAL.EQREF, 0x01, VAL.EQREF],
