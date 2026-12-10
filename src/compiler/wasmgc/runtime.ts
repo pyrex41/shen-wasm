@@ -545,6 +545,10 @@ export async function instantiateWasmGC(
         s += 'continue;';
         return s;
       }
+      if (a.k === 'call' && !scope.has(a.op) && !['cons', 'hd', 'tl', 'cons?', '=', 'thaw', '+', '-', '*', '<', '>', '<=', '>=', '<-address', 'address->', 'absvector', 'absvector?', 'value', 'set'].includes(a.op)) {
+        const args = a.args.map((x) => emitExpr(x, scope));
+        return `return rt.tailCall(${JSON.stringify(a.op)},[${args.join(',')}]);`;
+      }
       return `return ${emitExpr(a, scope)};`;
     };
 
@@ -572,6 +576,13 @@ export async function instantiateWasmGC(
         val: (sym: WasmVal) => getGlobalFast(sym),
         set: (sym: WasmVal, v: WasmVal) => setGlobalFast(sym, v),
         err: raiseShenError,
+        tailCall: (op: string, args: WasmVal[]): WasmVal => {
+          const dynFn = dynamicFns.get(op);
+          if (dynFn && args.length === dynFn.params.length) {
+            return { __tail: true, fn: dynFn, args } as unknown as WasmVal;
+          }
+          return rt.call(op, args);
+        },
         call: (op: string, args: WasmVal[]): WasmVal => {
           const dynFn = dynamicFns.get(op);
           if (dynFn) return invokeDynamicDefun(dynFn, args);
@@ -840,16 +851,28 @@ export async function instantiateWasmGC(
     if (args.length < def.params.length) {
       return makeEvalClosure((nextArg: WasmVal) => invokeDynamicDefun(def, [...args, nextArg]));
     }
+    let curDef = def;
+    let curArgs = args.slice(0, def.params.length);
+    const extraArgs = args.slice(def.params.length);
     let res: WasmVal;
-    if (def.compiled) {
-      res = def.compiled(...args.slice(0, def.params.length));
-    } else {
-      const nextEnv: Record<string, WasmVal> = Object.create(null);
-      for (let i = 0; i < def.params.length; i++) nextEnv[def.params[i]] = args[i];
-      res = evalDynAst(def.ast, nextEnv);
+    while (true) {
+      if (curDef.compiled) {
+        res = curDef.compiled(...curArgs);
+      } else {
+        const nextEnv: Record<string, WasmVal> = Object.create(null);
+        for (let i = 0; i < curDef.params.length; i++) nextEnv[curDef.params[i]] = curArgs[i];
+        res = evalDynAst(curDef.ast, nextEnv);
+      }
+      if (res && typeof res === 'object' && (res as { __tail?: boolean }).__tail) {
+        const t = res as { fn: DynDefun; args: WasmVal[] };
+        curDef = t.fn;
+        curArgs = t.args;
+        continue;
+      }
+      break;
     }
-    for (let i = def.params.length; i < args.length; i++) {
-      res = applyCallable(res, args[i]);
+    for (let i = 0; i < extraArgs.length; i++) {
+      res = applyCallable(res, extraArgs[i]);
     }
     return res;
   }
