@@ -44,7 +44,7 @@ export const TYPE_IDX = {
   FLOAT: 2,    // (struct (field f64))
   SYM: 3,      // (struct (field i32))
   STR: 4,      // (struct (field externref))
-  CONS: 5,     // (struct (field eqref) (field eqref))
+  CONS: 5,     // (struct (field eqref) (field (mut eqref)))
   VEC: 6,      // (array (mut eqref))
   ENV: 7,      // (array (mut eqref))
   FN1: 8,      // (func (param (ref null $Env) eqref) (result eqref))
@@ -60,6 +60,7 @@ export const TAG_IDX = {
 } as const;
 
 const GC_BR_ON_CAST = 0x18;
+const DEFAULT_FUEL = 2048;
 
 export interface WasmImport {
   module: string;
@@ -447,6 +448,221 @@ export function makePass7LowerToWasmGC(
         return cExprCanUnwind(a.init) || aExprCanUnwind(a.body);
       };
 
+      // Idea #2: TRMC (Tail-Recursion Modulo Cons) eligibility analysis.
+      // A self-recursive function is TRMC-eligible if every self-call is either
+      // a tail call or directly wrapped in (cons <headAtom> <self-call>), with
+      // at least one TRMC cons call, and (when deepCalls is on) no other unwinding
+      // or non-self tail calls that could bypass the TRMC epilogue.
+      const isTrmcLet = (fnName: string, a: L6_AExpr): boolean =>
+        a.tag === 'Let' &&
+        a.init.tag === 'DirectCall' &&
+        !a.init.tail &&
+        a.init.fn === fnName &&
+        a.body.tag === 'Halt' &&
+        a.body.expr.tag === 'PrimCall' &&
+        a.body.expr.prim === 'cons' &&
+        a.body.expr.args.length === 2 &&
+        a.body.expr.args[1].tag === 'VarRef' &&
+        a.body.expr.args[1].name === a.name &&
+        !(a.body.expr.args[0].tag === 'VarRef' && a.body.expr.args[0].name === a.name);
+
+      const canUseTrmc = (fn: L6_Function): boolean => {
+        if (!isO2 || fn.hasEnv || fn.params.length === 0 || fn.kind === 'entry') return false;
+        let trmcCount = 0;
+        let ok = true;
+
+        const visitC = (c: L6_CExpr, inTailPos: boolean, inTryBody: boolean): void => {
+          if (!ok) return;
+          switch (c.tag) {
+            case 'DirectCall':
+              if (c.fn === fn.name) {
+                if (!c.tail || !inTailPos || inTryBody) {
+                  ok = false;
+                }
+              } else if (deepCalls) {
+                if (userFnIdx.has(c.fn)) ok = false;
+              }
+              break;
+            case 'ClosureCall':
+              if (deepCalls) ok = false;
+              break;
+            case 'PrimCall':
+              if (deepCalls && c.prim === 'thaw') ok = false;
+              break;
+            case 'If':
+              visitA(c.conseq, inTailPos, inTryBody);
+              visitA(c.alt, inTailPos, inTryBody);
+              break;
+            case 'TryInline':
+              visitA(c.body, false, true);
+              if (c.handlerBody) visitA(c.handlerBody, inTailPos, inTryBody);
+              else if (c.handlerExpr && deepCalls) ok = false;
+              break;
+            default:
+              break;
+          }
+        };
+
+        const visitA = (a: L6_AExpr, inTailPos: boolean, inTryBody: boolean): void => {
+          if (!ok) return;
+          if (a.tag === 'Halt') {
+            visitC(a.expr, inTailPos, inTryBody);
+            return;
+          }
+          if (inTailPos && !inTryBody && isTrmcLet(fn.name, a)) {
+            trmcCount++;
+            return;
+          }
+          visitC(a.init, false, inTryBody);
+          visitA(a.body, inTailPos, inTryBody);
+        };
+
+        visitA(fn.body, true, false);
+        return ok && trmcCount > 0;
+      };
+
+      const trmcFns = new Set<string>();
+      for (const fn of prog.functions) {
+        if (canUseTrmc(fn)) trmcFns.add(fn.name);
+      }
+
+      // Idea #1: SCC-Scoped Fuel Analysis (Tarjan's SCC on DirectCall graph + dynamic call reachability).
+      // Leaf and acyclic functions (and TRMC functions with no other unwinds) never need G_FUEL checks!
+      const needsFuelFns = new Set<string>();
+      if (deepCalls) {
+        const directEdges = new Map<string, Set<string>>();
+        const hasDynamicCall = new Set<string>();
+
+        const collectCallsC = (from: string, c: L6_CExpr, edges: Set<string>): void => {
+          switch (c.tag) {
+            case 'DirectCall':
+              if (userFnIdx.has(c.fn)) {
+                edges.add(c.fn);
+              } else {
+                hasDynamicCall.add(from);
+              }
+              break;
+            case 'ClosureCall':
+              hasDynamicCall.add(from);
+              break;
+            case 'PrimCall':
+              if (c.prim === 'thaw') hasDynamicCall.add(from);
+              break;
+            case 'If':
+              collectCallsA(from, c.conseq, edges);
+              collectCallsA(from, c.alt, edges);
+              break;
+            case 'TryInline':
+              collectCallsA(from, c.body, edges);
+              if (c.handlerBody) collectCallsA(from, c.handlerBody, edges);
+              else if (c.handlerExpr) hasDynamicCall.add(from);
+              break;
+            default:
+              break;
+          }
+        };
+
+        const collectCallsA = (from: string, a: L6_AExpr, edges: Set<string>): void => {
+          if (a.tag === 'Halt') {
+            collectCallsC(from, a.expr, edges);
+          } else {
+            collectCallsC(from, a.init, edges);
+            collectCallsA(from, a.body, edges);
+          }
+        };
+
+        for (const fn of prog.functions) {
+          const edges = new Set<string>();
+          if (!trmcFns.has(fn.name)) {
+            collectCallsA(fn.name, fn.body, edges);
+          }
+          directEdges.set(fn.name, edges);
+        }
+
+        // Tarjan's SCC
+        let tarjanIdx = 0;
+        const indices = new Map<string, number>();
+        const lowlink = new Map<string, number>();
+        const onStack = new Set<string>();
+        const stack: string[] = [];
+        const inCycle = new Set<string>();
+
+        const strongConnect = (v: string): void => {
+          indices.set(v, tarjanIdx);
+          lowlink.set(v, tarjanIdx);
+          tarjanIdx++;
+          stack.push(v);
+          onStack.add(v);
+
+          const neighbors = directEdges.get(v);
+          if (neighbors) {
+            for (const w of neighbors) {
+              if (!indices.has(w)) {
+                strongConnect(w);
+                lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
+              } else if (onStack.has(w)) {
+                lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
+              }
+            }
+          }
+
+          if (lowlink.get(v) === indices.get(v)) {
+            const scc: string[] = [];
+            while (true) {
+              const w = stack.pop()!;
+              onStack.delete(w);
+              scc.push(w);
+              if (w === v) break;
+            }
+            if (scc.length > 1 || (scc.length === 1 && directEdges.get(scc[0])?.has(scc[0]))) {
+              for (const n of scc) inCycle.add(n);
+            }
+          }
+        };
+
+        for (const fn of prog.functions) {
+          if (!indices.has(fn.name)) strongConnect(fn.name);
+        }
+
+        // Propagate dynamic call reachability backwards along directEdges
+        const revEdges = new Map<string, string[]>();
+        for (const [u, vs] of directEdges) {
+          for (const v of vs) {
+            let list = revEdges.get(v);
+            if (!list) {
+              list = [];
+              revEdges.set(v, list);
+            }
+            list.push(u);
+          }
+        }
+        const canReachDynamic = new Set<string>(hasDynamicCall);
+        const queue = Array.from(hasDynamicCall);
+        while (queue.length > 0) {
+          const cur = queue.pop()!;
+          const preds = revEdges.get(cur);
+          if (preds) {
+            for (const p of preds) {
+              if (!canReachDynamic.has(p)) {
+                canReachDynamic.add(p);
+                queue.push(p);
+              }
+            }
+          }
+        }
+
+        for (const fn of prog.functions) {
+          if (
+            fn.kind !== 'entry' &&
+            !trmcFns.has(fn.name) &&
+            aExprCanUnwind(fn.body) &&
+            (inCycle.has(fn.name) || canReachDynamic.has(fn.name))
+          ) {
+            needsFuelFns.add(fn.name);
+          }
+        }
+      }
+
       // Reserve indices for O2 unboxed i32 worker functions right after user functions!
       // When redefinable is enabled, skip i32 workers so calls cannot bypass mutable function cells.
       // When deepCalls is enabled, keep tail-only i32 workers (zero stack growth) and skip non-tail ones.
@@ -607,6 +823,7 @@ export function makePass7LowerToWasmGC(
         paramCount: number;
         initialLocalMap: Map<string, number>;
         allowSelfLoop: boolean;
+        trmc?: boolean;
         selfParamNames: string[];
         body: L6_AExpr;
         prelude?: (
@@ -628,6 +845,16 @@ export function makePass7LowerToWasmGC(
           localMap.set(name, idx);
           return idx;
         };
+        let trmcHeadLoc = -1;
+        let trmcPrevLoc = -1;
+        let trmcCellLoc = -1;
+        let trmcResLoc = -1;
+        if (cfg.trmc) {
+          trmcHeadLoc = allocLocal('$trmc_head', EQ, 'eqref');
+          trmcPrevLoc = allocLocal('$trmc_prev', refNullType(TYPE_IDX.CONS), '(ref null $Cons)');
+          trmcCellLoc = allocLocal('$trmc_cell', refNullType(TYPE_IDX.CONS), '(ref null $Cons)');
+          trmcResLoc = allocLocal('$trmc_res', EQ, 'eqref');
+        }
 
         let tmpClosLocal = -1;
         const getTmpClos = () => {
@@ -1783,7 +2010,7 @@ export function makePass7LowerToWasmGC(
               for (const a of c.args) emitAtom(a);
               const targetIdx = userFnIdx.get(c.fn) ?? extFnIdx.get(c.fn);
               if (targetIdx === undefined) throw new Error(`Codegen error: unresolved direct call target ${c.fn}`);
-              if (c.tail) {
+              if (c.tail && !cfg.trmc) {
                 tailCallInstructions++;
                 if (cfg.canUnwind && isDyn) {
                   emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
@@ -1839,7 +2066,7 @@ export function makePass7LowerToWasmGC(
               emitAtom(c.arg);
               emit([OP.LOCAL_GET, ...uleb128(cLoc)], 'local.get $tmp_clos');
               emit([OP.GC_PREFIX, GC.STRUCT_GET, ...uleb128(TYPE_IDX.CLOSURE), 0], 'struct.get $Closure 0 ;; fn');
-              if (c.tail) {
+              if (c.tail && !cfg.trmc) {
                 tailCallInstructions++;
                 if (cfg.canUnwind && isDyn) {
                   emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
@@ -1936,6 +2163,41 @@ export function makePass7LowerToWasmGC(
         };
 
         const emitAExpr = (a: L6_AExpr, tailPos: boolean) => {
+          if (cfg.trmc && tailPos && isTrmcLet(cfg.fnName, a) && a.tag === 'Let' && a.init.tag === 'DirectCall' && a.body.tag === 'Halt' && a.body.expr.tag === 'PrimCall') {
+            tailCallInstructions++;
+            const headAtom = a.body.expr.args[0];
+            emitAtom(headAtom);
+            emit([OP.GLOBAL_GET, ...uleb128(G_NIL)], 'global.get $g_nil');
+            emit([OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.CONS)], 'struct.new $Cons ;; TRMC cell');
+            emit([OP.LOCAL_SET, ...uleb128(trmcCellLoc)], 'local.set $trmc_cell');
+
+            emit([OP.LOCAL_GET, ...uleb128(trmcPrevLoc)], 'local.get $trmc_prev');
+            emit([OP.REF_IS_NULL], 'ref.is_null');
+            emit([OP.IF, 0x40], 'if ;; TRMC first cell');
+            emit([OP.LOCAL_GET, ...uleb128(trmcCellLoc)], '  local.get $trmc_cell');
+            emit([OP.LOCAL_SET, ...uleb128(trmcHeadLoc)], '  local.set $trmc_head');
+            emit([OP.ELSE], 'else ;; TRMC link prev.tl = cell');
+            emit([OP.LOCAL_GET, ...uleb128(trmcPrevLoc)], '  local.get $trmc_prev');
+            emit([OP.LOCAL_GET, ...uleb128(trmcCellLoc)], '  local.get $trmc_cell');
+            emit([OP.GC_PREFIX, GC.STRUCT_SET, ...uleb128(TYPE_IDX.CONS), 1], '  struct.set $Cons 1');
+            emit([OP.END], 'end');
+            emit([OP.LOCAL_GET, ...uleb128(trmcCellLoc)], 'local.get $trmc_cell');
+            emit([OP.LOCAL_SET, ...uleb128(trmcPrevLoc)], 'local.set $trmc_prev');
+
+            const updates: number[] = [];
+            for (let i = 0; i < a.init.args.length; i++) {
+              const arg = a.init.args[i];
+              if (arg.tag === 'VarRef' && localMap.get(arg.name) === i) continue;
+              emitAtom(arg);
+              updates.push(i);
+            }
+            for (let k = updates.length - 1; k >= 0; k--) {
+              const pIdx = updates[k];
+              emit([OP.LOCAL_SET, ...uleb128(pIdx)], `local.set ${sanitizeWatName(cfg.selfParamNames[pIdx])}`);
+            }
+            emit([OP.BR, ...uleb128(loopDepth)], 'br $self ;; TRMC loop');
+            return;
+          }
           if (a.tag === 'Halt') {
             emitCExpr(a.expr, tailPos);
           } else if (deepCalls && cExprCanUnwind(a.init)) {
@@ -2019,7 +2281,7 @@ export function makePass7LowerToWasmGC(
               );
             }
             emitAtom(a.body.expr.arg);
-            if (a.body.expr.tail) {
+            if (a.body.expr.tail && !cfg.trmc) {
               tailCallInstructions++;
               if (cfg.canUnwind && isDyn) {
                 emit([OP.GLOBAL_GET, ...uleb128(G_FUEL)], 'global.get $g_fuel');
@@ -2049,7 +2311,7 @@ export function makePass7LowerToWasmGC(
           emit([OP.LOCAL_SET, ...uleb128(savedLoc)], 'local.set $saved_stk');
           emit([OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME)], 'ref.null $Frame');
           emit([OP.GLOBAL_SET, ...uleb128(G_STACK)], 'global.set $g_stack');
-          emit([OP.I32_CONST, ...sleb128(512)], 'i32.const 512');
+          emit([OP.I32_CONST, ...sleb128(DEFAULT_FUEL)], `i32.const ${DEFAULT_FUEL}`);
           emit([OP.GLOBAL_SET, ...uleb128(G_FUEL)], 'global.set $g_fuel');
           emitAExpr(cfg.body, false);
           emit([OP.LOCAL_GET, ...uleb128(savedLoc)], 'local.get $saved_stk');
@@ -2058,6 +2320,19 @@ export function makePass7LowerToWasmGC(
           emit([OP.LOOP, VAL.EQREF], 'loop $self (result eqref)');
           emitAExpr(cfg.body, true);
           emit([OP.END], 'end ;; $self');
+          if (cfg.trmc) {
+            emit([OP.LOCAL_SET, ...uleb128(trmcResLoc)], 'local.set $trmc_res');
+            emit([OP.LOCAL_GET, ...uleb128(trmcPrevLoc)], 'local.get $trmc_prev');
+            emit([OP.REF_IS_NULL], 'ref.is_null');
+            emit([OP.IF, VAL.EQREF], 'if (result eqref) ;; TRMC epilogue');
+            emit([OP.LOCAL_GET, ...uleb128(trmcResLoc)], '  local.get $trmc_res');
+            emit([OP.ELSE], 'else');
+            emit([OP.LOCAL_GET, ...uleb128(trmcPrevLoc)], '  local.get $trmc_prev');
+            emit([OP.LOCAL_GET, ...uleb128(trmcResLoc)], '  local.get $trmc_res');
+            emit([OP.GC_PREFIX, GC.STRUCT_SET, ...uleb128(TYPE_IDX.CONS), 1], '  struct.set $Cons 1');
+            emit([OP.LOCAL_GET, ...uleb128(trmcHeadLoc)], '  local.get $trmc_head');
+            emit([OP.END], 'end');
+          }
         } else {
           emitAExpr(cfg.body, true);
         }
@@ -2151,8 +2426,9 @@ export function makePass7LowerToWasmGC(
           initMap.set(p, paramIdx++);
         }
 
-        const useSelfLoop = isO2 && !fn.hasEnv && fn.params.length > 0 && hasSelfTail(fn.name, fn.body);
-        const fnCanUnwind = deepCalls && fn.kind !== 'entry' && aExprCanUnwind(fn.body);
+        const useTrmc = trmcFns.has(fn.name);
+        const useSelfLoop = useTrmc || (isO2 && !fn.hasEnv && fn.params.length > 0 && hasSelfTail(fn.name, fn.body));
+        const fnCanUnwind = needsFuelFns.has(fn.name);
         const targetFnIdx = userFnIdx.get(fn.name)!;
         const workerSpec = !redefinable && isO2 && fn.kind === 'defun' && workerIdx.has(fn.name)
           ? prog.i32Workers[fn.name]
@@ -2163,6 +2439,7 @@ export function makePass7LowerToWasmGC(
           paramCount: paramIdx,
           initialLocalMap: initMap,
           allowSelfLoop: useSelfLoop,
+          trmc: useTrmc,
           selfParamNames: fn.params,
           body: fn.body,
           wrapInDrive: deepCalls && fn.kind === 'entry',
@@ -3583,7 +3860,7 @@ function buildRuntimeFunctions(
             OP.LOCAL_SET, 3,
           OP.END,
           OP.LOOP, 0x40,
-            OP.I32_CONST, ...sleb128(512),
+            OP.I32_CONST, ...sleb128(DEFAULT_FUEL),
             OP.GLOBAL_SET, ...uleb128(G_FUEL),
             OP.BLOCK, VAL.EQREF,
               OP.TRY_TABLE, VAL.EQREF, 0x01, 0x00, ...uleb128(TAG_IDX.SHEN_ERR), 0x00,
@@ -3641,7 +3918,7 @@ function buildRuntimeFunctions(
       OP.LOCAL_SET, 0,
       OP.REF_NULL, ...sleb128(TYPE_IDX.FRAME),
       OP.GLOBAL_SET, ...uleb128(G_STACK),
-      OP.I32_CONST, ...sleb128(512),
+      OP.I32_CONST, ...sleb128(DEFAULT_FUEL),
       OP.GLOBAL_SET, ...uleb128(G_FUEL),
       OP.LOCAL_GET, 0,
     ],
@@ -3775,7 +4052,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [0x5f, 0x01, VAL.F64, 0x00],
       [0x5f, 0x01, VAL.I32, 0x00],
       [0x5f, 0x01, VAL.EXTERNREF, 0x00],
-      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, 0x00],
+      [0x5f, 0x02, VAL.EQREF, 0x00, VAL.EQREF, 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x5e, VAL.EQREF, 0x01],
       [0x60, 0x02, ...refNullType(TYPE_IDX.ENV), VAL.EQREF, 0x01, VAL.EQREF],
@@ -3851,7 +4128,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 1, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
       [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 0, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
       [VAL.REF, ...sleb128(TYPE_IDX.UNWIND), 0x00, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.UNWIND), OP.END],
-      [VAL.I32, 0x01, OP.I32_CONST, ...sleb128(512), OP.END],
+      [VAL.I32, 0x01, OP.I32_CONST, ...sleb128(DEFAULT_FUEL), OP.END],
       nullFrameGlobal(), // G_STACK
       nullFrameGlobal(), // G_SEG_HEAD
       nullFrameGlobal(), // G_SEG_TAIL
@@ -4015,7 +4292,7 @@ function renderWAT(mod: L7_WasmGCModule): string {
     '    (type $Float   (struct (field f64)))',
     '    (type $Sym     (struct (field i32)))',
     '    (type $Str     (struct (field externref)))',
-    '    (type $Cons    (struct (field eqref) (field eqref)))',
+    '    (type $Cons    (struct (field eqref) (field (mut eqref))))',
     '    (type $Vec     (array (mut eqref)))',
     '    (type $Env     (array (mut eqref)))',
     '    (type $Fn1     (func (param (ref null $Env) eqref) (result eqref)))',
@@ -4044,7 +4321,7 @@ function renderWAT(mod: L7_WasmGCModule): string {
   lines.push('  (global $g_true     (ref $Bool)              (struct.new $Bool (i32.const 1)))');
   lines.push('  (global $g_false    (ref $Bool)              (struct.new $Bool (i32.const 0)))');
   lines.push('  (global $g_unwind   (ref $Unwind)            (struct.new $Unwind))');
-  lines.push('  (global $g_fuel     (mut i32)                (i32.const 512))');
+  lines.push(`  (global $g_fuel     (mut i32)                (i32.const ${DEFAULT_FUEL}))`);
   lines.push('  (global $g_stack    (mut (ref null $Frame))  (ref.null $Frame))');
   lines.push('  (global $g_seg_head (mut (ref null $Frame))  (ref.null $Frame))');
   lines.push('  (global $g_seg_tail (mut (ref null $Frame))  (ref.null $Frame))');

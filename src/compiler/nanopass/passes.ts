@@ -2929,11 +2929,9 @@ export function makePass6PeepholeOpt(optLevel: CompileOptLevel): Nanopass<L5_Pro
         return { ...f, body: body2 };
       });
 
-      // O2 Optimization: Tail-Recursion Modulo Cons (TRMC) for simple list builders
-      // Transforms (cons head (self args...)) in tail position into an O(1)-stack
-      // tail-recursive accumulator worker + $trmc_revappend (preserving immutable $Cons
-      // and exact left-to-right evaluation order).
-      if (optLevel === 'O2') {
+      // O2 Optimization: Tail-Recursion Modulo Cons (TRMC) is now lowered in-place
+      // in lower.ts using mutable $Cons.tl (1x allocation, 0 revappend).
+      if (false && optLevel === 'O2') {
         const TRMC_REVAPPEND = '$trmc_revappend';
         let trmcTmpId = 0;
         const trmcWorkers: L6_Function[] = [];

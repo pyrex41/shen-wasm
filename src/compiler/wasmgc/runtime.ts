@@ -419,6 +419,7 @@ export async function instantiateWasmGC(
     body: WasmVal;
     ast: DynAst;
     compiled?: (...args: WasmVal[]) => WasmVal;
+    wasmFn?: (...args: WasmVal[]) => WasmVal;
   }
 
   function klValToSource(v: WasmVal): string | null {
@@ -461,6 +462,7 @@ export async function instantiateWasmGC(
     'shen.nextticket', 'shen.make-prolog-variable', 'shen.unlocked?',
   ]);
   const pendingWasmBatch = new Set<string>();
+  const batchDependents = new Map<string, Set<string>>();
 
   // Tiny Shen 43.7 Prolog runtime helpers (~20 one-line defuns from prolog.kl).
   // Bundled into dynamic WasmGC batches that use Prolog so unification/binding/deref
@@ -513,8 +515,15 @@ export async function instantiateWasmGC(
     const dynArtifact = res.artifact;
     const dynStrCache: Array<WasmVal | undefined> = new Array(dynArtifact.strings.length);
     const dynKernelImports: Record<string, (...args: WasmVal[]) => WasmVal> = {};
+    const linkedDynDeps: string[] = [];
     for (const [extName, extArity] of Object.entries(dynArtifact.externalFns)) {
-      if (DIRECT_KERNEL_LINK_SAFE.has(extName) && !dynamicFns.has(extName)) {
+      const extDyn = dynamicFns.get(extName);
+      if (extDyn && extDyn.wasmFn && extDyn.params.length === extArity) {
+        dynKernelImports[extName] = extDyn.wasmFn;
+        linkedDynDeps.push(extName);
+        continue;
+      }
+      if (DIRECT_KERNEL_LINK_SAFE.has(extName) && !extDyn) {
         const kfn = exp[`fn:${extName}`];
         if (typeof kfn === 'function' && (kfn as (...a: WasmVal[]) => WasmVal).length === extArity) {
           dynKernelImports[extName] = kfn as (...a: WasmVal[]) => WasmVal;
@@ -571,6 +580,7 @@ export async function instantiateWasmGC(
         const exportedFn = dynExp[`fn:${fnName}`];
         if (typeof exportedFn === 'function') {
           const wasmFn = exportedFn as (...args: WasmVal[]) => WasmVal;
+          def.wasmFn = wasmFn;
           def.compiled = (...args: WasmVal[]) => {
             const saved = dynExp.$drive_enter();
             try {
@@ -580,6 +590,16 @@ export async function instantiateWasmGC(
               throw e;
             }
           };
+        }
+      }
+      for (const extName of linkedDynDeps) {
+        let deps = batchDependents.get(extName);
+        if (!deps) {
+          deps = new Set<string>();
+          batchDependents.set(extName, deps);
+        }
+        for (const { fnName } of entries) {
+          deps.add(fnName);
         }
       }
       return true;
@@ -1177,6 +1197,25 @@ export async function instantiateWasmGC(
           const def: DynDefun = { params, body: list[3], ast };
           dynamicFns.set(fnName, def);
           pendingWasmBatch.add(fnName);
+          const invalidQueue = [fnName];
+          const visited = new Set<string>(invalidQueue);
+          while (invalidQueue.length > 0) {
+            const cur = invalidQueue.pop()!;
+            const deps = batchDependents.get(cur);
+            if (!deps) continue;
+            batchDependents.delete(cur);
+            for (const depName of deps) {
+              if (visited.has(depName)) continue;
+              visited.add(depName);
+              const dep = dynamicFns.get(depName);
+              if (dep) {
+                dep.compiled = undefined;
+                dep.wasmFn = undefined;
+                pendingWasmBatch.add(depName);
+                invalidQueue.push(depName);
+              }
+            }
+          }
           const slot = dynSlotByName.get(fnName);
           if (slot !== undefined) {
             const dynId = dynFnById.length;
