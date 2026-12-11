@@ -264,7 +264,13 @@ export async function instantiateWasmGC(
       }
       case 9: return '#<closure>';
       case 10: return `#<error ${JSON.stringify(exp.$get_err(v))}>`;
-      default: return String(v);
+      default: {
+        try {
+          return String(v);
+        } catch {
+          return '#<wasm-obj>';
+        }
+      }
     }
   }
 
