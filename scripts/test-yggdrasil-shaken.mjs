@@ -47,6 +47,10 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const WARMUP = Number(process.env.YGG_WARMUP ?? 5);
 const RUNS = Number(process.env.YGG_RUNS ?? 21);
 const STAGE2_WARM_RUNS = 3;
+// Yggdrasil's stage-1 host: this checkout's own shen-wasm CLI (kernel 43.7) unless
+// YGGDRASIL_HOST says otherwise, so the shake never depends on sibling checkouts.
+const YGG_HOST =
+  process.env.YGGDRASIL_HOST ?? `${path.join(ROOT, 'node_modules', '.bin', 'tsx')} ${path.join(ROOT, 'scripts', 'shen-wasm-cli.mjs')}`;
 const hasGc = typeof globalThis.gc === 'function';
 const gc = () => globalThis.gc?.();
 
@@ -134,7 +138,7 @@ const median = (xs) => {
 function shake(progPath, outDir, noShake) {
   const args = ['shake', ...(noShake ? ['--no-shake'] : []), progPath, outDir];
   const t0 = performance.now();
-  execFileSync('yggdrasil', args, { stdio: 'pipe' });
+  execFileSync('yggdrasil', [...args, '--kernel', '43.7'], { stdio: 'pipe', env: { ...process.env, YGGDRASIL_HOST: YGG_HOST } });
   const ms = performance.now() - t0;
   const manifest = fs.readFileSync(path.join(outDir, 'yggdrasil.manifest.txt'), 'utf8');
   const kernelKl = fs.readFileSync(path.join(outDir, 'kernel.kl'), 'utf8');
@@ -143,6 +147,7 @@ function shake(progPath, outDir, noShake) {
     ms,
     needsEval: /needs-eval=true/.test(manifest),
     kernelVersion: /kernel-version=(\S+)/.exec(manifest)?.[1] ?? '?',
+    initFn: /^init=(\S+)/m.exec(manifest)?.[1] ?? 'shen.initialise',
     kl: `${HOST_PRELUDE_KL}\n${kernelKl}\n${userKl}\n`,
     klBytes: Buffer.byteLength(kernelKl) + Buffer.byteLength(userKl),
   };
@@ -156,7 +161,7 @@ const ARTIFACT_FIELDS = ['symbols', 'strings', 'deepCalls', 'valid', 'validation
  * keeps background tier-up / GC work from previously compiled modules (e.g. a 700 KB full
  * kernel compiled a moment earlier) out of the "cold" numbers.
  */
-async function aotChild(artifactDir, expected) {
+async function aotChild(artifactDir, expected, initFn) {
   const meta = JSON.parse(fs.readFileSync(path.join(artifactDir, 'artifact.json'), 'utf8'));
   const artifact = { ...meta, binary: new Uint8Array(fs.readFileSync(path.join(artifactDir, 'artifact.wasm'))) };
   const r = {};
@@ -168,7 +173,7 @@ async function aotChild(artifactDir, expected) {
     const tBoot0 = performance.now();
     inst = await instantiateWasmGC(artifact);
     inst.callExport('ygg.boot-streams');
-    inst.callExport('shen.initialise');
+    inst.callExport(initFn);
     r.coldStartMs = performance.now() - tBoot0;
   } catch (e) {
     return done({ stage: 'startup', error: inst ? inst.formatError(e) : String(e?.message ?? e) });
@@ -249,7 +254,7 @@ function runConfig(cfg, sliceInfo, tc, caseDir) {
     JSON.stringify(Object.fromEntries(ARTIFACT_FIELDS.map((k) => [k, compiled.artifact[k]])))
   );
 
-  const child = spawnSelf('AOT', ['--aot-run', artifactDir, tc.expected]);
+  const child = spawnSelf('AOT', ['--aot-run', artifactDir, tc.expected, sliceInfo.initFn]);
   if (child.crashed) return fail('crash', child.error);
   Object.assign(r, child);
   return r;
@@ -337,6 +342,7 @@ async function main() {
   const all = [];
 
   try {
+    console.log(`Yggdrasil host: ${YGG_HOST}`);
     console.log(`=== Yggdrasil AOT WasmGC: Shaken vs. Full (O2, deepCalls, treeShake: false; warm = median of ${RUNS} after ${WARMUP} warmup) ===\n`);
     const hdr =
       `${'Program'.padEnd(24)} ${'Config'.padEnd(32)} ${'Status'.padEnd(6)} ${'KB'.padStart(7)} ` +
@@ -422,7 +428,7 @@ async function main() {
 
 const CHILD_MODES = {
   '--stage2-ref': () => stage2Child(process.argv[3], process.argv[4]),
-  '--aot-run': () => aotChild(process.argv[3], process.argv[4]),
+  '--aot-run': () => aotChild(process.argv[3], process.argv[4], process.argv[5]),
 };
 const entry = CHILD_MODES[process.argv[2]] ?? main;
 entry().catch((err) => {

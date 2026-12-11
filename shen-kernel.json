@@ -1,0 +1,88 @@
+{
+  "_comment": [
+    "ShenOSKernel release this repo builds against. Not vendored: scripts/fetch-kernel.mjs and flake.nix fetch the archive, check sha256, unpack it to vendor/shen-<version>/ and generate src/data/shen43Kernel.ts from files[]."
+  ],
+  "version": "43.7",
+  "tag": "shen-43.7",
+  "commit": "7b1d1305a4acab575cffda344c6048b14b0e37c7",
+  "release_date": "2026-11-19",
+  "repo": "Shen-Language/shen-sources",
+  "sha256": "55911dd95b719aa0eaeff8fbd926fcbbb9cfafab04dc01f6e283750b9461e487",
+  "files": [
+    {
+      "id": "declarations",
+      "filename": "declarations.kl",
+      "role": "Arity tables, datatype metadata & lambda entry builders"
+    },
+    {
+      "id": "dict",
+      "filename": "dict.kl",
+      "role": "Hash-table dictionary implementation over absvector"
+    },
+    {
+      "id": "load",
+      "filename": "load.kl",
+      "role": "File loader, package expansion & source-form handlers"
+    },
+    {
+      "id": "macros",
+      "filename": "macros.kl",
+      "role": "Standard Shen macroexpander & syntactic sugar"
+    },
+    {
+      "id": "sequent",
+      "filename": "sequent.kl",
+      "role": "Sequent calculus rule compiler for Shen datatypes"
+    },
+    {
+      "id": "sys",
+      "filename": "sys.kl",
+      "role": "System utilities, property vectors & I/O helpers"
+    },
+    {
+      "id": "toplevel",
+      "filename": "toplevel.kl",
+      "role": "Interactive REPL loop, error recovery & credits banner"
+    },
+    {
+      "id": "track",
+      "filename": "track.kl",
+      "role": "Function tracing, stepping & profiling instrumentation"
+    },
+    {
+      "id": "types",
+      "filename": "types.kl",
+      "role": "Core type theory rules & datatype definitions"
+    },
+    {
+      "id": "writer",
+      "filename": "writer.kl",
+      "role": "Pretty-printer, string formatting & stream output"
+    },
+    {
+      "id": "yacc",
+      "filename": "yacc.kl",
+      "role": "Shen-YACC parser generator (defcc / compile)"
+    },
+    {
+      "id": "core",
+      "filename": "core.kl",
+      "role": "Pattern compiler, define -> KLambda translator & list ops"
+    },
+    {
+      "id": "reader",
+      "filename": "reader.kl",
+      "role": "S-expression & Shen surface syntax lexer / reader"
+    },
+    {
+      "id": "prolog",
+      "filename": "prolog.kl",
+      "role": "Embedded Prolog compiler, unification & backtracking engine"
+    },
+    {
+      "id": "t-star",
+      "filename": "t-star.kl",
+      "role": "T* sequent calculus type checker & proof search engine"
+    }
+  ]
+}
