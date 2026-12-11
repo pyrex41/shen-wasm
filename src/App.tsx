@@ -19,12 +19,13 @@ export default function App() {
   const [activeLabel, setActiveLabel] = useState<string>(CODE_PRESETS[0].title);
   const [optLevel, setOptLevel] = useState<CompileOptLevel>('O2');
   const [deepCalls, setDeepCalls] = useState<boolean>(false);
+  const [treeShake, setTreeShake] = useState<boolean>(true);
   const [compilation, setCompilation] = useState<CompilationResult | null>(null);
   const [execution, setExecution] = useState<ExecutionResult | null>(null);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
 
-  const runCompileAndExecute = useCallback(async (codeToRun: string, level: CompileOptLevel, enableDeepCalls: boolean) => {
-    const comp = compileKLambdaToWasmGC(codeToRun, { optLevel: level, deepCalls: enableDeepCalls });
+  const runCompileAndExecute = useCallback(async (codeToRun: string, level: CompileOptLevel, enableDeepCalls: boolean, enableTreeShake: boolean = treeShake) => {
+    const comp = compileKLambdaToWasmGC(codeToRun, { optLevel: level, deepCalls: enableDeepCalls, treeShake: enableTreeShake });
     setCompilation(comp);
 
     if (!comp.ok || !comp.artifact) {
@@ -180,6 +181,11 @@ export default function App() {
             onChangeOptLevel={handleChangeOptLevel}
             deepCalls={deepCalls}
             onChangeDeepCalls={handleChangeDeepCalls}
+            treeShake={treeShake}
+            onChangeTreeShake={(next) => {
+              setTreeShake(next);
+              runCompileAndExecute(source, optLevel, deepCalls, next);
+            }}
             onChangeSource={setSource}
             onSelectPreset={handleSelectPreset}
             onUploadProgram={(filename, code) => handleUploadProgram(filename, code)}

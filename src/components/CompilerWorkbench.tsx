@@ -22,6 +22,8 @@ interface CompilerWorkbenchProps {
   onChangeOptLevel: (next: CompileOptLevel) => void;
   deepCalls: boolean;
   onChangeDeepCalls: (next: boolean) => void;
+  treeShake: boolean;
+  onChangeTreeShake: (next: boolean) => void;
   onChangeSource: (next: string) => void;
   onSelectPreset: (id: string) => void;
   onUploadProgram: (filename: string, code: string) => void;
@@ -50,6 +52,8 @@ export function CompilerWorkbench({
   onChangeOptLevel,
   deepCalls,
   onChangeDeepCalls,
+  treeShake,
+  onChangeTreeShake,
   onChangeSource,
   onSelectPreset,
   onUploadProgram,
@@ -206,6 +210,22 @@ export function CompilerWorkbench({
             }`}
           >
             Deep Calls: {deepCalls ? 'ON' : 'OFF'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onChangeTreeShake(!treeShake)}
+            title="Yggdrasil dead-function tree shaking on L0 KLambda AST"
+            className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              treeShake
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                : 'bg-white border-slate-300 text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            Yggdrasil Shake: {treeShake ? 'ON' : 'OFF'}
+            {compilation?.treeShakeStats && compilation.treeShakeStats.removedDefuns > 0
+              ? ` (-${compilation.treeShakeStats.removedDefuns})`
+              : ''}
           </button>
 
           {compilation && (

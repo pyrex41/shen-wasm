@@ -21,6 +21,7 @@ import {
   ppL0Program,
 } from './nanopass/passes';
 import { readKLambda } from './nanopass/reader';
+import { treeShakeL0, type TreeShakeStats } from './nanopass/treeShake';
 import { formatHexDump } from './wasmgc/binary';
 import {
   type L7_WasmGCModule,
@@ -34,6 +35,7 @@ export interface CompileOptions {
   deepCalls?: boolean;
   redefinable?: boolean;
   dynamicModule?: boolean;
+  treeShake?: boolean;
   resolveSymId?: (name: string) => number;
 }
 
@@ -44,6 +46,7 @@ export interface CompilationResult {
   failedStage?: string;
   totalCompileMs: number;
   snapshots: PassSnapshot[];
+  treeShakeStats?: TreeShakeStats;
   l7Module?: L7_WasmGCModule;
   artifact?: L8_WasmGCArtifact;
   hexDump?: string;
@@ -56,13 +59,17 @@ export function compileKLambdaToWasmGC(
   const optLevel: CompileOptLevel = options.optLevel ?? 'O2';
   const deepCalls = Boolean(options.deepCalls);
   const redefinable = Boolean(options.redefinable);
+  const treeShake = options.treeShake ?? true;
   const snapshots: PassSnapshot[] = [];
   const tStart = performance.now();
   let stage = 'L0: Reader';
+  let shaken: ReturnType<typeof treeShakeL0> | null = null;
 
   try {
     const t0 = performance.now();
-    const l0 = readKLambda(source);
+    const parsedL0 = readKLambda(source);
+    shaken = treeShake ? treeShakeL0(parsedL0) : null;
+    const l0 = shaken ? shaken.program : parsedL0;
     const readMs = performance.now() - t0;
     snapshots.push({
       id: 'read-kl',
@@ -144,6 +151,7 @@ export function compileKLambdaToWasmGC(
       failedStage: stage,
       totalCompileMs: performance.now() - tStart,
       snapshots,
+      treeShakeStats: shaken?.stats,
     };
   }
 }
