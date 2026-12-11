@@ -580,7 +580,7 @@ export async function instantiateWasmGC(
     }
     const res = compileKLambdaToWasmGC(klSource, {
       optLevel: 'O2',
-      deepCalls: true,
+      deepCalls: false,
       dynamicModule: true,
       resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
     });
