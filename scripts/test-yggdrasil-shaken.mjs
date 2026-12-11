@@ -16,9 +16,11 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { compileKLambdaToWasmGC } from '../src/compiler/pipeline.ts';
 import { instantiateWasmGC } from '../src/compiler/wasmgc/runtime.ts';
+import { bootShenImage, instantiateStandaloneWasm } from './wasm-host-io.mjs';
 
 const ROOT = process.cwd();
 const TESTS_DIR = path.join(ROOT, 'vendor', 'shen-43.7', 'tests');
+const STAGE2_WASM = path.join(ROOT, 'build', 'shen-stage2.wasm');
 
 const CASES = [
   {
@@ -144,38 +146,62 @@ async function runCase(tmpBase, tc) {
 
 async function main() {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'shen-wasm-ygg-'));
-  console.log('=== Yggdrasil-Shaken Shen 43.7 Test Suite on shen-wasm (O2) ===\n');
+
+  // Boot full stage-2 image for apples-to-apples comparison
+  const stage2Bytes = fs.statSync(STAGE2_WASM).size;
+  const tBoot0 = performance.now();
+  const { instance: stage2 } = await instantiateStandaloneWasm(STAGE2_WASM, ROOT);
+  bootShenImage(stage2);
+  const stage2BootMs = performance.now() - tBoot0;
+
+  const runOnStage2 = (tc) => {
+    const code = `(do (load "vendor/shen-43.7/tests/${tc.file}") ${tc.expr})`;
+    stage2.clearStdout();
+    const t0 = performance.now();
+    stage2.callExport('shen-wasm.eval-input', stage2.jsToWasm(code));
+    const ms = performance.now() - t0;
+    const out = stage2.getStdout().join('').trim();
+    const ok = out.includes(tc.expected);
+    return { ok, ms, out };
+  };
+
+  console.log('=== Apples-to-Apples: Full build/shen-stage2.wasm vs. Yggdrasil-Shaken Standalone WasmGC ===');
+  console.log(`Full image: build/shen-stage2.wasm (${(stage2Bytes / 1024).toFixed(1)} KB, boot ${stage2BootMs.toFixed(1)}ms)\n`);
   console.log(
-    `${'Program'.padEnd(24)} ${'Status'.padEnd(6)} ${'eval?'.padEnd(6)} ${'KL KB'.padStart(7)} ${'Wasm KB'.padStart(8)} ${'Shake'.padStart(8)} ${'Compile'.padStart(9)} ${'Run'.padStart(8)}`
+    `${'Program'.padEnd(24)} ${'Status'.padEnd(6)} ${'Shaken KB'.padStart(9)} ${'Full Run'.padStart(10)} ${'Shaken Run'.padStart(11)} ${'Speedup'.padStart(9)} ${'Compile'.padStart(9)}`
   );
   console.log('-'.repeat(84));
 
   let passed = 0;
   let totalWasm = 0;
   let totalCompile = 0;
-  let totalRun = 0;
+  let totalFullRun = 0;
+  let totalShakenRun = 0;
 
   try {
     for (const tc of CASES) {
+      const full = runOnStage2(tc);
       const r = await runCase(tmpBase, tc);
-      const status = r.ok ? 'PASS' : 'FAIL';
-      const evalStr = r.needsEval ? 'yes' : 'no';
-      const klKb = (r.klBytes / 1024).toFixed(1);
+      const bothOk = full.ok && r.ok;
+      const status = bothOk ? 'PASS' : 'FAIL';
       const wasmKb = r.wasmBytes ? (r.wasmBytes / 1024).toFixed(1) : '-';
-      const shakeStr = `${r.shakeMs.toFixed(0)}ms`;
+      const fullStr = `${full.ms.toFixed(1)}ms`;
+      const shakenStr = r.runMs !== undefined ? `${r.runMs.toFixed(1)}ms` : '-';
+      const speedup = r.runMs ? `${(full.ms / r.runMs).toFixed(1)}x` : '-';
       const compStr = `${r.compileMs.toFixed(0)}ms`;
-      const runStr = r.runMs !== undefined ? `${r.runMs.toFixed(1)}ms` : '-';
 
       console.log(
-        `${tc.name.padEnd(24)} ${status.padEnd(6)} ${evalStr.padEnd(6)} ${klKb.padStart(7)} ${wasmKb.padStart(8)} ${shakeStr.padStart(8)} ${compStr.padStart(9)} ${runStr.padStart(8)}`
+        `${tc.name.padEnd(24)} ${status.padEnd(6)} ${wasmKb.padStart(9)} ${fullStr.padStart(10)} ${shakenStr.padStart(11)} ${speedup.padStart(9)} ${compStr.padStart(9)}`
       );
-      if (r.ok) {
+      if (bothOk) {
         passed++;
         totalWasm += r.wasmBytes;
         totalCompile += r.compileMs;
-        totalRun += r.runMs;
+        totalFullRun += full.ms;
+        totalShakenRun += r.runMs;
       } else {
-        console.log(`   -> [${r.stage}] ${r.error}`);
+        if (!full.ok) console.log(`   -> [full] expected ${tc.expected}, got ${full.out}`);
+        if (!r.ok) console.log(`   -> [shaken:${r.stage}] ${r.error}`);
       }
     }
   } finally {
@@ -183,10 +209,12 @@ async function main() {
   }
 
   console.log('-'.repeat(84));
+  const avgKb = totalWasm / Math.max(1, passed) / 1024;
+  const sizeRatio = stage2Bytes / (totalWasm / Math.max(1, passed));
   console.log(
-    `Passed: ${passed}/${CASES.length} | Avg Wasm: ${(totalWasm / Math.max(1, passed) / 1024).toFixed(1)} KB | Total Compile: ${totalCompile.toFixed(0)}ms | Total Run: ${totalRun.toFixed(1)}ms`
+    `Passed: ${passed}/${CASES.length} | Avg Shaken: ${avgKb.toFixed(1)} KB (${sizeRatio.toFixed(1)}x smaller than ${(stage2Bytes / 1024).toFixed(1)} KB stage2) | Full: ${totalFullRun.toFixed(1)}ms vs Shaken: ${totalShakenRun.toFixed(1)}ms (${(totalFullRun / totalShakenRun).toFixed(1)}x faster)`
   );
-  assert.equal(passed, CASES.length, `Only ${passed}/${CASES.length} shaken tests passed`);
+  assert.equal(passed, CASES.length, `Only ${passed}/${CASES.length} tests passed`);
 }
 
 main().catch((err) => {

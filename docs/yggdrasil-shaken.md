@@ -22,22 +22,24 @@ npm run test:yggdrasil
 
 ---
 
-## Benchmark & Verification Results
+## Apples-to-Apples Comparison: Full Stage-2 Image vs. Yggdrasil-Shaken Standalone WasmGC
 
-Measured on Node.js 22+ (V8 WasmGC) via `scripts/test-yggdrasil-shaken.mjs` across 9 official Shen 43.7 test programs from `vendor/shen-43.7/tests/`, each shaken and compiled independently:
+Measured on Node.js 22+ (V8 WasmGC) via `npm run test:yggdrasil` (`scripts/test-yggdrasil-shaken.mjs`), comparing the **exact same 9 official Shen 43.7 test programs** run two ways:
+1. **Full image**: Dynamically loaded via `(do (load "...") <expr>)` on the already-booted `build/shen-stage2.wasm` (**1418.1 KB**, boot `25.8 ms`).
+2. **Yggdrasil-shaken**: Shaken independently with `yggdrasil shake`, AOT-compiled with `shen-wasm` (`O2`), and timed end-to-end (cold instantiate + `(shen.initialise)` + `(main)`).
 
-| Program | Status | `needs-eval` | Shaken `.kl` | Standalone `.wasm` | Shake | Compile (`O2`) | Run (boot + exec) |
-| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| `prime.shen` | PASS | `no` | 13.3 KB | **25.0 KB** | 373 ms | 45 ms | **3.7 ms** |
-| `n queens.shen` | PASS | `no` | 15.0 KB | **27.1 KB** | 397 ms | 32 ms | **3.8 ms** |
-| `bubble version 2.shen` | PASS | `no` | 13.6 KB | **26.2 KB** | 406 ms | 26 ms | **1.9 ms** |
-| `einsteins-riddle.shen` | PASS | `no` | 27.7 KB | **71.2 KB** | 419 ms | 61 ms | **20.6 ms** |
-| `powerset.shen` | PASS | `no` | 13.7 KB | **25.2 KB** | 396 ms | 22 ms | **2.3 ms** |
-| `cartprod.shen` | PASS | `no` | 13.5 KB | **24.9 KB** | 388 ms | 21 ms | **2.0 ms** |
-| `change.shen` | PASS | `no` | 13.1 KB | **24.7 KB** | 418 ms | 19 ms | **1.8 ms** |
-| `unification.shen` | PASS | `no` | 15.5 KB | **28.1 KB** | 421 ms | 27 ms | **2.8 ms** |
-| `calculator.shen` | PASS | `no` | 14.1 KB | **26.8 KB** | 455 ms | 20 ms | **3.1 ms** |
-| **Total / Average** | **9 / 9** | — | **15.5 KB avg** | **31.0 KB avg** | — | **273 ms total** | **41.8 ms total** |
+| Program | Status | Shaken `.wasm` | Full Run | Shaken Run | Speedup | Compile (`O2`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `prime.shen` | PASS | **25.0 KB** | 47.1 ms | **2.3 ms** | **20.1×** | 54 ms |
+| `n queens.shen` | PASS | **27.1 KB** | 21.9 ms | **2.7 ms** | **8.0×** | 31 ms |
+| `bubble version 2.shen` | PASS | **26.2 KB** | 6.3 ms | **1.8 ms** | **3.5×** | 24 ms |
+| `einsteins-riddle.shen` | PASS | **71.2 KB** | 104.3 ms | **19.4 ms** | **5.4×** | 58 ms |
+| `powerset.shen` | PASS | **25.2 KB** | 4.2 ms | **2.2 ms** | **1.9×** | 23 ms |
+| `cartprod.shen` | PASS | **24.9 KB** | 4.1 ms | **1.8 ms** | **2.2×** | 22 ms |
+| `change.shen` | PASS | **24.7 KB** | 3.6 ms | **1.9 ms** | **1.9×** | 21 ms |
+| `unification.shen` | PASS | **28.1 KB** | 6.0 ms | **3.0 ms** | **2.0×** | 21 ms |
+| `calculator.shen` | PASS | **26.8 KB** | 34.0 ms | **1.9 ms** | **17.9×** | 18 ms |
+| **Total / Average** | **9 / 9** | **31.0 KB avg** *(45.7× smaller)* | **231.6 ms** | **37.2 ms** | **6.2× faster** | **272 ms total** |
 
 ---
 
