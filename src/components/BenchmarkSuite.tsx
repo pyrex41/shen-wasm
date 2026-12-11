@@ -4,6 +4,8 @@ import type { CompileOptLevel } from '../compiler/nanopass/ast';
 import { compileKLambdaToWasmGC } from '../compiler/pipeline';
 import { instantiateWasmGC } from '../compiler/wasmgc/runtime';
 import { PR26_BENCHMARKS, type BenchmarkSpec } from '../data/presets';
+import { SHEN_SUITE_BENCHMARKS } from '../data/shenSuiteBenchmarks';
+import { bootShen43WasmGC } from '../compiler/shenBoot';
 
 interface LevelRun {
   ok: boolean;
@@ -32,6 +34,56 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
   const [results, setResults] = useState<Record<string, BenchmarkComparison>>({});
   const [runningId, setRunningId] = useState<string | null>(null);
   const [runningAll, setRunningAll] = useState(false);
+  const [shenSuiteResults, setShenSuiteResults] = useState<
+    Record<string, { ok: boolean; loadMs: number; evalMs: number; result: string; matched: boolean; error?: string }>
+  >({});
+  const [runningShenSuite, setRunningShenSuite] = useState(false);
+
+  const handleRunShenSuite = async () => {
+    setRunningShenSuite(true);
+    setShenSuiteResults({});
+    try {
+      const runtime = await bootShen43WasmGC();
+      for (const spec of SHEN_SUITE_BENCHMARKS) {
+        await new Promise((r) => setTimeout(r, 10));
+        const tLoad0 = performance.now();
+        const loadRes = runtime.evalShen(spec.source);
+        const loadMs = performance.now() - tLoad0;
+        if (!loadRes.ok) {
+          setShenSuiteResults((prev) => ({
+            ...prev,
+            [spec.id]: {
+              ok: false,
+              loadMs,
+              evalMs: 0,
+              result: '',
+              matched: false,
+              error: loadRes.error ?? 'Load failed',
+            },
+          }));
+          continue;
+        }
+        const tEval0 = performance.now();
+        const evalRes = runtime.evalShen(spec.expr);
+        const evalMs = performance.now() - tEval0;
+        const resultStr = evalRes.output ?? '';
+        const matched = evalRes.ok && resultStr.trim() === spec.expected;
+        setShenSuiteResults((prev) => ({
+          ...prev,
+          [spec.id]: {
+            ok: evalRes.ok,
+            loadMs,
+            evalMs,
+            result: resultStr,
+            matched,
+            error: evalRes.error,
+          },
+        }));
+      }
+    } finally {
+      setRunningShenSuite(false);
+    }
+  };
 
   async function measureLevel(spec: BenchmarkSpec, optLevel: CompileOptLevel): Promise<LevelRun> {
     const compiled = compileKLambdaToWasmGC(spec.source, { optLevel });
@@ -288,6 +340,83 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
               })}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Shen 43.7 Test Suite (9 Programs) */}
+      <div className="space-y-3 pt-2">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900">
+              Shen 43.7 Test Suite (9 Programs)
+            </h2>
+            <p className="text-xs text-slate-600">
+              Official <code className="font-mono">vendor/shen-43.7/tests/</code> programs executed on the booted Shen 43.7 WasmGC image.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleRunShenSuite}
+            disabled={runningShenSuite || runningAll || runningId !== null}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {runningShenSuite ? 'Running Shen 43.7 Suite...' : 'Run All 9 Shen Tests'}
+          </button>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="py-3 px-4">Program</th>
+                  <th className="py-3 px-4">Expression</th>
+                  <th className="py-3 px-4 text-right">Load</th>
+                  <th className="py-3 px-4 text-right">Eval</th>
+                  <th className="py-3 px-4">Result</th>
+                  <th className="py-3 px-4">Expected</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {SHEN_SUITE_BENCHMARKS.map((spec) => {
+                  const res = shenSuiteResults[spec.id];
+                  return (
+                    <tr key={spec.id} className="hover:bg-slate-50/50">
+                      <td className="py-3 px-4 font-mono font-medium text-slate-900 whitespace-nowrap">
+                        {spec.name}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-700">
+                        {spec.expr}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {res ? `${res.loadMs.toFixed(1)} ms` : '—'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 font-medium whitespace-nowrap">
+                        {res ? `${res.evalMs.toFixed(1)} ms` : '—'}
+                      </td>
+                      <td className="py-3 px-4 font-mono whitespace-nowrap">
+                        {res ? (
+                          res.ok ? (
+                            <span className={res.matched ? 'text-emerald-700 font-semibold' : 'text-red-600 font-semibold'}>
+                              {res.result} {res.matched ? '✓' : '✗'}
+                            </span>
+                          ) : (
+                            <span className="text-red-600">Error: {res.error}</span>
+                          )
+                        ) : (
+                          <span className="text-slate-400">Not run</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">
+                        {spec.expected}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
