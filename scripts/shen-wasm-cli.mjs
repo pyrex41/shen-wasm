@@ -81,20 +81,54 @@ function escapeShenString(str) {
   return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+/**
+ * `eval` accepts either a bare expression (`shen-wasm eval '(+ 1 2)'`) or the
+ * stage-1 host contract other Shen CLIs share and Yggdrasil drives:
+ *   shen-wasm eval [-q] [-l FILE]... [-e EXPR]...
+ * Steps run left to right; -l loads a .shen file (relative to the cwd) and -e
+ * evaluates an expression. -q is accepted for compatibility (there is no banner).
+ */
+function parseEvalSteps(args) {
+  if (!args.some((a) => a === '-q' || a === '-l' || a === '-e')) {
+    return [{ kind: 'expr', text: args.join(' ') }];
+  }
+  const steps = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-q') continue;
+    if (a === '-l' || a === '-e') {
+      if (i + 1 >= args.length) throw new Error(`"eval ${a}" needs an argument`);
+      const v = args[++i];
+      steps.push(a === '-l' ? { kind: 'load', text: `(load "${escapeShenString(v)}")` } : { kind: 'expr', text: v });
+      continue;
+    }
+    throw new Error(`"eval": unexpected argument ${JSON.stringify(a)} (use -l FILE / -e EXPR)`);
+  }
+  return steps;
+}
+
 async function cmdEval(args) {
   if (args.length === 0) {
-    console.error('Error: "eval" requires a Shen expression.\nUsage: shen-wasm eval \'<expr>\'');
+    console.error('Error: "eval" requires a Shen expression.\nUsage: shen-wasm eval \'<expr>\' | shen-wasm eval [-q] [-l FILE]... [-e EXPR]...');
     process.exit(1);
   }
-  const expr = args.join(' ');
+  let steps;
+  try {
+    steps = parseEvalSteps(args);
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
   const instance = await bootStage2(process.cwd());
-  const res = evalShen(instance, expr);
-  if (res.out) {
-    process.stdout.write(res.out.endsWith('\n') ? res.out : `${res.out}\n`);
-  }
-  if (!res.ok) {
-    console.error(res.err);
-    process.exit(1);
+  for (const step of steps) {
+    const res = evalShen(instance, step.text);
+    if (res.out) {
+      process.stdout.write(res.out.endsWith('\n') ? res.out : `${res.out}\n`);
+    }
+    if (!res.ok) {
+      console.error(res.err);
+      process.exit(1);
+    }
   }
 }
 
