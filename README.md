@@ -124,10 +124,21 @@ All six checks can be run from the repository root:
 npm run lint             # TypeScript type check (tsc --noEmit)
 npm run test:smoke       # 9 presets (O0+O2), Phase 1 soundness & Shen 43.7 showcase
 npm run bootstrap:shen   # Pure-Shen IEEE-754 f64 tests + 3-stage fixed-point bootstrap
-npm run test:shen-suite  # 20 Shen 43.7 certification tests on standalone build/shen-stage2.wasm
+npm run test:shen-suite  # 39 Shen 43.7 certification tests on standalone build/shen-stage2.wasm (~2.3s total)
 npm run test:rosette     # Racket + Rosette (Z3 SMT) verifier & synthesizer RackUnit suite
 npm run build            # Production Vite bundle build
 ```
+
+### Full Shen 43.7 Test Suite Timing
+
+Measured on Node.js 22+ (V8 WasmGC) running standalone `build/shen-stage2.wasm` via `npm run test:shen-suite`:
+
+| Phase / Benchmark | Result | Time |
+| :--- | :--- | :--- |
+| Boot `build/shen-stage2.wasm` (15 `.kl` kernel files + `init.kl`) | Standalone ready | **~34 ms** |
+| Official Shen 43.7 kernel test harness (`runme.shen`) | **154 / 154 passed (100%)** | **~1.7–2.0 s** |
+| Remaining 38 certification tests (soundness, Prolog, YACC, T\*, `einsteins-riddle`, `n queens`, `calculator`, 20k-deep `$UNWIND`, dynamic `eval-kl`) | **38 / 38 passed** | **~250 ms** |
+| **Full certification suite (`npm run test:shen-suite`)** | **39 / 39 passed** | **~2.3 s** |
 
 ---
 
@@ -139,6 +150,7 @@ npm run build            # Production Vite bundle build
 | [`docs/design.md`](docs/design.md) | 9-stage Nanopass IR pipeline, WasmGC 3.0 value tagging, IEEE-754 `-0.0`/`NaN`, zero-throw `trap-error`, Fuel + `$UNWIND`, and mutable function cells |
 | [`docs/bootstrap.md`](docs/bootstrap.md) | Self-hosted Shen 43.7 compiler (`compiler-shen/*.shen`), `"shen-wasm-meta"` standalone ABI, 3-stage fixed-point bootstrap, and Stage-2 certification |
 | [`docs/superopt.md`](docs/superopt.md) | Experimental Wasm Superoptimizer architecture, CEGIS loop, all UI modes & proof badges, Racket + Rosette Z3 SMT engine, CLI flags, and server API |
+| [`docs/shen-jit-comparison.md`](docs/shen-jit-comparison.md) | Architectural, optimization, and performance comparison between `shen-wasm` and `shen-jit` |
 
 ---
 
