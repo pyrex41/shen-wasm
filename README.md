@@ -151,6 +151,7 @@ Measured on Node.js 22+ (V8 WasmGC) running standalone `build/shen-stage2.wasm` 
 | [`docs/bootstrap.md`](docs/bootstrap.md) | Self-hosted Shen 43.7 compiler (`compiler-shen/*.shen`), `"shen-wasm-meta"` standalone ABI, 3-stage fixed-point bootstrap, and Stage-2 certification |
 | [`docs/superopt.md`](docs/superopt.md) | Experimental Wasm Superoptimizer architecture, CEGIS loop, all UI modes & proof badges, Racket + Rosette Z3 SMT engine, CLI flags, and server API |
 | [`docs/shen-jit-comparison.md`](docs/shen-jit-comparison.md) | Architectural, optimization, and performance comparison between `shen-wasm` and `shen-jit` |
+| [`docs/yggdrasil-shaken.md`](docs/yggdrasil-shaken.md) | Yggdrasil tree-shaken Shen 43.7 standalone WasmGC builds, binary sizes, and benchmark results |
 
 ---
 

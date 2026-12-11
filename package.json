@@ -17,6 +17,7 @@
     "test:smoke": "tsx scripts/test-smoke.mjs",
     "bootstrap:shen": "tsx scripts/bootstrap-shen.mjs",
     "test:shen-suite": "tsx scripts/test-shen-suite.mjs",
+    "test:yggdrasil": "tsx scripts/test-yggdrasil-shaken.mjs",
     "test:rosette": "racket ../wasm-superopt/rosette/shen-wasm/tests.rkt"
   },
   "dependencies": {
