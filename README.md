@@ -118,6 +118,8 @@ See [`docs/superopt.md`](docs/superopt.md) for the full CLI (`tools/rosette-supe
 
 ## Verification & Test Matrix
 
+The ShenOSKernel 43.7 sources are pinned in `shen-kernel.json` (release tag + archive SHA-256), not vendored. `npm install` (postinstall), `npm run kernel:fetch`, or `nix develop` fetches and verifies them into `vendor/shen-43.7/` and generates `src/data/shen43Kernel.ts`.
+
 All six checks can be run from the repository root:
 
 ```bash
@@ -176,7 +178,7 @@ shen-wasm/
 │   ├── components/           #   Workbench, Shen REPL, Kernel Explorer, Benchmarks, Superopt, Architecture
 │   └── data/                 #   Presets & bundled Shen 43.7 kernel sources
 ├── tools/rosette-superopt/   # Racket + Rosette (Z3 SMT) Wasm semantics, verifier, synthesizer & CLI
-├── vendor/shen-43.7/         # Official Shen 43.7 KLambda kernel files & test suite
+├── vendor/shen-43.7/         # (gitignored) official ShenOSKernel 43.7, fetched by hash from shen-kernel.json
 ├── flake.nix                 # Reproducible Nix devShell (Node 22, Wasmtime, Racket, Z3)
 └── server.ts                 # Express + Vite server (/api/health, /api/superopt/*)
 ```

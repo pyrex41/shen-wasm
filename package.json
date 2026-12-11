@@ -18,7 +18,9 @@
     "bootstrap:shen": "tsx scripts/bootstrap-shen.mjs",
     "test:shen-suite": "tsx scripts/test-shen-suite.mjs",
     "test:yggdrasil": "tsx --stack-size=4000 --expose-gc scripts/test-yggdrasil-shaken.mjs",
-    "test:rosette": "racket ../wasm-superopt/rosette/shen-wasm/tests.rkt"
+    "test:rosette": "racket ../wasm-superopt/rosette/shen-wasm/tests.rkt",
+    "kernel:fetch": "node scripts/fetch-kernel.mjs",
+    "postinstall": "node scripts/fetch-kernel.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",

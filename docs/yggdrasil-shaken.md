@@ -20,7 +20,7 @@ Run the benchmark/verification suite with:
 npm run test:yggdrasil   # = tsx --stack-size=4000 --expose-gc scripts/test-yggdrasil-shaken.mjs
 ```
 
-This requires `yggdrasil` on `PATH` and `build/shen-stage2.wasm` (`npm run bootstrap:shen`). `--stack-size=4000` is needed because compiling the full ~330 KB kernel recurses deeper than V8's default stack allows. `--expose-gc` lets the harness call `gc()` before each timed section; the harness asserts that `gc()` is available in the parent and in every child process.
+This requires `yggdrasil` on `PATH` (a build that pins ShenOSKernel 43.7) and `build/shen-stage2.wasm` (`npm run bootstrap:shen`). Yggdrasil's stage-1 host is this checkout's own CLI (`tsx scripts/shen-wasm-cli.mjs`, kernel 43.7) unless `YGGDRASIL_HOST` is set, and every shake passes `--kernel 43.7`. `--stack-size=4000` is needed because compiling the full ~330 KB kernel recurses deeper than V8's default stack allows. `--expose-gc` lets the harness call `gc()` before each timed section; the harness asserts that `gc()` is available in the parent and in every child process.
 
 ---
 
@@ -39,7 +39,7 @@ For each of the 9 official Shen test programs, the harness appends `(define main
 Metrics per configuration:
 
 - **`.wasm` KB** and **Compile ms**: measured in the parent process. Every binary must pass `WebAssembly.validate()`.
-- **Cold start**: `instantiateWasmGC(artifact)`, which includes V8's `WebAssembly.compile` of the module, plus the host-stream prelude, plus `callExport('shen.initialise')`.
+- **Cold start**: `instantiateWasmGC(artifact)`, which includes V8's `WebAssembly.compile` of the module, plus the host-stream prelude, plus a call to the manifest's `init=` function (`shen.initialise`).
 - **Cold exec**: the first `callExport('main')`.
 - **Warm exec**: the median of 21 `main` calls after 5 warmup calls. Override with `YGG_WARMUP` / `YGG_RUNS`. More than a handful of runs is needed because V8 tiers code up during the first calls; with 5 runs, einsteins-riddle looked spuriously slower when shaken.
 - Every cold, warmup and warm `main` result must equal `expected` exactly.
@@ -48,7 +48,7 @@ Cold start and exec are measured **in a fresh child process per configuration**.
 
 **Host-stream prelude.** Yggdrasil's kernel slice leaves stream binding to the host port, and `shen.initialise` reads `*stoutput*`. Every configuration therefore gets the same prelude, `(defun ygg.boot-streams () ...)`, which sets `*stoutput*`, `*stinput*`, `*sterror*` and `*home-directory*`. It is a definition, not a top-level expression. It is called via `callExport` just before `shen.initialise`, and its cost is counted in cold start.
 
-**Environment for the numbers below:** a single run of `scripts/test-yggdrasil-shaken.mjs` on 2026-12-11 against source commit `d5523fc` (plus this change). Node.js v22.23.3, Apple M5, macOS. Yggdrasil slices report `kernel-version=43.4`. Timings below ~0.01 ms are at timer resolution and should be read as "≈ 0". Compile and cold-start times vary by roughly ±20–40% between runs on this machine; ratios are more stable than absolute values.
+**Environment for the numbers below:** a single `npm run test:yggdrasil` on 2026-12-11. Node.js v22.23.3, Apple M5, macOS. Yggdrasil `de94f5f` (kernel pinned to ShenOSKernel 43.7), with shen-wasm as its stage-1 host. Every slice reports `kernel-version=43.7`, the same kernel as `build/shen-stage2.wasm`. Timings below ~0.01 ms are at timer resolution and should be read as "≈ 0". Compile and cold-start times vary by roughly ±20–40% between runs on this machine; ratios are more stable than absolute values.
 
 ---
 
@@ -58,23 +58,23 @@ Same compiler, same options, same program. The only difference is the shaken vs.
 
 | Program | Status | `.wasm` KB (shaken / full) | Compile ms (shaken / full) | Cold start ms (shaken / full) | Cold exec ms (shaken / full) | Warm exec ms (shaken / full) |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
-| `prime.shen` | PASS | **38.9** / 703.3 | **59** / 2027 | **2.40** / 11.84 | 0.088 / 0.116 | 0.001 / 0.003 |
-| `n queens.shen` | PASS | **42.8** / 705.0 | **61** / 2252 | **3.06** / 9.18 | 1.004 / 0.481 | 0.136 / 0.124 |
-| `bubble version 2.shen` | PASS | **42.3** / 704.0 | **41** / 1983 | **2.69** / 15.10 | 0.097 / 0.084 | 0.004 / 0.004 |
-| `einsteins-riddle.shen` | PASS | **91.7** / 742.5 | **75** / 1938 | **2.60** / 8.80 | 11.684 / 11.163 | 4.706 / 4.763 |
-| `powerset.shen` | PASS | **40.6** / 703.5 | **36** / 1691 | **2.64** / 13.23 | 0.095 / 0.149 | 0.001 / 0.001 |
-| `cartprod.shen` | PASS | **40.6** / 703.5 | **32** / 2141 | **3.98** / 9.05 | 0.102 / 0.091 | 0.001 / 0.001 |
-| `change.shen` | PASS | **40.0** / 703.7 | **44** / 1770 | **2.33** / 8.82 | 0.046 / 0.061 | 0.001 / 0.003 |
-| `unification.shen` | PASS | **43.1** / 704.6 | **44** / 1838 | **2.51** / 9.00 | 0.339 / 0.324 | 0.007 / 0.007 |
-| `calculator.shen` | PASS | **43.7** / 705.2 | **44** / 1794 | **2.58** / 8.76 | 0.233 / 0.171 | 0.001 / 0.001 |
-| **Total / avg** | **9 / 9** | **47.1** / 708.4 avg | **436** / 17435 total | **24.8** / 93.8 total | 13.69 / 12.64 total | 4.858 / 4.907 total |
+| `prime.shen` | PASS | **38.9** / 703.4 | **49** / 2177 | **2.19** / 9.60 | 0.038 / 0.120 | 0.003 / 0.001 |
+| `n queens.shen` | PASS | **42.8** / 705.0 | **41** / 1947 | **2.30** / 9.08 | 0.473 / 0.494 | 0.119 / 0.131 |
+| `bubble version 2.shen` | PASS | **42.4** / 704.1 | **42** / 1878 | **2.40** / 9.22 | 0.131 / 0.096 | 0.004 / 0.004 |
+| `einsteins-riddle.shen` | PASS | **91.8** / 742.6 | **83** / 2387 | **2.82** / 9.49 | 14.952 / 11.878 | 5.315 / 4.534 |
+| `powerset.shen` | PASS | **40.7** / 703.6 | **31** / 1715 | **2.46** / 8.92 | 0.054 / 0.069 | 0.001 / 0.001 |
+| `cartprod.shen` | PASS | **40.7** / 703.6 | **37** / 2048 | **3.98** / 9.64 | 0.066 / 0.102 | 0.001 / 0.000 |
+| `change.shen` | PASS | **40.1** / 703.7 | **31** / 1905 | **2.65** / 9.00 | 0.100 / 0.059 | 0.003 / 0.003 |
+| `unification.shen` | PASS | **43.2** / 704.6 | **50** / 2581 | **3.41** / 10.14 | 0.527 / 0.297 | 0.008 / 0.018 |
+| `calculator.shen` | PASS | **43.8** / 705.3 | **31** / 1624 | **2.32** / 10.49 | 0.104 / 0.164 | 0.001 / 0.001 |
+| **Total / avg** | **9 / 9** | **47.2** / 708.4 avg | **394** / 18262 total | **24.5** / 85.6 total | 16.45 / 13.28 total | 5.455 / 4.693 total |
 
 **What this shows:**
 
-- **Size: 15× smaller.** Shaken modules average **47 KB** vs. **708 KB** for the full kernel (39–92 KB vs. 703–742 KB).
-- **AOT compile: ~40× faster.** About **48 ms** per program vs. **~1.9 s**.
-- **Cold start: ~3.8× faster.** **2.3–4.0 ms** vs. **8.8–15.1 ms** for instantiation, V8 module compile and `shen.initialise`.
-- **Execution: no meaningful difference.** Cold and warm `main` are within noise of each other (einsteins-riddle warm: 4.71 vs. 4.76 ms). Shaking removes code that is never called. It does not make the reachable code faster. The multi-× "run" speedups reported in earlier versions of this page came from comparing against dynamic `load` on stage-2 (table C), not from shaking.
+- **Size: 15× smaller.** Shaken modules average **47 KB** vs. **708 KB** for the full kernel (39–92 KB vs. 703–743 KB).
+- **AOT compile: ~46× faster.** About **44 ms** per program vs. **~2.0 s**.
+- **Cold start: ~3.5× faster.** **2.2–4.0 ms** vs. **8.9–10.5 ms** for instantiation, V8 module compile and `shen.initialise`.
+- **Execution: no meaningful difference.** Cold and warm `main` are within run-to-run noise of each other. The one program with measurable warm time, einsteins-riddle, went both ways across three full runs: shaken vs. full 5.75 / 6.06, 4.71 / 4.76 and 5.32 / 4.53 ms (this run). Shaking removes code that is never called. It does not make the reachable code faster. The multi-× "run" speedups reported in earlier versions of this page came from comparing against dynamic `load` on stage-2 (table C), not from shaking.
 
 ---
 
@@ -84,22 +84,22 @@ Same full-kernel slice and options. Only `redefinable` differs. `redefinable: tr
 
 | Program | Status | `.wasm` KB (R=false / R=true) | Compile ms | Cold start ms | Cold exec ms | Warm exec ms |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
-| `prime.shen` | PASS | 703.3 / 740.3 | 2027 / 2510 | 11.84 / 16.01 | 0.116 / 0.063 | 0.003 / 0.002 |
-| `n queens.shen` | PASS | 705.0 / 742.3 | 2252 / 2000 | 9.18 / 16.06 | 0.481 / 0.515 | 0.124 / 0.124 |
-| `bubble version 2.shen` | PASS | 704.0 / 741.0 | 1983 / 2208 | 15.10 / 10.68 | 0.084 / 0.156 | 0.004 / 0.004 |
-| `einsteins-riddle.shen` | PASS | 742.5 / 779.7 | 1938 / 1964 | 8.80 / 8.84 | 11.163 / 11.321 | 4.763 / 4.404 |
-| `powerset.shen` | PASS | 703.5 / 740.5 | 1691 / 1876 | 13.23 / 10.82 | 0.149 / 0.102 | 0.001 / 0.001 |
-| `cartprod.shen` | PASS | 703.5 / 740.5 | 2141 / 1887 | 9.05 / 10.83 | 0.091 / 0.060 | 0.001 / 0.001 |
-| `change.shen` | PASS | 703.7 / 740.7 | 1770 / 1717 | 8.82 / 9.26 | 0.061 / 0.077 | 0.003 / 0.001 |
-| `unification.shen` | PASS | 704.6 / 741.6 | 1838 / 2290 | 9.00 / 10.02 | 0.324 / 0.317 | 0.007 / 0.007 |
-| `calculator.shen` | PASS | 705.2 / 742.1 | 1794 / 1831 | 8.76 / 9.16 | 0.171 / 0.196 | 0.001 / 0.001 |
-| **Total / avg** | **9 / 9** | 708.4 / 745.4 avg | 17435 / 18284 total | 93.8 / 101.7 total | 12.64 / 12.81 total | 4.907 / 4.545 total |
+| `prime.shen` | PASS | 703.4 / 740.3 | 2177 / 2176 | 9.60 / 9.42 | 0.120 / 0.056 | 0.001 / 0.003 |
+| `n queens.shen` | PASS | 705.0 / 742.3 | 1947 / 1735 | 9.08 / 10.54 | 0.494 / 0.585 | 0.131 / 0.133 |
+| `bubble version 2.shen` | PASS | 704.1 / 741.1 | 1878 / 2328 | 9.22 / 9.92 | 0.096 / 0.167 | 0.004 / 0.002 |
+| `einsteins-riddle.shen` | PASS | 742.6 / 779.8 | 2387 / 1696 | 9.49 / 9.86 | 11.878 / 10.889 | 4.534 / 4.599 |
+| `powerset.shen` | PASS | 703.6 / 740.5 | 1715 / 1874 | 8.92 / 9.66 | 0.069 / 0.111 | 0.001 / 0.001 |
+| `cartprod.shen` | PASS | 703.6 / 740.6 | 2048 / 2095 | 9.64 / 10.93 | 0.102 / 0.070 | 0.000 / 0.000 |
+| `change.shen` | PASS | 703.7 / 740.8 | 1905 / 1971 | 9.00 / 9.28 | 0.059 / 0.054 | 0.003 / 0.002 |
+| `unification.shen` | PASS | 704.6 / 741.7 | 2581 / 2122 | 10.14 / 9.91 | 0.297 / 0.341 | 0.018 / 0.008 |
+| `calculator.shen` | PASS | 705.3 / 742.2 | 1624 / 1749 | 10.49 / 9.00 | 0.164 / 0.125 | 0.001 / 0.001 |
+| **Total / avg** | **9 / 9** | 708.4 / 745.5 avg | 18262 / 17747 total | 85.6 / 88.5 total | 13.28 / 12.40 total | 4.693 / 4.749 total |
 
 **What this shows:**
 
 - **Size: +5.2%** (+37 KB) for the mutable function cells and the extra call indirection.
-- **Compile time: +~5%**, which is within run-to-run variance.
-- **Cold start, cold exec, warm exec: no measurable cost on these programs.** Per-program differences go both ways and are within run-to-run noise (einsteins-riddle warm: 4.76 vs. 4.40 ms). Even the arithmetic-flavoured programs (`prime.shen`, `change.shen`) finish in microseconds once warm, so any cost from losing the `i32` workers is below what this suite can resolve. A longer-running numeric benchmark would be needed to bound it.
+- **Compile time: -3%**, which is within run-to-run variance (it was +5% and +9% in earlier runs).
+- **Cold start, cold exec, warm exec: no measurable cost on these programs.** Per-program differences go both ways and are within run-to-run noise (einsteins-riddle warm: 4.53 vs. 4.60 ms). Even the arithmetic-flavoured programs (`prime.shen`, `change.shen`) finish in microseconds once warm, so any cost from losing the `i32` workers is below what this suite can resolve. A longer-running numeric benchmark would be needed to bound it.
 
 ---
 
@@ -113,29 +113,29 @@ Same full-kernel slice and options. Only `redefinable` differs. `redefinable: tr
 
 Only `<expr>` stdout is compared, exactly, to `expected`, on the first and every warm evaluation.
 
-This path reads, macro-expands and translates `.shen` source at runtime and evaluates `<expr>` through the dynamic `eval` path. It also uses a different kernel version (43.7 vs. Yggdrasil's 43.4). **Do not read it as a shaken-vs-full comparison.** It shows the cost of the dynamic route. The last column repeats the closest AOT configuration (Full, `redefinable: true`) for orientation only.
+This path reads, macro-expands and translates `.shen` source at runtime and evaluates `<expr>` through the dynamic `eval` path. It runs the same kernel (43.7) as the AOT builds. **Do not read it as a shaken-vs-full comparison.** It shows the cost of the dynamic route. The last column repeats the closest AOT configuration (Full, `redefinable: true`) for orientation only.
 
 | Program | Status | Boot ms | `(load ...)` ms | `<expr>` first ms | `<expr>` warm ms | AOT Full R=true warm ms (table B) |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
-| `prime.shen` | PASS | 61.6 | 59.9 | 27.6 | 0.087 | 0.002 |
-| `n queens.shen` | PASS | 19.5 | 42.8 | 30.3 | 1.239 | 0.124 |
-| `bubble version 2.shen` | PASS | 18.2 | 28.7 | 27.1 | 0.240 | 0.004 |
-| `einsteins-riddle.shen` ¹ | PASS | 145.4 | 149.0 | 735.7 | 5.541 | 4.404 |
-| `powerset.shen` | PASS | 26.4 | 27.6 | 32.9 | 0.255 | 0.001 |
-| `cartprod.shen` | PASS | 17.4 | 20.2 | 25.8 | 0.216 | 0.001 |
-| `change.shen` | PASS | 17.3 | 30.0 | 27.5 | 0.094 | 0.001 |
-| `unification.shen` | PASS | 17.7 | 5.5 | 28.3 | 0.234 | 0.007 |
-| `calculator.shen` | PASS | 19.5 | 16.3 | 70.6 | 0.220 | 0.001 |
-| **Total** | **9 / 9** | 343.0 | 380.0 | 1005.8 | 8.126 | 4.545 |
+| `prime.shen` | PASS | 16.8 | 5.2 | 23.5 | 0.126 | 0.003 |
+| `n queens.shen` | PASS | 16.3 | 7.8 | 29.7 | 1.061 | 0.133 |
+| `bubble version 2.shen` | PASS | 16.3 | 3.0 | 25.9 | 0.209 | 0.002 |
+| `einsteins-riddle.shen` ¹ | PASS | 152.4 | 154.3 | 727.0 | 5.321 | 4.599 |
+| `powerset.shen` | PASS | 16.0 | 3.2 | 24.7 | 0.202 | 0.001 |
+| `cartprod.shen` | PASS | 17.5 | 3.3 | 25.4 | 0.216 | 0.000 |
+| `change.shen` | PASS | 16.7 | 3.6 | 25.0 | 0.145 | 0.002 |
+| `unification.shen` | PASS | 17.8 | 5.2 | 27.6 | 0.216 | 0.008 |
+| `calculator.shen` | PASS | 16.1 | 14.0 | 72.8 | 0.270 | 0.001 |
+| **Total** | **9 / 9** | 285.9 | 199.6 | 981.8 | 7.766 | 4.749 |
 
 ¹ With default V8 flags, `einsteins-riddle.shen` **aborts the V8 process** when Liftoff lazily compiles the dynamic module that `load` generates (`Check failed: is_int9(x)` in `LiftoffAssembler::PrepareTailCall`, arm64). It reproduces in isolation, without `--stack-size`. The harness retries that program once with `--no-liftoff`. TurboFan-only compilation of every dynamically generated function inflates its boot, load and first-`<expr>` times, so treat that row as an upper bound. The other 8 programs run with default flags.
 
-**What this shows:** excluding einsteins-riddle, `(load ...)` costs 5.5–59.9 ms. The first `<expr>` after `load` costs 25.8–70.6 ms, and nearly all of that disappears on repeat evaluation, so it is a one-time cost of first running freshly loaded code. Once warm, `<expr>` takes 0.087–1.239 ms, which is still slower than the AOT warm column for the short programs. Each warm sample includes `eval-input` reading and evaluating the expression text, which the AOT `callExport('main')` does not. For einsteins-riddle the warm dynamic time (5.54 ms) is close to AOT (4.40 ms).
+**What this shows:** excluding einsteins-riddle, `(load ...)` costs 3.0–14.0 ms. The first `<expr>` after `load` costs 23.5–72.8 ms, and nearly all of that disappears on repeat evaluation, so it is a one-time cost of first running freshly loaded code. Once warm, `<expr>` takes 0.126–1.061 ms, which is still slower than the AOT warm column for the short programs. Each warm sample includes `eval-input` reading and evaluating the expression text, which the AOT `callExport('main')` does not. For einsteins-riddle the warm dynamic time (5.32 ms) is close to AOT (4.60 ms).
 
 ---
 
 ## Key Takeaways
 
-- **Shaking buys size, AOT compile time and cold start, not steady-state speed.** With identical compiler settings: 15× smaller binaries, ~40× faster AOT compile, ~3.8× faster cold start, and execution within noise.
+- **Shaking buys size, AOT compile time and cold start, not steady-state speed.** With identical compiler settings: 15× smaller binaries, ~46× faster AOT compile, ~3.5× faster cold start, and execution within noise.
 - **Supporting runtime `eval`/redefinition (`redefinable: true`) costs ~5% binary size** and no measurable execution time on these programs.
-- **The big latency gap is AOT vs. dynamic loading, not shaken vs. full.** On stage-2, `(load ...)` plus the first `<expr>` costs tens of milliseconds per small program, and 885 ms for einsteins-riddle under `--no-liftoff`. The same programs AOT-compiled cold-execute `main` in about 1 ms or less (11.7 ms for einsteins-riddle), after a 2.3–4.0 ms cold start.
+- **The big latency gap is AOT vs. dynamic loading, not shaken vs. full.** On stage-2, `(load ...)` plus the first `<expr>` costs tens of milliseconds per small program, and 881 ms for einsteins-riddle under `--no-liftoff`. The same programs AOT-compiled cold-execute `main` in about 1 ms or less (15.0 ms for einsteins-riddle), after a 2.2–4.0 ms cold start.

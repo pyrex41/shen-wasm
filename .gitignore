@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# ShenOSKernel is pinned in shen-kernel.json, not vendored: scripts/fetch-kernel.mjs
+# (npm postinstall, Nix shellHook) unpacks it here and generates the kernel data module.
+/vendor/shen-43.7/
+/src/data/shen43Kernel.ts

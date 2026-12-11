@@ -11,8 +11,23 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
+        # ShenOSKernel release pinned in shen-kernel.json: fetched by its archive
+        # SHA-256 (the same hash scripts/fetch-kernel.mjs checks) and unpacked.
+        # Not vendored; the shellHook copies it to vendor/shen-<version>/.
+        pin = builtins.fromJSON (builtins.readFile ./shen-kernel.json);
+        shen-kernel = pkgs.runCommand "ShenOSKernel-${pin.version}" {
+          src = pkgs.fetchurl {
+            url = "https://github.com/${pin.repo}/releases/download/${pin.tag}/ShenOSKernel-${pin.version}.tar.gz";
+            sha256 = pin.sha256;
+          };
+        } ''
+          mkdir -p $out
+          tar -xzf $src -C $out --strip-components=1
+        '';
       in
       {
+        packages.shen-kernel = shen-kernel;
+
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
             nodejs_22
@@ -22,6 +37,7 @@
           ];
 
           shellHook = ''
+            node scripts/fetch-kernel.mjs --from ${shen-kernel}
             export RACKET_BIN="${pkgs.racket}/bin/racket"
             export WASM_SUPEROPT_ROSETTE_CLI="${wasm-superopt}/rosette/shen-wasm/cli.rkt"
             export WASM_SUPEROPT_LLM_CLI="${wasm-superopt}/llm/src/cli.ts"
