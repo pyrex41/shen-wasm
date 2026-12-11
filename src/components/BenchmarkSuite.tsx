@@ -34,6 +34,7 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
   const [results, setResults] = useState<Record<string, BenchmarkComparison>>({});
   const [runningId, setRunningId] = useState<string | null>(null);
   const [runningAll, setRunningAll] = useState(false);
+  const [treeShake, setTreeShake] = useState(true);
   const [shenSuiteResults, setShenSuiteResults] = useState<
     Record<string, { ok: boolean; loadMs: number; evalMs: number; result: string; matched: boolean; error?: string }>
   >({});
@@ -86,7 +87,7 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
   };
 
   async function measureLevel(spec: BenchmarkSpec, optLevel: CompileOptLevel): Promise<LevelRun> {
-    const compiled = compileKLambdaToWasmGC(spec.source, { optLevel });
+    const compiled = compileKLambdaToWasmGC(spec.source, { optLevel, treeShake });
     if (!compiled.ok || !compiled.artifact) {
       return {
         ok: false,
@@ -230,6 +231,20 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
               Clear
             </button>
           )}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTreeShake((prev) => !prev)}
+            disabled={runningAll || runningId !== null}
+            title="Toggle Yggdrasil L0 dead-function tree shaking for benchmark compilation"
+            className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+              treeShake
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                : 'bg-white border-slate-300 text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            Yggdrasil Shake: {treeShake ? 'ON' : 'OFF'}
+          </button>
           <button
             type="button"
             onClick={handleRunAll}
@@ -239,6 +254,7 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
             <Play className="w-3.5 h-3.5" />
             {runningAll ? 'Profiling O0 vs O2...' : 'Profile All 5 (O0 vs O2)'}
           </button>
+        </div>
         </div>
       </div>
 
