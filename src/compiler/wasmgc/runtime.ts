@@ -9,6 +9,7 @@ import type { L8_WasmGCArtifact } from './lower';
 import { TYPE_IDX } from './lower';
 import { encodeName, encodeSection, encodeVec, GC, OP, refNullType, sleb128, uleb128, VAL } from './binary';
 import { compileKLambdaToWasmGC } from '../pipeline';
+import { KL_PRIMITIVES } from '../nanopass/ast';
 
 export type WasmVal = unknown;
 
@@ -817,7 +818,7 @@ export async function instantiateWasmGC(
     if (paramSet.has(fnName)) return null;
     if (fnName === 'if' || fnName === 'cond' || fnName === 'let' || fnName === 'do' ||
         fnName === 'and' || fnName === 'or' || fnName === 'lambda' || fnName === 'freeze' ||
-        fnName === 'trap-error' || fnName === 'defun') {
+        fnName === 'trap-error' || fnName === 'defun' || fnName in KL_PRIMITIVES) {
       return null;
     }
     let argCur = exp.$cons_tl(cur);

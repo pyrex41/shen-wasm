@@ -135,10 +135,10 @@ Measured on Node.js 22+ (V8 WasmGC) running standalone `build/shen-stage2.wasm` 
 
 | Phase / Benchmark | Result | Time |
 | :--- | :--- | :--- |
-| Boot `build/shen-stage2.wasm` (15 `.kl` kernel files + `init.kl`) | Standalone ready | **~34 ms** |
-| Official Shen 43.7 kernel test harness (`runme.shen`) | **154 / 154 passed (100%)** | **~1.7–2.0 s** |
-| Remaining 38 certification tests (soundness, Prolog, YACC, T\*, `einsteins-riddle`, `n queens`, `calculator`, 20k-deep `$UNWIND`, dynamic `eval-kl`) | **38 / 38 passed** | **~250 ms** |
-| **Full certification suite (`npm run test:shen-suite`)** | **39 / 39 passed** | **~2.3 s** |
+| Boot `build/shen-stage2.wasm` (15 `.kl` kernel files + `init.kl`) | Standalone ready | **~27 ms** |
+| Official Shen 43.7 kernel test harness (`runme.shen`) | **154 / 154 passed (100%)** | **~2.1 s** |
+| Remaining 38 certification tests (soundness, Prolog, YACC, T\*, `einsteins-riddle`, `n queens`, `calculator`, 20k-deep `$UNWIND`, dynamic `eval-kl`) | **38 / 38 passed** | **~275 ms** |
+| **Full certification suite (`npm run test:shen-suite`)** | **39 / 39 passed** | **~2.4 s** |
 
 ---
 
