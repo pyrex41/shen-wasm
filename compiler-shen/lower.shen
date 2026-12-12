@@ -146,6 +146,64 @@
   Name [halt C] -> (l.has-self-tail-c? C Name)
   Name [anf-let _ _ Body] -> (l.has-self-tail? Name Body))
 
+(define l.trmc-let?
+  FnName [anf-let Name [direct-call Target _ false] [halt [prim cons [HeadAtom [var V]]]]] ->
+    (and (= Target FnName)
+         (and (= V Name)
+              (not (= HeadAtom [var Name]))))
+  _ _ -> false)
+
+(define l.trmc-combine
+  -1 _ -> -1
+  _ -1 -> -1
+  A B -> (+ A B))
+
+(define l.trmc-count-c
+  Ctx FnName [direct-call Target _ Tail?] InTail? InTry? ->
+    (if (= Target FnName)
+        (if (and Tail? (and InTail? (not InTry?))) 0 -1)
+        (if (and (l.ctx-deep? Ctx)
+                 (>= (d.get (l.ctx-user-idx Ctx) Target -1) 0))
+            -1
+            0))
+  Ctx _ [closure-call _ _ _] _ _ -> (if (l.ctx-deep? Ctx) -1 0)
+  Ctx _ [prim thaw _] _ _ -> (if (l.ctx-deep? Ctx) -1 0)
+  Ctx FnName [if _ C A] InTail? InTry? ->
+    (l.trmc-combine (l.trmc-count-a Ctx FnName C InTail? InTry?)
+                    (l.trmc-count-a Ctx FnName A InTail? InTry?))
+  Ctx FnName [try Body _ HBody] InTail? InTry? ->
+    (let B (l.trmc-count-a Ctx FnName Body false true)
+         H (if (= HBody *none*) 0 (l.trmc-count-a Ctx FnName HBody InTail? InTry?))
+      (l.trmc-combine B H))
+  _ _ _ _ _ -> 0)
+
+(define l.trmc-count-a
+  Ctx FnName [halt C] InTail? InTry? ->
+    (l.trmc-count-c Ctx FnName C InTail? InTry?)
+  Ctx FnName [anf-let Name [direct-call Target _ false] [halt [prim cons [HeadAtom [var V]]]]] InTail? InTry? ->
+    (if (and InTail?
+             (and (not InTry?)
+                  (and (= Target FnName)
+                       (and (= V Name)
+                            (not (= HeadAtom [var Name]))))))
+        1
+        (let C1 (l.trmc-count-c Ctx FnName [direct-call Target [] false] false InTry?)
+             C2 (l.trmc-count-a Ctx FnName [halt [prim cons [HeadAtom [var V]]]] InTail? InTry?)
+          (l.trmc-combine C1 C2)))
+  Ctx FnName [anf-let _ Init Body] InTail? InTry? ->
+    (l.trmc-combine (l.trmc-count-c Ctx FnName Init false InTry?)
+                    (l.trmc-count-a Ctx FnName Body InTail? InTry?))
+  _ _ _ _ _ -> -1)
+
+(define l.can-use-trmc?
+  Ctx [fn Name Kind Params HasEnv? Body] ->
+    (if (or (l.ctx-dyn? Ctx)
+            (or HasEnv?
+                (or (= (p.len Params) 0)
+                    (= Kind main))))
+        false
+        (> (l.trmc-count-a Ctx Name Body true false) 0)))
+
 (define l.cf-atom
   [var X] BoundD Seen Out _ ->
     (if (or (> (d.get BoundD X 0) 0) (d.has? Seen X))
@@ -231,7 +289,7 @@
 
 (define l.mk-fst
   Ctx FnName PCount LMap AllowSelf? ->
-    (let F (absvector 12)
+    (let F (absvector 17)
       (do (address-> F 0 Ctx)
           (address-> F 1 FnName)
           (address-> F 2 PCount)
@@ -244,6 +302,11 @@
           (address-> F 9 [(shen.dict 8)])
           (address-> F 10 [(shen.dict 4)])
           (address-> F 11 -1)
+          (address-> F 12 false)
+          (address-> F 13 -1)
+          (address-> F 14 -1)
+          (address-> F 15 -1)
+          (address-> F 16 -1)
           F)))
 
 (define l.fst-ctx        F -> (<-address F 0))
@@ -258,6 +321,20 @@
 
 (define l.fst-set-can-unwind
   F Flag -> (address-> F 8 Flag))
+
+(define l.fst-trmc?      F -> (<-address F 12))
+(define l.fst-trmc-head  F -> (<-address F 13))
+(define l.fst-trmc-prev  F -> (<-address F 14))
+(define l.fst-trmc-cell  F -> (<-address F 15))
+(define l.fst-trmc-res   F -> (<-address F 16))
+
+(define l.fst-set-trmc
+  F HeadLoc PrevLoc CellLoc ResLoc ->
+    (do (address-> F 12 true)
+        (address-> F 13 HeadLoc)
+        (address-> F 14 PrevLoc)
+        (address-> F 15 CellLoc)
+        (address-> F 16 ResLoc)))
 
 (define l.fst-inc-ldepth
   F -> (address-> F 7 (+ (<-address F 7) 1)))
@@ -1040,7 +1117,7 @@
                   (let Tmps (l.emit-self-tail-eval F Args [])
                     (do (l.emit-self-tail-sets B 0 Tmps)
                         (w.emit-u B (w.op-br) (l.fst-ldepth F)))))
-                (Tail?
+                ((and Tail? (not (l.fst-trmc? F)))
                   (do (l.emit-atoms F Args)
                       (l.emit-dyn-fuel-refund F)
                       (w.emit-u B (w.op-return-call) UIdx)))
@@ -1049,9 +1126,10 @@
                       (w.emit-u B (w.op-call) UIdx))))
               (let EIdx (d.get (l.ctx-ext-idx Ctx) Name -1)
                 (if (>= EIdx 0)
-                    (do (l.emit-atoms F Args)
-                        (if Tail? (l.emit-dyn-fuel-refund F) true)
-                        (w.emit-u B (if Tail? (w.op-return-call) (w.op-call)) EIdx))
+                    (let RealTail? (and Tail? (not (l.fst-trmc? F)))
+                      (do (l.emit-atoms F Args)
+                          (if RealTail? (l.emit-dyn-fuel-refund F) true)
+                          (w.emit-u B (if RealTail? (w.op-return-call) (w.op-call)) EIdx)))
                     (simple-error (cn "lower: unknown call target " (str Name))))))))
 
 (define l.emit-closure-call
@@ -1189,6 +1267,34 @@
     (l.emit-try-inline F Body ErrVar HBody HExpr Tail?))
 
 (define l.emit-a
+  F [anf-let Name [direct-call Target Args false] [halt [prim cons [HeadAtom [var V]]]]] true ->
+    (let B (l.fst-bb F)
+         HeadLoc (l.fst-trmc-head F)
+         PrevLoc (l.fst-trmc-prev F)
+         CellLoc (l.fst-trmc-cell F)
+      (do (l.emit-atom F HeadAtom)
+          (w.emit-u B (w.op-global-get) (w.g-nil))
+          (w.emit-gc-u B (w.gc-struct-new) (w.ty-cons))
+          (w.emit-u B (w.op-local-set) CellLoc)
+          (w.emit-u B (w.op-local-get) PrevLoc)
+          (w.emit1 B (w.op-ref-is-null))
+          (w.emit2 B (w.op-if) (w.val-void))
+            (w.emit-u B (w.op-local-get) CellLoc)
+            (w.emit-u B (w.op-local-set) HeadLoc)
+          (w.emit1 B (w.op-else))
+            (w.emit-u B (w.op-local-get) PrevLoc)
+            (w.emit-u B (w.op-local-get) CellLoc)
+            (w.emit-gc-uu B (w.gc-struct-set) (w.ty-cons) 1)
+          (w.emit1 B (w.op-end))
+          (w.emit-u B (w.op-local-get) CellLoc)
+          (w.emit-u B (w.op-local-set) PrevLoc)
+          (let Tmps (l.emit-self-tail-eval F Args [])
+            (do (l.emit-self-tail-sets B 0 Tmps)
+                (w.emit-u B (w.op-br) (l.fst-ldepth F))))))
+    where (and (l.fst-trmc? F)
+               (and (= Target (l.fst-name F))
+                    (and (= V Name)
+                         (not (= HeadAtom [var Name])))))
   F [halt C] Tail? -> (l.emit-c F C Tail?)
   F [anf-let Name [make-closure FnId Caps] [halt [closure-call [var Name] Arg CExprTail?]]] Tail? ->
     (let B (l.fst-bb F)
@@ -1303,14 +1409,24 @@
          LMap (shen.dict 32)
          _ (l.bind-params-map Params 0 LMap)
          DynSlot (if (= Kind defun) (d.get (l.ctx-dyn-map Ctx) Name -1) -1)
-         AllowSelf? (and (not HasEnv?)
-                         (and (> PCount 0)
-                              (l.has-self-tail? Name Body)))
-         FnCanUnwind? (and (l.ctx-deep? Ctx)
-                           (d.has? (l.ctx-needs-fuel Ctx) Name))
+         Trmc? (l.can-use-trmc? Ctx [fn Name Kind Params HasEnv? Body])
+         AllowSelf? (or Trmc?
+                        (and (not HasEnv?)
+                             (and (> PCount 0)
+                                  (l.has-self-tail? Name Body))))
+         FnCanUnwind? (and (not Trmc?)
+                           (and (l.ctx-deep? Ctx)
+                                (d.has? (l.ctx-needs-fuel Ctx) Name)))
          TargetIdx (d.get (l.ctx-user-idx Ctx) Name -1)
          F (l.mk-fst Ctx Name PCount LMap AllowSelf?)
          _ (l.fst-set-can-unwind F FnCanUnwind?)
+         _ (if Trmc?
+               (let H (l.alloc-local F *none* [ref-null (w.ty-cons)])
+                    P (l.alloc-local F *none* [ref-null (w.ty-cons)])
+                    C (l.alloc-local F *none* [ref-null (w.ty-cons)])
+                    R (l.alloc-local F *none* eqref)
+                 (l.fst-set-trmc F H P C R))
+               true)
          B (l.fst-bb F)
          ExpName (cond
                    ((= Kind main) "main")
@@ -1367,7 +1483,23 @@
                             (if AllowSelf?
                                 (do (w.emit2 B (w.op-loop) (w.val-eqref))
                                     (l.emit-a F Body true)
-                                    (w.emit1 B (w.op-end)))
+                                    (w.emit1 B (w.op-end))
+                                    (if Trmc?
+                                        (let HeadLoc (l.fst-trmc-head F)
+                                             PrevLoc (l.fst-trmc-prev F)
+                                             ResLoc (l.fst-trmc-res F)
+                                          (do (w.emit-u B (w.op-local-set) ResLoc)
+                                              (w.emit-u B (w.op-local-get) PrevLoc)
+                                              (w.emit1 B (w.op-ref-is-null))
+                                              (w.emit2 B (w.op-if) (w.val-eqref))
+                                                (w.emit-u B (w.op-local-get) ResLoc)
+                                              (w.emit1 B (w.op-else))
+                                                (w.emit-u B (w.op-local-get) PrevLoc)
+                                                (w.emit-u B (w.op-local-get) ResLoc)
+                                                (w.emit-gc-uu B (w.gc-struct-set) (w.ty-cons) 1)
+                                                (w.emit-u B (w.op-local-get) HeadLoc)
+                                              (w.emit1 B (w.op-end))))
+                                        true))
                                 (l.emit-a F Body true)))
                         (l.emit-dyn-fuel-refund F)
                         (w.emit1 B (w.op-end))

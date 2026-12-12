@@ -74,13 +74,13 @@ Measured on standalone `build/shen-stage2.wasm` (`npm run test:shen-suite`):
 
 | Benchmark / Suite | Result | Time |
 | :--- | :--- | :--- |
-| Boot `build/shen-stage2.wasm` (full Shen 43.7 kernel) | Ready | **27 ms** |
-| Official Shen 43.7 test suite (`runme.shen`) | **154 / 154 passed (100%)** | **2.10 s** |
-| `einsteins-riddle.shen` (Prolog backtracking) | Pass | **88 ms** |
-| `calculator.shen` (Shen-YACC) | Pass | **37 ms** |
-| `n queens.shen` | Pass | **14 ms** |
-| 20,000-deep non-tail `append` (`$UNWIND`) | Pass | **4 ms** |
-| Full 39-test Stage-2 certification suite | **39 / 39 passed** | **~2.4 s** |
+| Boot `build/shen-stage2.wasm` (full Shen 43.7 kernel) | Ready | **30 ms** |
+| Official Shen 43.7 test suite (`runme.shen`) | **154 / 154 passed (100%)** | **2.50 s** |
+| `einsteins-riddle.shen` (Prolog backtracking) | Pass | **93 ms** |
+| `calculator.shen` (Shen-YACC) | Pass | **41 ms** |
+| `n queens.shen` | Pass | **18 ms** |
+| 20,000-deep non-tail `append` (`$UNWIND`) | Pass | **5 ms** |
+| Full 39-test Stage-2 certification suite | **39 / 39 passed** | **~2.7 s** |
 
 ### Where Each Approach Wins
 
