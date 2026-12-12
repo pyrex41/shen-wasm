@@ -12,9 +12,9 @@ This document compares and contrasts the two implementations across runtime mode
 | :--- | :--- | :--- |
 | **Target** | Native machine code (x86-64 / AArch64) via a custom JIT backend | **WebAssembly 3.0 GC** (`.wasm` binaries running on V8 / Node.js / browsers) |
 | **Memory Management** | Custom allocator & garbage collector | **Host-managed WasmGC 3.0** (`struct`, `array`, `i31ref`); zero custom GC code |
-| **Value Tagging** | Low-bit / NaN-boxed 64-bit native tagged words | WasmGC `eqref` + unboxed 31-bit `i31ref` + `$Float` (`f64` struct) + nominal GC structs |
+| **Value Tagging** | Low-bit tagged 64-bit native words | WasmGC `eqref` + unboxed 31-bit `i31ref` + `$Float` (`f64` struct) + nominal GC structs |
 | **Compilation Model** | Runtime JIT compilation of KLambda functions to native code | **AOT** 9-stage Nanopass compiler for the 15-file Shen 43.7 kernel + **lazy batch dynamic WasmGC compilation** for `eval-kl` |
-| **Self-Hosting** | Host-language runtime + JIT | **Pure Shen 43.7 self-hosted compiler** (`compiler-shen/*.shen`) with byte-for-byte 3-stage fixed-point bootstrap (`sha256(stage1) === sha256(stage2)`) |
+| **Self-Hosting** | C runtime + JIT, with a compiler front end written in Shen | **Pure Shen 43.7 self-hosted compiler** (`compiler-shen/*.shen`) with byte-for-byte 3-stage fixed-point bootstrap (`sha256(stage1) === sha256(stage2)`) |
 | **Dynamic `eval-kl`** | Direct native JIT emission into executable memory | Self-hosted `wasmgc.compile-dyn-kl` emits valid WasmGC modules on the fly, sharing the kernel's `rec`-group types, `$g_sym_vals`, and direct Wasm-to-Wasm imports |
 | **Portability / Sandbox** | Native OS/CPU binary | Runs identically in Node.js and statically in any WasmGC-capable browser |
 | **Formal Verification** | Traditional testing | Experimental **Wasm Superoptimizer** gated by small-step operational semantics, differential oracle, and **Racket + Rosette (Z3 SMT)** |
@@ -28,7 +28,7 @@ Many of the highest-leverage optimizations in `shen-wasm` were directly inspired
 1. **Fast `trap-error` Without Exception Overhead**
    Shen's kernel uses `trap-error` as routine control flow (dictionary probes, string indexing until out-of-bounds, unbound `value` checks). Rather than paying full exception-unwind costs on every probe, `shen-wasm` lowers common `trap-error` patterns to **zero-throw local branches** using `ref.null eq` as an uninhabited error sentinel (`hd`, `tl`, `<-address`, `value`, `string->n`), falling back to native Wasm 3.0 `try_table` / `throw $shen_err` only for genuine dynamic errors.
 2. **In-Place Tail Recursion Modulo Cons (TRMC)**
-   List-building kernel functions (`append`, `map`, `reverse`, etc.) are transformed with in-place TRMC using mutable `$Cons.tl` fields in AOT modules, turning O(N) stack-allocating recursion into O(1)-stack loops.
+   List-building kernel functions (`append`, `map`, `reverse`, etc.) are transformed with in-place TRMC using mutable `$Cons.tl` fields in AOT modules, turning O(N) stack-allocating recursion into O(1)-stack loops. (`shen-jit` does not do TRMC.)
 3. **Prolog Specialization & Bundled Prolog Helpers**
    Shen's Prolog engine (`shen.unify`, dereferencing, backtracking) dominates benchmarks like `einsteins-riddle.shen` and large parts of `runme.shen`. `shen-wasm` specializes Prolog helpers and links them directly into dynamic WasmGC modules so `eval-kl`-defined Prolog predicates execute at native Wasm speed.
 4. **Closure Beta-Reduction & Direct Arity Dispatch**
@@ -43,7 +43,7 @@ Many of the highest-leverage optimizations in `shen-wasm` were directly inspired
 ## 3. Key Architectural Differences
 
 ### 3.1 Host-Managed WasmGC vs. Custom Native Runtime
-- **`shen-jit`** controls raw memory layout, pointer tagging, and GC safepoints directly. This allows ultra-compact NaN-boxing / pointer tagging, zero-overhead raw pointers, and custom inline caches, at the cost of maintaining a platform-specific backend and GC.
+- **`shen-jit`** controls raw memory layout, pointer tagging, and GC safepoints directly. This allows ultra-compact pointer tagging and zero-overhead raw pointers, at the cost of maintaining a platform-specific backend and GC.
 - **`shen-wasm`** delegates allocation, tracing, and compaction to V8's WasmGC collector. Every Shen value is a typed `eqref`:
   - Small integers (`[-2^30, 2^30 - 1]`) are unboxed `i31ref` (zero heap allocation).
   - Non-integer floats, out-of-range integers, `NaN`, and `-0.0` are boxed in `$Float` (`f64` struct), preserving exact IEEE-754 semantics (`(= -0.0 0)` is `true`, `(= NaN NaN)` is `false`).
@@ -86,7 +86,7 @@ Measured on standalone `build/shen-stage2.wasm` (`npm run test:shen-suite`):
 
 - **Where `shen-jit` has an inherent edge**:
   - **Dynamic `eval-kl` compile latency**: Emitting native machine code into an executable buffer avoids WebAssembly module validation (`WebAssembly.Module`), instantiation, and V8's Liftoff→TurboFan tier-up per dynamic batch.
-  - **Raw numeric & pointer-chasing throughput**: Native 64-bit NaN-boxing / low-bit tagging avoids `i31ref` 31-bit range limits and WasmGC's struct indirection for `f64` floats.
+  - **Raw numeric & pointer-chasing throughput**: Native 64-bit low-bit tagging avoids `i31ref` 31-bit range limits.
   - **Direct OS / FFI integration**: No host-boundary marshaling for file I/O or syscalls.
 
 - **Where `shen-wasm` shines**:
