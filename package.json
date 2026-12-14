@@ -15,6 +15,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test:smoke": "tsx scripts/test-smoke.mjs",
+    "thorn": "node --stack-size=5000 --import tsx scripts/thorn.mjs",
     "bootstrap:shen": "tsx scripts/bootstrap-shen.mjs",
     "test:shen-suite": "tsx scripts/test-shen-suite.mjs",
     "test:yggdrasil": "tsx --stack-size=4000 --expose-gc scripts/test-yggdrasil-shaken.mjs",
