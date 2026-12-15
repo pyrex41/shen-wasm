@@ -104,10 +104,10 @@ export const CODE_PRESETS: CodePreset[] = [
   },
   {
     id: 'dict-slice',
-    title: 'Shen 43.7 Dictionary Slice (absvector)',
-    category: 'Kernel 43.7',
-    description: 'Runnable excerpt from official Shen 43.7 dict.kl using WasmGC $Vec mutable arrays & symbols.',
-    source: `; Runnable excerpt from official Shen OS Kernel 43.7 (klambda/dict.kl)
+    title: 'Shen 43.9 Dictionary Slice (absvector)',
+    category: 'Kernel 43.9',
+    description: 'Runnable excerpt from official Shen 43.9 dict.kl using WasmGC $Vec mutable arrays & symbols.',
+    source: `; Runnable excerpt from official Shen OS Kernel 43.9 (klambda/dict.kl)
 ; Uses WasmGC $Vec (array (mut eqref)), canonical $Sym globals, and trap-error.
 
 (defun fillvector (Vec I Max Val)

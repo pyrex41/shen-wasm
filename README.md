@@ -1,6 +1,6 @@
 # shen-wasm
 
-A direct **KLambda and Shen 43.7 → WebAssembly 3.0 GC** compiler, self-hosted in Shen 43.7 with a byte-for-byte fixed-point bootstrap, an interactive browser workbench and live Shen 43.7 REPL, and an **experimental** formally gated **Wasm Superoptimizer** backed by small-step operational semantics, native differential testing, and **Racket + Rosette (Z3 SMT)**.
+A direct **KLambda and Shen 43.9 → WebAssembly 3.0 GC** compiler, self-hosted in Shen 43.9 with a byte-for-byte fixed-point bootstrap, an interactive browser workbench and live Shen 43.9 REPL, and an **experimental** formally gated **Wasm Superoptimizer** backed by small-step operational semantics, native differential testing, and **Racket + Rosette (Z3 SMT)**.
 
 No C toolchain, no Emscripten, no custom mark-sweep collector: Shen values compile directly to WebAssembly 3.0 GC structs, arrays, and unboxed `i31ref` integers managed by the host engine's garbage collector.
 
@@ -9,7 +9,7 @@ No C toolchain, no Emscripten, no custom mark-sweep collector: Shen values compi
              │
              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │  9-Stage Nanopass Compiler (TypeScript & Self-Hosted Shen 43.7)     │
+  │  9-Stage Nanopass Compiler (TypeScript & Self-Hosted Shen 43.9)     │
   │                                                                     │
   │  L0 KL-Src ──► L1 Core ──► L2 Resolved ──► L3 Closures              │
   │    ──► L4 Tail-Marked ──► L5 ANF ──► L6 Peephole                    │
@@ -20,7 +20,7 @@ No C toolchain, no Emscripten, no custom mark-sweep collector: Shen values compi
            ┌──────────────────────┼──────────────────────┐
            ▼                      ▼                      ▼
    Browser / Node V8      Standalone Stage-2       Wasm Superoptimizer
-   Live Shen 43.7 REPL    build/shen-stage2.wasm   (Experimental)
+   Live Shen 43.9 REPL    build/shen-stage2.wasm   (Experimental)
    (T*, Prolog, YACC,     (Self-compiled Shen      Post-O2 Rewriting +
     live redefinition)     compiler, exact SHA)    Small-Step / Z3 SMT
 ```
@@ -29,8 +29,8 @@ No C toolchain, no Emscripten, no custom mark-sweep collector: Shen values compi
 
 ## Highlights
 
-- **Full Shen 43.7 on WasmGC 3.0**: Compiles and boots all 15 official Shen 43.7 `.kl` kernel files + `init.kl`, passing Prolog unification/backtracking (`einsteins-riddle.shen`), Shen-YACC (`defcc`), the T\* sequent-calculus type checker (`(tc +)`), live kernel redefinition via mutable function cells, and 20,000+ deep non-tail recursion via Fuel + `$UNWIND` continuation spilling.
-- **Self-Hosted Fixed-Point Bootstrap**: The entire Nanopass compiler is also implemented in pure Shen 43.7 (`compiler-shen/*.shen`). Stage 1 compiles itself into Stage 2 with an identical byte-for-byte `.wasm` image (`sha256(stage1) === sha256(stage2)`).
+- **Full Shen 43.9 on WasmGC 3.0**: Compiles and boots all 15 official Shen 43.9 `.kl` kernel files + `init.kl`, passing Prolog unification/backtracking (`einsteins-riddle.shen`), Shen-YACC (`defcc`), the T\* sequent-calculus type checker (`(tc +)`), live kernel redefinition via mutable function cells, and 20,000+ deep non-tail recursion via Fuel + `$UNWIND` continuation spilling.
+- **Self-Hosted Fixed-Point Bootstrap**: The entire Nanopass compiler is also implemented in pure Shen 43.9 (`compiler-shen/*.shen`). Stage 1 compiles itself into Stage 2 with an identical byte-for-byte `.wasm` image (`sha256(stage1) === sha256(stage2)`).
 - **Wasm Superoptimizer & Equivalence Verifier *(Experimental)***: Rewrites hot `O2`-compiled unboxed `i32` Wasm functions directly—either via a **Gemini CEGIS loop**, **offline Racket + Rosette (Z3 SMT) synthesis**, or **manual Wasm editing**—and gates every candidate before benchmarking live speedups.
 - **Zero-Throw `trap-error` & Native Wasm 3.0 Features**: Uses `i31ref` unboxed integers with exact IEEE-754 `-0.0`/`NaN` preservation, immutable `$Cons` cells, `return_call`/`return_call_ref` proper tail calls, `try_table`/`throw` exceptions, and null-sentinel fast paths for `hd`/`tl`/`<-address`/`value`/`string->n`.
 
@@ -54,8 +54,8 @@ npm run dev
 Open `http://localhost:3000` to access the six interactive views:
 
 1. **Compiler Workbench** — inspect every Nanopass IR transformation (`L0`→`L8`), toggle `O0`/`O2` and `deepCalls`, run `.wasm` live, and inspect WAT/hex output.
-2. **Shen 43.7 REPL** — full interactive Shen 43.7 environment compiled AOT to WasmGC with Prolog, Shen-YACC, T\* type checking, and live redefinition.
-3. **Kernel Explorer** — inspect and compile individual official Shen 43.7 `.kl` kernel files.
+2. **Shen 43.9 REPL** — full interactive Shen 43.9 environment compiled AOT to WasmGC with Prolog, Shen-YACC, T\* type checking, and live redefinition.
+3. **Kernel Explorer** — inspect and compile individual official Shen 43.9 `.kl` kernel files.
 4. **Benchmark Suite** — side-by-side `O0` vs. `O2` native WasmGC execution timings.
 5. **Superoptimizer *(Experimental)*** — post-`O2` per-function Wasm rewriting, formal equivalence verification, and live speedup benchmarking.
 6. **Architecture** — interactive breakdown of the Nanopass passes and WasmGC memory layout.
@@ -73,8 +73,8 @@ npm run -s cli -- compose --help
 npm run test:compose    # requires Python 3 and a POSIX shell
 ```
 
-The fetch step verifies pinned upstream sources, tests and the kernel's
-source-position reader against SHA-256 hashes. They stay in
+The fetch step verifies upstream sources and tests by SHA-256 and copies the
+source-position reader from the verified kernel archive. These files stay in
 `build/shen-compose/` for offline use until you clean the build directory.
 
 To use a separate project, set `SW=$PWD` in this checkout, then change into
@@ -125,7 +125,7 @@ In the **Superoptimizer** tab, choose a **Program** (from 5 built-in kernels, th
 | **Rosette + Z3 (Offline SMT Synthesis)** | **Local server only** (`npm run dev` + Racket/Rosette/Z3) | Zero-LLM offline program synthesis via [`pyrex41/wasm-superopt`](https://github.com/pyrex41/wasm-superopt). Automatically disabled in static browser deployments (GitHub Pages). |
 | **Skip AI (Manual Wasm)** | **Always available** (100% client-side) | Turns the right-hand diff pane into an editable flat Wasm assembler so you can hand-write or tweak instructions (plus `(local $x i32\|i64)` declarations) and run the exact same verifier and live speedup benchmark locally in the browser. |
 
-> **Live Demo:** [`https://pyrex41.github.io/shen-wasm/`](https://pyrex41.github.io/shen-wasm/) runs the entire Shen 43.7 WasmGC REPL, Nanopass compiler, and client-side Wasm verifier statically in the browser, with optional BYOK AI compute and a rate-limited free-tier Cloudflare Worker proxy. Server-only features (Racket + Rosette Z3 SMT) are automatically disabled on static hosting.
+> **Live Demo:** [`https://pyrex41.github.io/shen-wasm/`](https://pyrex41.github.io/shen-wasm/) runs the entire Shen WasmGC REPL, Nanopass compiler, and client-side Wasm verifier statically in the browser, with optional BYOK AI compute and a rate-limited free-tier Cloudflare Worker proxy. Server-only features (Racket + Rosette Z3 SMT) are automatically disabled on static hosting.
 
 ### Verification Stack & Honest Proof Badges
 
@@ -148,15 +148,15 @@ See [`docs/superopt.md`](docs/superopt.md) for the full CLI (`tools/rosette-supe
 
 ## Verification & Test Matrix
 
-The ShenOSKernel 43.7 sources are pinned in `shen-kernel.json` (release tag + archive SHA-256), not vendored. `npm install` (postinstall), `npm run kernel:fetch`, or `nix develop` fetches and verifies them into `vendor/shen-43.7/` and generates `src/data/shen43Kernel.ts`.
+The ShenOSKernel 43.9 sources are pinned in `shen-kernel.json` (release tag + archive SHA-256), not vendored. `npm install` (postinstall), `npm run kernel:fetch`, or `nix develop` fetches and verifies them into `vendor/shen-43.9/` and generates `src/data/shen43Kernel.ts`.
 
 All six checks can be run from the repository root:
 
 ```bash
 npm run lint             # TypeScript type check (tsc --noEmit)
-npm run test:smoke       # 9 presets (O0+O2), Phase 1 soundness & Shen 43.7 showcase
+npm run test:smoke       # 9 presets (O0+O2), Phase 1 soundness & Shen 43.9 showcase
 npm run bootstrap:shen   # Pure-Shen IEEE-754 f64 tests + 3-stage fixed-point bootstrap
-npm run test:shen-suite  # 39 Shen 43.7 certification tests on standalone build/shen-stage2.wasm (~2.3s total)
+npm run test:shen-suite  # 40 Shen 43.9 certification tests on standalone build/shen-stage2.wasm
 npm run test:rosette     # Racket + Rosette (Z3 SMT) verifier & synthesizer RackUnit suite
 npm run build            # Production Vite bundle build
 ```
@@ -164,7 +164,7 @@ npm run build            # Production Vite bundle build
 See [Prepared THORN on WasmGC](docs/thorn.md) to build Schubert's Steamroller
 and compare its proof with stock THORN.
 
-### Full Shen 43.7 Test Suite Timing
+### Historical Shen 43.7 Test Suite Timing
 
 Measured on Node.js 22+ (V8 WasmGC) running standalone `build/shen-stage2.wasm` via `npm run test:shen-suite`:
 
@@ -183,7 +183,7 @@ Measured on Node.js 22+ (V8 WasmGC) running standalone `build/shen-stage2.wasm` 
 | :--- | :--- |
 | [`docs/guide.md`](docs/guide.md) | Installation, Nix dev shell, environment variables, UI tabs, npm scripts, and troubleshooting |
 | [`docs/design.md`](docs/design.md) | 9-stage Nanopass IR pipeline, WasmGC 3.0 value tagging, IEEE-754 `-0.0`/`NaN`, zero-throw `trap-error`, Fuel + `$UNWIND`, and mutable function cells |
-| [`docs/bootstrap.md`](docs/bootstrap.md) | Self-hosted Shen 43.7 compiler (`compiler-shen/*.shen`), `"shen-wasm-meta"` standalone ABI, 3-stage fixed-point bootstrap, and Stage-2 certification |
+| [`docs/bootstrap.md`](docs/bootstrap.md) | Self-hosted Shen 43.9 compiler (`compiler-shen/*.shen`), `"shen-wasm-meta"` standalone ABI, 3-stage fixed-point bootstrap, and Stage-2 certification |
 | [`docs/superopt.md`](docs/superopt.md) | Experimental Wasm Superoptimizer architecture, CEGIS loop, all UI modes & proof badges, Racket + Rosette Z3 SMT engine, CLI flags, and server API |
 | [`docs/shen-jit-comparison.md`](docs/shen-jit-comparison.md) | Architectural, optimization, and performance comparison between `shen-wasm` and `shen-jit` |
 | [`docs/yggdrasil-shaken.md`](docs/yggdrasil-shaken.md) | Yggdrasil tree-shaken Shen 43.7 standalone WasmGC builds, binary sizes, and benchmark results |
@@ -194,7 +194,7 @@ Measured on Node.js 22+ (V8 WasmGC) running standalone `build/shen-stage2.wasm` 
 
 ```
 shen-wasm/
-├── compiler-shen/            # Pure Shen 43.7 self-hosted KL -> WasmGC 3.0 compiler
+├── compiler-shen/            # Pure Shen 43.9 self-hosted KL -> WasmGC 3.0 compiler
 │   ├── bytebuf.shen          #   Byte buffers, LEB128, UTF-8, pure-Shen IEEE-754 f64
 │   ├── wasm-opcodes.shen     #   Wasm 3.0 GC opcodes & signed s33 abstract heap types
 │   ├── passes.shen           #   Raw KLambda reader & Nanopass passes 1..6
@@ -207,11 +207,11 @@ shen-wasm/
 │   │   ├── nanopass/         #   TypeScript Nanopass framework, reader, AST, passes 1..6
 │   │   ├── wasmgc/           #   Wasm 3.0 binary encoder, lowering (passes 7..8), runtime host
 │   │   ├── superopt/         #   Flat Wasm assembler, small-step interpreter, verifier, CEGIS loop
-│   │   └── shenBoot.ts       #   Shen 43.7 browser REPL boot & bulk stream printing shim
+│   │   └── shenBoot.ts       #   Shen 43.9 browser REPL boot & bulk stream printing shim
 │   ├── components/           #   Workbench, Shen REPL, Kernel Explorer, Benchmarks, Superopt, Architecture
-│   └── data/                 #   Presets & bundled Shen 43.7 kernel sources
+│   └── data/                 #   Presets & bundled Shen 43.9 kernel sources
 ├── tools/rosette-superopt/   # Racket + Rosette (Z3 SMT) Wasm semantics, verifier, synthesizer & CLI
-├── vendor/shen-43.7/         # (gitignored) official ShenOSKernel 43.7, fetched by hash from shen-kernel.json
+├── vendor/shen-43.9/         # (gitignored) official ShenOSKernel 43.9, fetched by hash from shen-kernel.json
 ├── flake.nix                 # Reproducible Nix devShell (Node 22, Wasmtime, Racket, Z3)
 └── server.ts                 # Express + Vite server (/api/health, /api/superopt/*)
 ```

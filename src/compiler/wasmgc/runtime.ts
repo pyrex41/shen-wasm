@@ -483,7 +483,7 @@ export async function instantiateWasmGC(
   const pendingWasmBatch = new Set<string>();
   const batchDependents = new Map<string, Set<string>>();
 
-  // Tiny Shen 43.7 Prolog runtime helpers (~20 one-line defuns from prolog.kl).
+  // Tiny Shen 43.9 Prolog runtime helpers (~20 one-line defuns from prolog.kl).
   // Bundled into dynamic WasmGC batches that use Prolog so unification/binding/deref
   // run 100% in-module with zero Wasm<->JS crossings and full L2 inlining.
   const PROLOG_HELPER_DEFS: ReadonlyArray<[string, string]> = [
@@ -1609,7 +1609,7 @@ export async function instantiateWasmGC(
                 etaClosureCache.set(cacheKey, clos);
                 return clos;
               }
-              // Even if `fnName` has not been defined yet (Shen 43.7 calls shen.update-lambdatable
+              // Even if `fnName` has not been defined yet (Shen 43.9 calls shen.update-lambdatable
               // BEFORE evaluating `(defun fnName ...)`!), build a native WasmGC curried $Closure
               // whose 1-slot funcref table gets patched for direct Wasm-to-Wasm calls once compiled.
               if (!dynDef || dynDef.params.length === arity) {

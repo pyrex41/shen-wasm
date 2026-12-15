@@ -7,7 +7,7 @@
  *   shen-wasm run <file.shen>                       Load and run a .shen file on build/shen-stage2.wasm
  *   shen-wasm compile <in.kl> -o <out.wasm> [--O0|--O2]
  *                                                   Compile KLambda to a validated WasmGC .wasm binary
- *   shen-wasm repl                                  Interactive Shen 43.7 REPL on build/shen-stage2.wasm
+ *   shen-wasm repl                                  Interactive Shen 43.9 REPL on build/shen-stage2.wasm
  */
 
 import fs from 'node:fs';
@@ -23,7 +23,7 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_STAGE2_WASM = path.join(PROJECT_ROOT, 'build', 'shen-stage2.wasm');
 
 function printHelp() {
-  console.log(`shen-wasm — Shen 43.7 / KLambda WasmGC CLI
+  console.log(`shen-wasm — Shen 43.9 / KLambda WasmGC CLI
 
 Usage:
   shen-wasm eval '<expr>'
@@ -39,7 +39,7 @@ Usage:
       Run shen-compose on stage 2. Use compose --help for options.
 
   shen-wasm repl
-      Start an interactive Shen 43.7 REPL on build/shen-stage2.wasm.
+      Start an interactive Shen 43.9 REPL on build/shen-stage2.wasm.
 
 Options:
   -h, --help      Show this help message
@@ -251,7 +251,7 @@ function isBalanced(input) {
 async function cmdRepl() {
   const t0 = performance.now();
   const instance = await bootStage2(process.cwd());
-  console.log(`Shen 43.7 (WasmGC) ready in ${(performance.now() - t0).toFixed(0)}ms. Type :quit or Ctrl-D to exit.`);
+  console.log(`Shen 43.9 (WasmGC) ready in ${(performance.now() - t0).toFixed(0)}ms. Type :quit or Ctrl-D to exit.`);
 
   const rl = readline.createInterface({
     input: process.stdin,

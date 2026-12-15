@@ -1,9 +1,9 @@
 \\ ============================================================================
-\\ bytebuf.shen — Pure Shen 43.7 O(1) Growable Byte/Vector Buffers,
+\\ bytebuf.shen — Pure Shen 43.9 O(1) Growable Byte/Vector Buffers,
 \\                LEB128, IEEE-754 f64 Encoding, UTF-8, & Deterministic Tables
 \\ ============================================================================
 
-\\ ---- Integer Floor / Div / Mod Helpers (pure Shen 43.7 arithmetic) ----
+\\ ---- Integer Floor / Div / Mod Helpers (pure Shen 43.9 arithmetic) ----
 
 (define bb.floor-pos-step
   X Lo Step -> (if (>= (+ Lo Step) X)

@@ -1,7 +1,7 @@
 /**
- * Full Shen 43.7 WasmGC Kernel Bootloader & Live REPL Engine
+ * Full Shen 43.9 WasmGC Kernel Bootloader & Live REPL Engine
  *
- * Compiles all 15 official Shen 43.7 .kl kernel files + init.kl (~737 defuns)
+ * Compiles all 15 official Shen 43.9 .kl kernel files + init.kl (~737 defuns)
  * through the 9-stage Nanopass compiler with:
  *   - O2 optimizations (native Wasm 3.0 try_table, zero-throw local-branch trap-error, ref.eq)
  *   - Fuel + $UNWIND deep non-tail call continuation spilling
@@ -106,7 +106,7 @@ function getCompiledShen43Artifact() {
 }
 
 /**
- * Compile (cached across resets) and instantiate a fresh live Shen 43.7 WasmGC image.
+ * Compile (cached across resets) and instantiate a fresh live Shen 43.9 WasmGC image.
  */
 export async function bootShen43WasmGC(): Promise<ShenReplSession> {
   const comp = getCompiledShen43Artifact();

@@ -1,9 +1,9 @@
 /**
  * Phase 2: 3-Stage Self-Hosting Bootstrap & Fixed-Point Verification
  *
- * Stage 0: Translate compiler-shen/*.shen -> build/compiler-shen/*.kl using Shen 43.7,
+ * Stage 0: Translate compiler-shen/*.shen -> build/compiler-shen/*.kl using Shen 43.9,
  *          unit-test pure-Shen IEEE-754 f64 serializer against JS DataView, and
- *          compile Shen 43.7 + shim + self-hosted compiler -> build/shen-stage1.wasm
+ *          compile Shen 43.9 + shim + self-hosted compiler -> build/shen-stage1.wasm
  * Stage 1: Instantiate build/shen-stage1.wasm directly from disk (reading its
  *          "shen-wasm-meta" custom section) on Node V8 WasmGC with real file streams,
  *          and run its own compiled `wasmgc.compile-files` on the EXACT same inputs
@@ -48,7 +48,7 @@ const SHEN_SELFHOST_SHIM_KL = `
 
 (defun shen-wasm.boot-globals ()
   (do (set *language* "WebAssembly GC")
-      (set *implementation* "Self-Hosted Shen 43.7 -> WasmGC 3.0")
+      (set *implementation* "Self-Hosted Shen 43.9 -> WasmGC 3.0")
       (set *release* "${SHEN_KERNEL_VERSION}")
       (set *port* "1.0")
       (set *porters* "shen-wasm")
@@ -113,11 +113,11 @@ async function main() {
 
   const shenScriptBin = process.env.SHENSCRIPT_BIN || detectTool('shenscript');
   const wasmtimeVer = detectTool('wasmtime');
-  console.log('=== Phase 2: Self-Hosted Shen 43.7 -> WasmGC 3.0 Bootstrap ===');
-  console.log(`  Stage-0 Host : ${shenScriptBin ? `ShenScript (${shenScriptBin})` : 'Stage-0 Shen 43.7 WasmGC (TS bootstrap host; SHENSCRIPT_BIN not set)'}`);
+  console.log('=== Phase 2: Self-Hosted Shen 43.9 -> WasmGC 3.0 Bootstrap ===');
+  console.log(`  Stage-0 Host : ${shenScriptBin ? `ShenScript (${shenScriptBin})` : 'Stage-0 Shen 43.9 WasmGC (TS bootstrap host; SHENSCRIPT_BIN not set)'}`);
   console.log(`  Wasmtime     : ${wasmtimeVer || 'not installed (using Node V8 WasmGC 3.0)'}`);
 
-  // Build Stage-0 Shen 43.7 host (with real Node file streams)
+  // Build Stage-0 Shen 43.9 host (with real Node file streams)
   const t0 = performance.now();
   const stage0Src = [
     ...SHEN_KERNEL_FILES.map((f) => f.source),
@@ -135,10 +135,10 @@ async function main() {
     hostIo: createNodeHostIo(ROOT),
   });
   bootShenImage(stage0Inst);
-  console.log(`  Stage-0 Shen 43.7 host booted in ${(performance.now() - t0).toFixed(0)}ms`);
+  console.log(`  Stage-0 Shen 43.9 host booted in ${(performance.now() - t0).toFixed(0)}ms`);
 
-  // Step 1: Translate compiler-shen/*.shen -> build/compiler-shen/*.kl using Shen 43.7's own compiler
-  console.log('\n[1/4] Translating compiler-shen/*.shen -> build/compiler-shen/*.kl via Shen 43.7...');
+  // Step 1: Translate compiler-shen/*.shen -> build/compiler-shen/*.kl using Shen 43.9's own compiler
+  console.log('\n[1/4] Translating compiler-shen/*.shen -> build/compiler-shen/*.kl via Shen 43.9...');
   const compilerKlPaths = [];
   for (const mod of COMPILER_SHEN_MODULES) {
     const shenPath = path.join('compiler-shen', `${mod}.shen`);
@@ -165,7 +165,7 @@ async function main() {
     compilerKlPaths.push(klPath);
   }
 
-  const kernelKlDir = path.join('vendor', 'shen-43.7', 'klambda');
+  const kernelKlDir = path.join('vendor', 'shen-43.9', 'klambda');
   const allInputKlPaths = [
     ...SHEN_KERNEL_FILES.map((f) => path.join(kernelKlDir, f.filename)),
     path.join(kernelKlDir, 'init.kl'),

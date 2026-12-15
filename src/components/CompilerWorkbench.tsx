@@ -422,7 +422,7 @@ export function CompilerWorkbench({
                     <span>Standalone Kernel Module Validated ({artifact?.stats.fnCount} functions exported)</span>
                   </div>
                   <p className="text-slate-600 leading-relaxed">
-                    This Shen 43.7 kernel module compiled and passed <code className="font-mono">WebAssembly.validate()</code>,
+                    This Shen 43.9 kernel module compiled and passed <code className="font-mono">WebAssembly.validate()</code>,
                     and imports {externalRefCount} functions from other kernel files ({Object.keys(artifact?.externalFns ?? {}).slice(0, 6).join(', ')}
                     {externalRefCount > 6 ? ', ...' : ''}). Inspect all 9 Nanopass stages and the emitted WAT/binary on the right.
                   </p>

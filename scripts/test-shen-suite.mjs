@@ -1,16 +1,16 @@
 /**
- * Phase 2: Shen 43.7 Certification Test Suite on Self-Hosted build/shen-stage2.wasm
+ * Phase 2: Shen 43.9 Certification Test Suite on Self-Hosted build/shen-stage2.wasm
  *
  * Instantiates build/shen-stage2.wasm directly from disk (with zero TS compiler involvement)
  * and certifies:
- *   - Core Shen 43.7 language, arithmetic, strings, vectors, dictionaries, exceptions
+ *   - Core Shen 43.9 language, arithmetic, strings, vectors, dictionaries, exceptions
  *   - Phase 1 soundness regressions (symbol? on closures/vectors/cons, str on non-atoms)
  *   - Prolog unification & backtracking
  *   - Shen-YACC (defcc) parser compilation
  *   - T* sequent-calculus type checker ((tc +) / (tc -))
  *   - Live kernel/function redefinition via mutable function cells
  *   - 20,000-deep non-tail recursion via Fuel + $UNWIND
- *   - Official Shen 43.7 test files from vendor/shen-43.7/tests/
+ *   - Official Shen 43.9 test files from vendor/shen-43.9/tests/
  */
 
 import assert from 'node:assert/strict';
@@ -22,7 +22,7 @@ const ROOT = process.cwd();
 const STAGE2_WASM = path.join(ROOT, 'build', 'shen-stage2.wasm');
 
 async function main() {
-  console.log('=== Phase 2: Shen 43.7 Certification Suite on build/shen-stage2.wasm ===');
+  console.log('=== Phase 2: Shen 43.9 Certification Suite on build/shen-stage2.wasm ===');
   assert.equal(fs.existsSync(STAGE2_WASM), true, `Missing ${STAGE2_WASM} — run npm run bootstrap:shen first`);
 
   const tBoot = performance.now();
@@ -56,7 +56,8 @@ async function main() {
 
   // 1. Core language & Phase 1 soundness regressions
   check('Arithmetic & lists', '(map (/. X (* X X)) [1 2 3 4 5])', '[1 4 9 16 25]');
-  check('Strings & unicode', '(cn "shen-" "43.7")', '"shen-43.7"');
+  check('Booted kernel version', '(value *version*)', '"43.9"');
+  check('Strings & unicode', '(cn "shen-" "43.9")', '"shen-43.9"');
   check('Vectors & absvector', '(let V (vector 3) (do (vector-> V 2 99) (<-vector V 2)))', '99');
   check('Dictionaries (shen.dict)', '(let D (shen.dict 16) (do (shen.dict-> D foo 42) (shen.<-dict D foo)))', '42');
   check('Soundness: (symbol? (/. X X)) => false', '(symbol? (/. X X))', 'false');
@@ -78,7 +79,7 @@ async function main() {
   check('Soundness: close on invalid stream errors', '(trap-error (close not-a-stream) (/. E "caught"))', '"caught"');
   check(
     'Soundness: read-byte & close on closed file stream error',
-    '(let S (open "vendor/shen-43.7/tests/prime.shen" in) (do (close S) [(trap-error (read-byte S) (/. E "caught-read")) (trap-error (close S) (/. E "caught-close"))]))',
+    '(let S (open "vendor/shen-43.9/tests/prime.shen" in) (do (close S) [(trap-error (read-byte S) (/. E "caught-read")) (trap-error (close S) (/. E "caught-close"))]))',
     '["caught-read" "caught-close"]'
   );
 
@@ -157,11 +158,11 @@ async function main() {
     'oops'
   );
 
-  // 7. Official vendor/shen-43.7/tests/ programs
-  const testsDir = path.join(ROOT, 'vendor', 'shen-43.7', 'tests');
+  // 7. Official vendor/shen-43.9/tests/ programs
+  const testsDir = path.join(ROOT, 'vendor', 'shen-43.9', 'tests');
   if (fs.existsSync(testsDir)) {
     const loadOfficial = (filename, expr, expected) => {
-      const rel = path.join('vendor', 'shen-43.7', 'tests', filename);
+      const rel = path.join('vendor', 'shen-43.9', 'tests', filename);
       if (!fs.existsSync(path.join(ROOT, rel))) return;
       check(
         `Official test: ${filename}`,
@@ -180,7 +181,7 @@ async function main() {
     loadOfficial('unification.shen', '(unify [f X a] [f b Y])', '[[Y | a] [X | b]]');
     loadOfficial('calculator.shen', '(do-calculation [[num 3] + [[num 4] * [num 5]]])', '23');
 
-    // 8. Official Shen 43.7 full kernel test harness (runme.shen)
+    // 8. Official Shen 43.9 full kernel test harness (runme.shen)
     if (fs.existsSync(path.join(testsDir, 'runme.shen'))) {
       const t0 = performance.now();
       const { instance: harnessInst } = await instantiateStandaloneWasm(STAGE2_WASM, testsDir);
@@ -193,11 +194,11 @@ async function main() {
         `Official runme.shen harness did not achieve 100% pass rate:\n${harnessOut.slice(-1500)}`
       );
       passed++;
-      console.log(`  PASS [${(performance.now() - t0).toFixed(0)}ms] Official Shen 43.7 kernel test harness (runme.shen: 100% pass rate)`);
+      console.log(`  PASS [${(performance.now() - t0).toFixed(0)}ms] Official Shen 43.9 kernel test harness (runme.shen: 100% pass rate)`);
     }
   }
 
-  console.log(`\nALL ${passed} SHEN 43.7 STAGE-2 CERTIFICATION TESTS PASSED!`);
+  console.log(`\nALL ${passed} SHEN 43.9 STAGE-2 CERTIFICATION TESTS PASSED!`);
 }
 
 main().catch((err) => {

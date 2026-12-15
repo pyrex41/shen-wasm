@@ -2,12 +2,12 @@
   "_comment": [
     "ShenOSKernel release this repo builds against. Not vendored: scripts/fetch-kernel.mjs and flake.nix fetch the archive, check sha256, unpack it to vendor/shen-<version>/ and generate src/data/shen43Kernel.ts from files[]."
   ],
-  "version": "43.7",
-  "tag": "shen-43.7",
-  "commit": "7b1d1305a4acab575cffda344c6048b14b0e37c7",
-  "release_date": "2026-11-19",
+  "version": "43.9",
+  "tag": "shen-43.9",
+  "commit": "27b73d288dfc82e198173b6d7b6689a1cfcb0011",
+  "release_date": "2026-12-15",
   "repo": "Shen-Language/shen-sources",
-  "sha256": "55911dd95b719aa0eaeff8fbd926fcbbb9cfafab04dc01f6e283750b9461e487",
+  "sha256": "c1f15da146c3b32e901925eacfba957dc7a2ba9908e1a4cc258a4d9e7374f63d",
   "files": [
     {
       "id": "declarations",

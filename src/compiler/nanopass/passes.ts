@@ -384,7 +384,7 @@ export const pass1DesugarControl: Nanopass<L0_Program, L1_Program> = {
   id: 'desugar-control',
   index: 1,
   name: 'Desugar Control & Forms',
-  summary: 'Lowers cond, and, or, do, and freeze into core if, let, and 1-arg lambda thunks per Shen 43.7 porting spec.',
+  summary: 'Lowers cond, and, or, do, and freeze into core if, let, and 1-arg lambda thunks per Shen 43.9 porting spec.',
   sourceLang: 'L0: KL-Src',
   targetLang: L1_SPEC,
   transform(prog) {
@@ -692,7 +692,7 @@ export const pass2AlphaResolve: Nanopass<L1_Program, L2_Program> = {
               }
             }
             // Explicit (defun ...) definitions in the program take precedence over standalone
-            // KL_PRIMITIVES fallbacks (e.g., Shen 43.7 kernel definitions of hdstr, pr).
+            // KL_PRIMITIVES fallbacks (e.g., Shen 43.9 kernel definitions of hdstr, pr).
             const arity = defunArity.get(symName);
             if (arity !== undefined) {
               if (resolvedArgs.length === arity) {

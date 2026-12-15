@@ -13,7 +13,7 @@ import { instantiateWasmGC } from '../src/compiler/wasmgc/runtime.ts';
 import { createNodeHostIo, instantiateStandaloneWasm } from './wasm-host-io.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const kernel = path.join(root, 'vendor/shen-43.7');
+const kernel = path.join(root, 'vendor/shen-43.9');
 const thorn = path.join(kernel, 'lib/thorn');
 const problem = path.join(thorn, 'Problems/schubert.shen');
 const sources = ['datatypes.shen', 'THORN20.shen'].map(name => path.join(thorn, name));

@@ -1,7 +1,7 @@
 /**
  * Yggdrasil-Shaken vs. Full-Kernel AOT WasmGC Benchmark & Verification
  *
- * For each official Shen test program in vendor/shen-43.7/tests/:
+ * For each official Shen test program in vendor/shen-43.9/tests/:
  *   1. Inlines the program with a `(define main -> <expr>)` entry point (prog.shen).
  *   2. Runs Yggdrasil twice on the same prog.shen:
  *        yggdrasil shake            prog.shen <out>/shaken   (reachable kernel slice)
@@ -39,7 +39,7 @@ import { instantiateWasmGC } from '../src/compiler/wasmgc/runtime.ts';
 import { bootShenImage, instantiateStandaloneWasm } from './wasm-host-io.mjs';
 
 const ROOT = process.cwd();
-const TESTS_DIR = path.join(ROOT, 'vendor', 'shen-43.7', 'tests');
+const TESTS_DIR = path.join(ROOT, 'vendor', 'shen-43.9', 'tests');
 const STAGE2_WASM = path.join(ROOT, 'build', 'shen-stage2.wasm');
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // Small programs finish in microseconds and V8 tiers up over the first few calls,
@@ -47,7 +47,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const WARMUP = Number(process.env.YGG_WARMUP ?? 5);
 const RUNS = Number(process.env.YGG_RUNS ?? 21);
 const STAGE2_WARM_RUNS = 3;
-// Yggdrasil's stage-1 host: this checkout's own shen-wasm CLI (kernel 43.7) unless
+// Yggdrasil's stage-1 host: this checkout's own shen-wasm CLI (kernel 43.9) unless
 // YGGDRASIL_HOST says otherwise, so the shake never depends on sibling checkouts.
 const YGG_HOST =
   process.env.YGGDRASIL_HOST ?? `${path.join(ROOT, 'node_modules', '.bin', 'tsx')} ${path.join(ROOT, 'scripts', 'shen-wasm-cli.mjs')}`;
@@ -138,6 +138,7 @@ const median = (xs) => {
 function shake(progPath, outDir, noShake) {
   const args = ['shake', ...(noShake ? ['--no-shake'] : []), progPath, outDir];
   const t0 = performance.now();
+  // Yggdrasil has its own kernel registry, separate from the stage-2 host.
   execFileSync('yggdrasil', [...args, '--kernel', '43.7'], { stdio: 'pipe', env: { ...process.env, YGGDRASIL_HOST: YGG_HOST } });
   const ms = performance.now() - t0;
   const manifest = fs.readFileSync(path.join(outDir, 'yggdrasil.manifest.txt'), 'utf8');
@@ -303,7 +304,7 @@ async function stage2Child(file, expr) {
 
   let res;
   try {
-    const load = evalTimed(`(load "vendor/shen-43.7/tests/${file}")`);
+    const load = evalTimed(`(load "vendor/shen-43.9/tests/${file}")`);
     const ex = evalTimed(expr);
     const warm = [];
     let warmOut = ex.out;
@@ -389,7 +390,7 @@ async function main() {
   const stage2Bytes = fs.statSync(STAGE2_WASM).size;
   console.log(
     `\n=== Reference only (NOT apples-to-apples): dynamic (load ...) + eval-kl on build/shen-stage2.wasm ` +
-      `(${kb(stage2Bytes)} KB, redefinable: true, Shen 43.7; fresh boot per program) ===`
+      `(${kb(stage2Bytes)} KB, redefinable: true, Shen 43.9; fresh boot per program) ===`
   );
   const rhdr = `${'Program'.padEnd(24)} ${'Status'.padEnd(6)} ${'boot ms'.padStart(9)} ${'load ms'.padStart(9)} ${'expr ms'.padStart(9)} ${'warm expr'.padStart(10)} ${'load+expr'.padStart(10)}`;
   console.log(rhdr);

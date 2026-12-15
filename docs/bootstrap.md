@@ -1,10 +1,10 @@
-# Self-Hosted Shen 43.7 Compiler & Fixed-Point Bootstrap
+# Self-Hosted Shen 43.9 Compiler & Fixed-Point Bootstrap
 
-`shen-wasm` is self-hosted: the complete KLambda → WebAssembly 3.0 GC compiler is written in pure Shen 43.7 under `compiler-shen/` and compiles itself—alongside all 15 official Shen 43.7 kernel files and `init.kl`—to a standalone `.wasm` binary that reproduces itself **byte-for-byte**.
+`shen-wasm` is self-hosted: the complete KLambda → WebAssembly 3.0 GC compiler is written in pure Shen 43.9 under `compiler-shen/` and compiles itself—alongside all 15 official Shen 43.9 kernel files and `init.kl`—to a standalone `.wasm` binary that reproduces itself **byte-for-byte**.
 
 ```
 Stage 0 (Bootstrap Host)
-  compiler-shen/*.shen ──(Shen 43.7 shen->kl-h)──► build/compiler-shen/*.kl
+  compiler-shen/*.shen ──(Shen 43.9 shen->kl-h)──► build/compiler-shen/*.kl
   kernel/*.kl + init.kl + compiler-shen/*.kl ──(Stage 0)──► build/shen-stage1.wasm
                                                                   │
                                                 SHA-256 = H1      │ instantiate standalone
@@ -59,14 +59,14 @@ npm run bootstrap:shen
 
 What `scripts/bootstrap-shen.mjs` executes:
 
-1. **Stage-0 `.shen` → `.kl` translation**: Boots Shen 43.7 (with `*maximum-print-sequence-size*` set to `1000000` so `shen.write-kl` never truncates long `cond` forms), translates all 5 `compiler-shen/*.shen` files into `build/compiler-shen/*.kl`, and writes `build/shen-wasm-shim.kl`.
+1. **Stage-0 `.shen` → `.kl` translation**: Boots Shen 43.9 (with `*maximum-print-sequence-size*` set to `1000000` so `shen.write-kl` never truncates long `cond` forms), translates all 5 `compiler-shen/*.shen` files into `build/compiler-shen/*.kl`, and writes `build/shen-wasm-shim.kl`.
 2. **Pure-Shen IEEE-754 `f64` unit tests**: Verifies all 16 float encodings bit-for-bit against `DataView.setFloat64`.
-3. **Stage 0 → Stage 1**: Compiles the 15 Shen 43.7 kernel `.kl` files + `init.kl` + shim + 5 compiler `.kl` files into `build/shen-stage1.wasm` (1,752,350 bytes), validates with `WebAssembly.validate()`, and hashes with SHA-256.
+3. **Stage 0 → Stage 1**: Compiles the 15 Shen 43.9 kernel `.kl` files + `init.kl` + shim + 5 compiler `.kl` files into `build/shen-stage1.wasm` (1,752,350 bytes), validates with `WebAssembly.validate()`, and hashes with SHA-256.
 4. **Stage 1 → Stage 2**: Instantiates `build/shen-stage1.wasm` standalone, invokes its own `wasmgc.compile-files` export on the exact same inputs to emit `build/shen-stage2.wasm`, validates with `WebAssembly.validate()`, and asserts:
 
 ```
-Stage 1 SHA-256 : a17cd1a365c507abe9931491fde8c51c40406590dbc396e7e9b269dda91c01c5
-Stage 2 SHA-256 : a17cd1a365c507abe9931491fde8c51c40406590dbc396e7e9b269dda91c01c5
+Stage 1 SHA-256 : a3dc3d090abbcde511b29dac99b9ddf450f27e20d5cf432fdfeb3caf918f235b
+Stage 2 SHA-256 : a3dc3d090abbcde511b29dac99b9ddf450f27e20d5cf432fdfeb3caf918f235b
 FIXED-POINT ACHIEVED: sha256(build/shen-stage1.wasm) === sha256(build/shen-stage2.wasm)!
 ```
 
@@ -78,16 +78,16 @@ FIXED-POINT ACHIEVED: sha256(build/shen-stage1.wasm) === sha256(build/shen-stage
 npm run test:shen-suite
 ```
 
-`scripts/test-shen-suite.mjs` boots `build/shen-stage2.wasm` standalone (~100 ms) and certifies **20 test suites** against the self-compiled image:
+`scripts/test-shen-suite.mjs` boots `build/shen-stage2.wasm` standalone (~100 ms) and certifies **40 checks** against the self-compiled image:
 
-- Core Shen 43.7 lists, higher-order functions, strings, vectors, and `shen.dict`
+- Core Shen 43.9 lists, higher-order functions, strings, vectors, and `shen.dict`
 - Phase 1 soundness regressions (`symbol?` on closures/vectors/cons, `trap-error` on `(str [1 2])`, IEEE-754 equality)
 - Prolog unification & backtracking (`defprolog` / `prolog?`)
 - Shen-YACC (`defcc`) parser generation & execution
 - T\* sequent-calculus type checker (`(tc +)`, typed factorial, ill-typed rejection, `(tc -)`)
 - Live kernel function redefinition updating already-compiled `map` callers
 - 20,000-deep non-tail `append` exercising Fuel + `$UNWIND` continuation spilling
-- Official Shen 43.7 test files loaded directly from `vendor/shen-43.7/tests/`:
+- Official Shen 43.9 test files loaded directly from `vendor/shen-43.9/tests/`:
   - `n queens.shen` (`(length (n-queens 5))` → `10`)
   - `prime.shen` (`(prime*? 97)` → `true`)
   - `bubble version 2.shen` (`(bubble-sort [3 1 4 1 5 9 2 6])` → `[9 6 5 4 3 2 1 1]`)

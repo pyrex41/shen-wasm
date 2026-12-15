@@ -1,5 +1,5 @@
 {
-  description = "shen-wasm: Self-hosted Shen 43.7 -> WebAssembly 3.0 GC compiler & Racket/Rosette Z3 SMT superoptimizer";
+  description = "shen-wasm: Self-hosted Shen 43.9 -> WebAssembly 3.0 GC compiler & Racket/Rosette Z3 SMT superoptimizer";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

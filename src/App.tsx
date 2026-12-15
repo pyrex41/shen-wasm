@@ -81,7 +81,7 @@ export default function App() {
 
   function handleOpenKernelFile(file: ShenKernelFile) {
     setSource(file.source);
-    setActiveLabel(`Shen 43.7 — ${file.filename}`);
+    setActiveLabel(`Shen 43.9 — ${file.filename}`);
     setActiveTab('compiler');
     runCompileAndExecute(file.source, optLevel, deepCalls);
   }
@@ -105,7 +105,7 @@ export default function App() {
   const navItems: Array<{ id: AppTab; label: string; tag?: string }> = [
     { id: 'compiler', label: 'Compiler' },
     { id: 'repl', label: 'Shen REPL' },
-    { id: 'kernel', label: 'Kernel 43.7' },
+    { id: 'kernel', label: 'Kernel 43.9' },
     { id: 'benchmarks', label: 'Benchmarks' },
     { id: 'superopt', label: 'Superopt', tag: 'Exp' },
     { id: 'architecture', label: 'Architecture' },

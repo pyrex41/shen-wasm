@@ -90,7 +90,7 @@ const CATEGORIES: Array<{ id: string; label: string }> = [
 ];
 
 const NANOPASS_PIPELINE_OVERVIEW = [
-  { id: 'L0', name: 'KL-Src', pass: 'Reader', rule: 'Parses Shen 43.7 .kl multi-line strings, symbols, and Shen bracket sugar.' },
+  { id: 'L0', name: 'KL-Src', pass: 'Reader', rule: 'Parses Shen 43.9 .kl multi-line strings, symbols, and Shen bracket sugar.' },
   { id: 'L1', name: 'KL-Core', pass: 'Pass 1: Desugar Control', rule: 'Eliminates cond, and, or, do, freeze into core if / let / lambda.' },
   { id: 'L2', name: 'KL-Alpha', pass: 'Pass 2: Alpha & Namespace', rule: 'Separates dual-namespace symbols into VarRef, SymLit, PrimCall, DirectCall, DynCall.' },
   { id: 'L3', name: 'KL-Closed', pass: 'Pass 3: Closure Convert', rule: 'Computes free variables, builds $Env captures, hoists lambdas & trap-error thunks.' },

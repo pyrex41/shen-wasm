@@ -1,6 +1,6 @@
 # Compiler & Runtime Design
 
-`shen-wasm` compiles KLambda (the 46-primitive intermediate language of Shen 43.7) directly to **WebAssembly 3.0 GC** binaries using a **9-stage Nanopass architecture**. Both the TypeScript compiler (`src/compiler/`) and the self-hosted Shen 43.7 compiler (`compiler-shen/`) share the exact same intermediate languages, WasmGC type layout, and runtime ABI.
+`shen-wasm` compiles KLambda (the 46-primitive intermediate language of Shen 43.9) directly to **WebAssembly 3.0 GC** binaries using a **9-stage Nanopass architecture**. Both the TypeScript compiler (`src/compiler/`) and the self-hosted Shen 43.9 compiler (`compiler-shen/`) share the exact same intermediate languages, WasmGC type layout, and runtime ABI.
 
 ---
 
@@ -21,7 +21,7 @@ Source Text (.kl / .shen)
   │
   ├─ Pass 2 (alpha-resolve)     ──► L2: KL-Resolved
   │    Alpha-renames lexical bindings, resolves defun arities (prioritizing
-  │    kernel defuns over primitive names so Shen 43.7 definitions like
+  │    kernel defuns over primitive names so Shen 43.9 definitions like
   │    symbol?, empty?, hdstr, pr are never shadowed), and records external
   │    function arities via a pre-scan pass.
   │
@@ -86,7 +86,7 @@ Every Shen value is a non-null `eqref` (`(ref eq)` in valid positions), leaving 
 
 ### Soundness Invariants
 
-- **Strict `str` on non-atoms**: `str` (`atomToStr`) raises a catchable `$shen_err` (`"str: expected an atom"`) on `$Cons` (7), `$Vec` (8), `$Closure` (9), and `$Err` (10). This ensures Shen 43.7's `(symbol? (/. X X))` and `(symbol? (absvector 0))` accurately return `false` and `writer.kl`'s `funex` formatting fallback works as specified.
+- **Strict `str` on non-atoms**: `str` (`atomToStr`) raises a catchable `$shen_err` (`"str: expected an atom"`) on `$Cons` (7), `$Vec` (8), `$Closure` (9), and `$Err` (10). This ensures Shen 43.9's `(symbol? (/. X X))` and `(symbol? (absvector 0))` accurately return `false` and `writer.kl`'s `funex` formatting fallback works as specified.
 - **IEEE-754 `-0.0` & `NaN` preservation**:
   - `$rt_from_f64` keeps `-0.0` boxed as `$Float` instead of canonicalizing it to `i31(0)` (guarded by `(x != 0) || (1/x > 0)`), preserving `-0.0`'s sign bit for byte serialization and arithmetic.
   - `$rt_eq_bool` guards its `ref.eq` fast path against `$Float` so `(= NaN NaN)` returns `false`, while comparing mixed `i31`/`$Float` pairs via `f64.eq` so `(= -0.0 0)` returns `true`.
@@ -109,7 +109,7 @@ General `trap-error` expressions lower to native Wasm 3.0 `try_table (catch $she
 
 WebAssembly has a finite native call stack (~10,000 frames in V8), whereas Shen programs routinely recurse 20,000+ levels deep in non-tail position (e.g., `append` or `map` on long lists, or recursive compilation passes).
 
-When `deepCalls: true` is enabled (always enabled for the Shen 43.7 kernel and self-hosted compiler):
+When `deepCalls: true` is enabled (always enabled for the Shen 43.9 kernel and self-hosted compiler):
 
 1. **Zero-cost fast path**: Every non-tail call decrements a global `$g_fuel` counter (initial budget `512`). As long as `$g_fuel > 0`, calls execute directly on the native Wasm stack with zero heap allocations.
 2. **Lazy continuation spilling**: When `$g_fuel` hits `0`, the callee returns the unique `$g_unwind` sentinel. Each unwinding caller allocates a compact GC `$Frame` struct capturing only its live variables (`$Env`) and a `$Fn1` resume continuation, pushes it onto the segment list (`$rt_push_frame`), and returns `$g_unwind`.

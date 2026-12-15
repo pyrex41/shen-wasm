@@ -1,5 +1,5 @@
 \\ ============================================================================
-\\ lower.shen — Pure Shen 43.7 Passes 7 & 8: WasmGC 3.0 Lowering & Binary Emitter
+\\ lower.shen — Pure Shen 43.9 Passes 7 & 8: WasmGC 3.0 Lowering & Binary Emitter
 \\              Matches src/compiler/wasmgc/lower.ts & runtime.ts ABI exactly
 \\              + Embeds "shen-wasm-meta" Wasm Custom Section for standalone boot
 \\ ============================================================================

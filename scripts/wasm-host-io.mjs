@@ -3,7 +3,7 @@
  *
  * Reads the embedded "shen-wasm-meta" Wasm Custom Section directly from any
  * .wasm binary emitted by our self-hosted Shen compiler, instantiates it via
- * runtime.ts with real buffered Node fs file streams, and boots Shen 43.7.
+ * runtime.ts with real buffered Node fs file streams, and boots Shen 43.9.
  */
 
 import fs from 'node:fs';

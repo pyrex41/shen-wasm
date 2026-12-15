@@ -1,7 +1,7 @@
 /**
  * KLambda (and Shen Surface Subset) Reader -> L0: KL-Src
  *
- * Faithfully parses official Shen 43.7 `.kl` files, including:
+ * Faithfully parses official Shen 43.9 `.kl` files, including:
  * - Multi-line string literals (as emitted by Shen's KLambda generator in dict.kl, declarations.kl, etc.)
  * - Escaped quotes inside strings
  * - Full Shen symbol identifier character set (<-address, address->, shen.dict->, *property-vector*, #type)
@@ -297,7 +297,7 @@ export function sexprToL0(s: SExpr): L0_Expr {
             };
           }
           case 'protect': {
-            // Shen 43.7 (protect X) evaluates to X (used for quoting symbols)
+            // Shen 43.9 (protect X) evaluates to X (used for quoting symbols)
             if (items.length !== 2) {
               throw new Error(`'protect' expects 1 argument`);
             }

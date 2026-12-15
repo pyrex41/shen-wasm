@@ -1,12 +1,12 @@
-import primeShen from '../../vendor/shen-43.7/tests/prime.shen?raw';
-import nQueensShen from '../../vendor/shen-43.7/tests/n queens.shen?raw';
-import bubbleV2Shen from '../../vendor/shen-43.7/tests/bubble version 2.shen?raw';
-import einsteinsRiddleShen from '../../vendor/shen-43.7/tests/einsteins-riddle.shen?raw';
-import powersetShen from '../../vendor/shen-43.7/tests/powerset.shen?raw';
-import cartprodShen from '../../vendor/shen-43.7/tests/cartprod.shen?raw';
-import changeShen from '../../vendor/shen-43.7/tests/change.shen?raw';
-import unificationShen from '../../vendor/shen-43.7/tests/unification.shen?raw';
-import calculatorShen from '../../vendor/shen-43.7/tests/calculator.shen?raw';
+import primeShen from '../../vendor/shen-43.9/tests/prime.shen?raw';
+import nQueensShen from '../../vendor/shen-43.9/tests/n queens.shen?raw';
+import bubbleV2Shen from '../../vendor/shen-43.9/tests/bubble version 2.shen?raw';
+import einsteinsRiddleShen from '../../vendor/shen-43.9/tests/einsteins-riddle.shen?raw';
+import powersetShen from '../../vendor/shen-43.9/tests/powerset.shen?raw';
+import cartprodShen from '../../vendor/shen-43.9/tests/cartprod.shen?raw';
+import changeShen from '../../vendor/shen-43.9/tests/change.shen?raw';
+import unificationShen from '../../vendor/shen-43.9/tests/unification.shen?raw';
+import calculatorShen from '../../vendor/shen-43.9/tests/calculator.shen?raw';
 
 export interface ShenSuiteBenchmarkSpec {
   id: string;

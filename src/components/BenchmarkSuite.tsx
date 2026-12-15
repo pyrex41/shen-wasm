@@ -359,15 +359,15 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
         </div>
       </div>
 
-      {/* Shen 43.7 Test Suite (9 Programs) */}
+      {/* Shen 43.9 Test Suite (9 Programs) */}
       <div className="space-y-3 pt-2">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              Shen 43.7 Test Suite (9 Programs)
+              Shen 43.9 Test Suite (9 Programs)
             </h2>
             <p className="text-xs text-slate-600">
-              Official <code className="font-mono">vendor/shen-43.7/tests/</code> programs executed on the booted Shen 43.7 WasmGC image.
+              Official <code className="font-mono">vendor/shen-43.9/tests/</code> programs executed on the booted Shen 43.9 WasmGC image.
             </p>
           </div>
           <button
@@ -377,7 +377,7 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
-            {runningShenSuite ? 'Running Shen 43.7 Suite...' : 'Run All 9 Shen Tests'}
+            {runningShenSuite ? 'Running Shen 43.9 Suite...' : 'Run All 9 Shen Tests'}
           </button>
         </div>
 
@@ -462,7 +462,7 @@ export function BenchmarkSuite({ onLoadBenchmarkCode }: BenchmarkSuiteProps) {
             Self-tail-recursive defuns lower to tight Wasm <code className="font-mono">loop</code> instructions with
             unchanged parameters kept invariant so V8 hoists <code className="font-mono">ref.cast $Closure</code> out of
             loops, while scoped CSE removes redundant <code className="font-mono">ref.cast $Cons</code> pairs (548
-            eliminated across the Shen 43.7 kernel).
+            eliminated across the Shen 43.9 kernel).
           </p>
         </div>
       </div>

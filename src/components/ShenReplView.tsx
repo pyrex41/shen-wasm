@@ -43,7 +43,7 @@ const SHEN_REPL_EXAMPLES: ReplExample[] = [
   {
     id: 'type-checker',
     title: 'Sequent Calculus Type Checker (tc +)',
-    subtitle: 'Verifies types via Shen 43.7 T* proof search',
+    subtitle: 'Verifies types via Shen 43.9 T* proof search',
     code: `(tc +)
 (define double-list
   { (list number) --> (list number) }
@@ -278,10 +278,10 @@ export function ShenReplView() {
       <div className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-slate-200">
         <div className="space-y-1">
           <h1 className="text-xl font-bold tracking-tight text-slate-900">
-            Live Shen 43.7 WasmGC REPL
+            Live Shen 43.9 WasmGC REPL
           </h1>
           <p className="text-xs text-slate-600">
-            All 15 official Shen 43.7 kernel modules and <code className="font-mono">init.kl</code> compiled
+            All 15 official Shen 43.9 kernel modules and <code className="font-mono">init.kl</code> compiled
             ahead-of-time to WebAssembly 3.0 GC with Fuel + <code className="font-mono">$UNWIND</code> deep
             calls and mutable function cells.
           </p>
@@ -371,7 +371,7 @@ export function ShenReplView() {
           <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50/70">
             <div className="flex items-center gap-2 text-xs">
               <Terminal className="w-3.5 h-3.5 text-slate-500" />
-              <span className="font-semibold text-slate-900">Shen 43.7 Interactive Session</span>
+              <span className="font-semibold text-slate-900">Shen 43.9 Interactive Session</span>
               {session && (
                 <>
                   <span aria-hidden="true" className="text-slate-300">·</span>
@@ -391,7 +391,7 @@ export function ShenReplView() {
             {booting ? (
               <div className="py-12 text-center space-y-2">
                 <div className="text-sm font-sans font-medium text-slate-800">
-                  Compiling and booting full Shen 43.7 kernel to WasmGC...
+                  Compiling and booting full Shen 43.9 kernel to WasmGC...
                 </div>
                 <div className="text-xs font-sans text-slate-500">
                   Lowering 15 kernel modules + init.kl through all 9 Nanopass stages and running (shen.initialise).
@@ -401,7 +401,7 @@ export function ShenReplView() {
               <div className="p-4 bg-red-50 border border-red-200 rounded-md space-y-1.5 text-red-700 font-sans">
                 <div className="flex items-center gap-1.5 font-semibold text-xs">
                   <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>Failed to boot Shen 43.7 WasmGC kernel</span>
+                  <span>Failed to boot Shen 43.9 WasmGC kernel</span>
                 </div>
                 <pre className="font-mono text-xs whitespace-pre-wrap text-red-600">{bootError}</pre>
               </div>
@@ -415,7 +415,7 @@ export function ShenReplView() {
 
                 {transcript.length === 0 && (
                   <div className="text-xs font-sans text-slate-500">
-                    Shen 43.7 is ready. Type any Shen expression below or click an example on the right to evaluate it live on WasmGC.
+                    Shen 43.9 is ready. Type any Shen expression below or click an example on the right to evaluate it live on WasmGC.
                   </div>
                 )}
 
@@ -482,10 +482,10 @@ export function ShenReplView() {
           </div>
         </div>
 
-        {/* RIGHT 4 COLS: Curated Shen 43.7 Showcase */}
+        {/* RIGHT 4 COLS: Curated Shen 43.9 Showcase */}
         <div className="lg:col-span-4 bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-900">Shen 43.7 Language Showcase</span>
+            <span className="text-xs font-semibold text-slate-900">Shen 43.9 Language Showcase</span>
             {session && (
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
                 <CheckCircle2 className="w-3.5 h-3.5" />

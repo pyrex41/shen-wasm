@@ -4,7 +4,7 @@
  * Verifies:
  *   1. All 9 KLambda compiler presets compile cleanly (O0 & O2), pass WebAssembly.validate(),
  *      and execute to matching results.
- *   2. Full Shen 43.7 kernel boots cleanly on WasmGC 3.0.
+ *   2. Full Shen 43.9 kernel boots cleanly on WasmGC 3.0.
  *   3. Phase 1 soundness regressions:
  *      - (symbol? (lambda X X)) -> false
  *      - (symbol? (absvector 0)) -> false
@@ -48,8 +48,8 @@ async function main() {
     console.log(`  PASS ${preset.id.padEnd(22)} => ${r2.valueText.slice(0, 60)}`);
   }
 
-  // 2. Boot full Shen 43.7 kernel & run Phase 1 soundness checks
-  console.log('\n[2/3] Booting Shen 43.7 WasmGC & verifying Phase 1 soundness + bulk printing...');
+  // 2. Boot full Shen 43.9 kernel & run Phase 1 soundness checks
+  console.log('\n[2/3] Booting Shen 43.9 WasmGC & verifying Phase 1 soundness + bulk printing...');
   const repl = await bootShen43WasmGC();
   console.log(
     `  Booted Shen ${repl.stats.version} (${repl.stats.fileCount} files, ${repl.stats.fnCount} fns, ${repl.stats.binaryBytes} bytes) in ${repl.stats.compileMs.toFixed(0)}ms + ${repl.stats.bootMs.toFixed(0)}ms`
@@ -75,7 +75,7 @@ async function main() {
   expectEval('bulk write-string printing', '(do (write-string "bulk-ok" (stoutput)) true)', 'bulk-ok');
 
   // 3. Showcase expressions
-  console.log('\n[3/3] Running Shen 43.7 showcase expressions...');
+  console.log('\n[3/3] Running Shen 43.9 showcase expressions...');
   expectEval(
     'Recursive factorial',
     '(define fact 0 -> 1 N -> (* N (fact (- N 1)))) (fact 12)',

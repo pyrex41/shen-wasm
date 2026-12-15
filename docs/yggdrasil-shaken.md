@@ -20,6 +20,8 @@ Run the benchmark/verification suite with:
 npm run test:yggdrasil   # = tsx --stack-size=4000 --expose-gc scripts/test-yggdrasil-shaken.mjs
 ```
 
+The current benchmark uses Shen 43.9 for the host and test inputs. Yggdrasil generates the AOT variants with its own 43.7 kernel. The historical results below used 43.7 throughout.
+
 This requires `yggdrasil` on `PATH` (a build that pins ShenOSKernel 43.7) and `build/shen-stage2.wasm` (`npm run bootstrap:shen`). Yggdrasil's stage-1 host is this checkout's own CLI (`tsx scripts/shen-wasm-cli.mjs`, kernel 43.7) unless `YGGDRASIL_HOST` is set, and every shake passes `--kernel 43.7`. `--stack-size=4000` is needed because compiling the full ~330 KB kernel recurses deeper than V8's default stack allows. `--expose-gc` lets the harness call `gc()` before each timed section; the harness asserts that `gc()` is available in the parent and in every child process.
 
 ---

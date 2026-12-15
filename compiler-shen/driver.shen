@@ -1,5 +1,5 @@
 \\ ============================================================================
-\\ driver.shen — Self-Hosted Shen 43.7 -> WasmGC 3.0 Compiler Entrypoints
+\\ driver.shen — Self-Hosted Shen 43.9 -> WasmGC 3.0 Compiler Entrypoints
 \\ ============================================================================
 
 (define wasmgc.read-bytes-chunk
