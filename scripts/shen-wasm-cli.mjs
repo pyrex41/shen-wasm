@@ -35,6 +35,9 @@ Usage:
   shen-wasm compile <in.kl> -o <out.wasm> [--O0|--O2]
       Compile KLambda source to a validated WasmGC .wasm binary (default: --O2).
 
+  shen-wasm compose [OPTIONS]
+      Run shen-compose on stage 2. Use compose --help for options.
+
   shen-wasm repl
       Start an interactive Shen 43.7 REPL on build/shen-stage2.wasm.
 
@@ -297,6 +300,33 @@ async function cmdRepl() {
   });
 }
 
+async function cmdCompose(args) {
+  const dir = path.join(PROJECT_ROOT, 'build', 'shen-compose');
+  const files = ['source-positions.shen', 'src/reindent.shen', 'src/compose.shen', 'src/cli.shen'];
+  if (!files.every(file => fs.existsSync(path.join(dir, file)))) {
+    throw new Error('Missing shen-compose sources. Run "npm run compose:fetch" first.');
+  }
+  const vm = await bootStage2();
+  // Construct Shen forms directly so paths and arguments never become reader input.
+  const list = (...items) => items.reduceRight((tail, x) => vm.exports.$make_cons(x, tail), vm.jsToWasm(null));
+  const symbol = name => vm.exports.$cons_hd(vm.callExport('read-from-string', vm.jsToWasm(name)));
+  const evaluate = (...items) => vm.callExport('eval', list(...items));
+  try {
+    evaluate(symbol('set'), symbol('*hush*'), vm.jsToWasm(true));
+    for (const file of files) evaluate(symbol('load'), vm.jsToWasm(path.join(dir, file)));
+    const cons = symbol('cons');
+    const argv = ['shen-compose', ...args].reduceRight(
+      (tail, arg) => list(cons, vm.jsToWasm(arg), tail), list());
+    evaluate(symbol('set'), symbol('*argv*'), argv);
+    vm.clearStdout();
+    evaluate(symbol('compose.cli.main'));
+  } catch (err) {
+    throw new Error(vm.formatError(err));
+  } finally {
+    process.stdout.write(vm.getStdout().join(''));
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length === 0 || args[0] === '-h' || args[0] === '--help') {
@@ -306,6 +336,9 @@ async function main() {
 
   const [subcmd, ...rest] = args;
   switch (subcmd) {
+    case 'compose':
+      await cmdCompose(rest);
+      break;
     case 'eval':
       await cmdEval(rest);
       break;

@@ -19,5 +19,7 @@ jobs:
       - run: npm run lint
       - run: npm run test:smoke
       - run: npm run bootstrap:shen
+      - run: npm run compose:fetch
+      - run: npm run test:compose
       - run: npm run test:shen-suite
       - run: npm run build

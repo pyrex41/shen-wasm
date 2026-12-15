@@ -60,6 +60,36 @@ Open `http://localhost:3000` to access the six interactive views:
 5. **Superoptimizer *(Experimental)*** — post-`O2` per-function Wasm rewriting, formal equivalence verification, and live speedup benchmarking.
 6. **Architecture** — interactive breakdown of the Nanopass passes and WasmGC memory layout.
 
+### Run shen-compose on Wasm
+
+The Node CLI runs [shen-compose 0.4.0](https://github.com/tizoc/shen-compose) on
+the stage-2 image. No Shen/JIT installation is required. After installing dependencies,
+run these commands from this checkout.
+
+```sh
+npm run bootstrap:shen  # skip if build/shen-stage2.wasm already exists
+npm run compose:fetch
+npm run -s cli -- compose --help
+npm run test:compose    # requires Python 3 and a POSIX shell
+```
+
+The fetch step verifies pinned upstream sources, tests and the kernel's
+source-position reader against SHA-256 hashes. They stay in
+`build/shen-compose/` for offline use until you clean the build directory.
+
+To use a separate project, set `SW=$PWD` in this checkout, then change into
+the directory containing your `compose.shen`. Create the output directory
+named in the config before generating files.
+
+```sh
+"$SW/node_modules/.bin/tsx" "$SW/scripts/shen-wasm-cli.mjs" compose --list
+"$SW/node_modules/.bin/tsx" "$SW/scripts/shen-wasm-cli.mjs" compose
+"$SW/node_modules/.bin/tsx" "$SW/scripts/shen-wasm-cli.mjs" compose --check
+```
+
+Load generated Shen with `shen-wasm eval -l generated/lib.shen -e '(example)'`,
+substituting your output path and function name.
+
 ### Environment Variables
 
 Copy `.env.example` to `.env` if running locally (all variables are server-side only):

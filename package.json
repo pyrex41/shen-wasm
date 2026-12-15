@@ -8,6 +8,8 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
+    "compose:fetch": "node scripts/fetch-compose.mjs",
+    "test:compose": "sh scripts/test-compose.sh",
     "cli": "tsx scripts/shen-wasm-cli.mjs",
     "start": "node server.ts",
     "build": "vite build",
