@@ -131,6 +131,9 @@ npm run test:rosette     # Racket + Rosette (Z3 SMT) verifier & synthesizer Rack
 npm run build            # Production Vite bundle build
 ```
 
+See [Prepared THORN on WasmGC](docs/thorn.md) to build Schubert's Steamroller
+and compare its proof with stock THORN.
+
 ### Full Shen 43.7 Test Suite Timing
 
 Measured on Node.js 22+ (V8 WasmGC) running standalone `build/shen-stage2.wasm` via `npm run test:shen-suite`:
