@@ -2272,23 +2272,52 @@
         (w.emit1 S (w.op-end))
         (l.emit-zclos-globals S ZClosFns (+ I 1) N)))
 
-(define l.build-global-section
-  SymCount DynCount ZClosFns Dyn? ->
-    (let S (bb.new 512)
-         ZCount (vb.len ZClosFns)
-         SingMut (if Dyn? 1 0)
-         SymValsCap (if Dyn? 0 (l.sym-vals-cap SymCount))
-      (do
-        (bb.uleb128 S (+ (+ (+ (+ (w.g-base-count) SymCount) DynCount) 1) ZCount))
-        (w.emit-ref-null-ty S (w.ty-nil)) (bb.push S SingMut) (w.emit-gc-u S (w.gc-struct-new) (w.ty-nil)) (w.emit1 S (w.op-end))
-        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S SingMut) (w.emit-s S (w.op-i32-const) 1) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
-        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S SingMut) (w.emit-s S (w.op-i32-const) 0) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
+\\ A closure may return through another module's map, apply1 or direct
+\\ import. Keep the marker and its pending frames in the same VM.
+(define l.drive-globals
+  -> [["$unwind" [ref-null (w.ty-unwind)] 0]
+      ["$fuel" i32 1]
+      ["$stack" [ref-null (w.ty-frame)] 1]
+      ["$seg_head" [ref-null (w.ty-frame)] 1]
+      ["$seg_tail" [ref-null (w.ty-frame)] 1]
+      ["$pending" [ref-null (w.ty-frame)] 1]])
+
+(define l.import-drive-globals
+  _ [] -> true
+  S [[Name Ty Mut] | Rest] ->
+    (do (bb.name S "drive") (bb.name S Name) (bb.push S 3)
+        (w.emit-val-type S Ty) (bb.push S Mut)
+        (l.import-drive-globals S Rest)))
+
+(define l.export-drive-globals
+  _ [] _ -> true
+  Exps [[Name | _] | Rest] I ->
+    (do (vb.push Exps [Name 3 I])
+        (l.export-drive-globals Exps Rest (+ I 1))))
+
+(define l.emit-drive-globals
+  S ->
+    (do
         (w.emit-ref-null-ty S (w.ty-unwind)) (bb.push S 0) (w.emit-gc-u S (w.gc-struct-new) (w.ty-unwind)) (w.emit1 S (w.op-end))
         (bb.push S (w.val-i32)) (bb.push S 1) (w.emit-s S (w.op-i32-const) 2048) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
         (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
-        (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))
+        (w.emit-ref-null-ty S (w.ty-frame)) (bb.push S 1) (w.emit-s S (w.op-ref-null) (w.ty-frame)) (w.emit1 S (w.op-end))))
+
+(define l.build-global-section
+  SymCount DynCount ZClosFns Dyn? DriveImports ->
+    (let S (bb.new 512)
+         ZCount (vb.len ZClosFns)
+         LocalCount (- (w.g-base-count) (p.len DriveImports))
+         SingMut (if Dyn? 1 0)
+         SymValsCap (if Dyn? 0 (l.sym-vals-cap SymCount))
+      (do
+        (bb.uleb128 S (+ (+ (+ (+ LocalCount SymCount) DynCount) 1) ZCount))
+        (if (empty? DriveImports) (l.emit-drive-globals S) true)
+        (w.emit-ref-null-ty S (w.ty-nil)) (bb.push S SingMut) (w.emit-gc-u S (w.gc-struct-new) (w.ty-nil)) (w.emit1 S (w.op-end))
+        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S SingMut) (w.emit-s S (w.op-i32-const) 1) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
+        (w.emit-ref-null-ty S (w.ty-bool)) (bb.push S SingMut) (w.emit-s S (w.op-i32-const) 0) (w.emit-gc-u S (w.gc-struct-new) (w.ty-bool)) (w.emit1 S (w.op-end))
         (l.emit-sym-globals S 0 SymCount SingMut)
         (l.emit-dyn-globals S 0 DynCount)
         (bb.push S (w.val-ref)) (bb.sleb128 S (w.ty-vec)) (bb.push S SingMut)
@@ -2767,6 +2796,7 @@
 (define lower.serialize
   Ctx ExtPairs AllFns ->
     (let AllImports (p.rev-append (p.rev (l.base-imports)) (l.ext-imports-h ExtPairs []))
+         DriveImports (if (and (l.ctx-dyn? Ctx) (l.ctx-deep? Ctx)) (l.drive-globals) [])
          ImpCount (p.len AllImports)
          FnCount (vb.len AllFns)
          TyDict (shen.dict 128)
@@ -2781,6 +2811,8 @@
                      DeclVB (vb.new 256)
                   (do
                               (vb.push ExpVB ["$err_tag" 4 (w.tag-shen-err)])
+                              (if (and (l.ctx-deep? Ctx) (not (l.ctx-dyn? Ctx)))
+                                  (l.export-drive-globals ExpVB (l.drive-globals) 0) true)
                               (l.collect-exports-and-decls AllFns ImpCount 0 FnCount ExpVB DeclVB)
                               (let Out (bb.new 65536)
                                 (do
@@ -2788,14 +2820,15 @@
                                   (bb.section Out (w.sec-type) (l.build-type-section ExtraTys))
                                   (let ImpSec (bb.new 256)
                                        Dyn? (l.ctx-dyn? Ctx)
-                                    (do (bb.uleb128 ImpSec (if Dyn? (+ ImpCount 1) ImpCount))
+                                    (do (bb.uleb128 ImpSec (if Dyn? (+ (+ ImpCount 1) (p.len DriveImports)) ImpCount))
                                         (l.emit-imports-h ImpSec AllImports ImpTys 0)
                                         (if Dyn?
                                             (do (bb.name ImpSec "host")
                                                 (bb.name ImpSec "err_tag")
                                                 (bb.push ImpSec 4)
                                                 (bb.push ImpSec 0)
-                                                (bb.uleb128 ImpSec ErrTagTy))
+                                                (bb.uleb128 ImpSec ErrTagTy)
+                                                (l.import-drive-globals ImpSec DriveImports))
                                             true)
                                         (bb.section Out (w.sec-import) ImpSec)))
                                   (let FnSec (bb.new 256)
@@ -2811,7 +2844,7 @@
                                                 (bb.push TagSec 0) (bb.uleb128 TagSec OvTagTy)))
                                         (bb.section Out (w.sec-tag) TagSec)))
                                   (bb.section Out (w.sec-global)
-                                    (l.build-global-section (tbl.len (l.ctx-sym-tbl Ctx)) (vb.len (l.ctx-dyn-names Ctx)) (l.ctx-zclos-fns Ctx) (l.ctx-dyn? Ctx)))
+                                    (l.build-global-section (tbl.len (l.ctx-sym-tbl Ctx)) (vb.len (l.ctx-dyn-names Ctx)) (l.ctx-zclos-fns Ctx) (l.ctx-dyn? Ctx) DriveImports))
                                   (let ExpSec (bb.new 1024)
                                     (do (bb.uleb128 ExpSec (vb.len ExpVB))
                                         (l.emit-exports-h ExpSec ExpVB 0 (vb.len ExpVB))

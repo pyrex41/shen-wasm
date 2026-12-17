@@ -528,7 +528,7 @@ export async function instantiateWasmGC(
     strings: string[];
     externalFns: Record<string, number>;
   } | null {
-    const selfHostedCompile = exp['fn:wasmgc.compile-dyn-kl'];
+    const selfHostedCompile = exp[artifact.deepCalls ? 'fn:wasmgc.compile-dyn-kl' : 'fn:wasmgc.compile-dyn-kl-shallow'];
     if (typeof selfHostedCompile === 'function') {
       try {
         const __dbg = (globalThis as { __shenDyn?: { n: number; bytes: number; ms: number; names: Map<string, number> } }).__shenDyn;
@@ -580,7 +580,7 @@ export async function instantiateWasmGC(
     }
     const res = compileKLambdaToWasmGC(klSource, {
       optLevel: 'O2',
-      deepCalls: false,
+      deepCalls: artifact.deepCalls,
       dynamicModule: true,
       resolveSymId: (name: string) => exp.$get_sym_id(internSymbol(name)),
     });
@@ -619,6 +619,7 @@ export async function instantiateWasmGC(
     try {
       const mod = new WebAssembly.Module(compiled.binary as BufferSource);
       const inst = new WebAssembly.Instance(mod, {
+        drive: exp,
         host: {
           ...hostImports.host,
           ...(exp.$err_tag ? { err_tag: exp.$err_tag } : {}),
@@ -898,6 +899,7 @@ export async function instantiateWasmGC(
       };
     }
     const dynImports = {
+      drive: exp,
       host: {
         ...hostImports.host,
         ...(exp.$err_tag ? { err_tag: exp.$err_tag } : {}),

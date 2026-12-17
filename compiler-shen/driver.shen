@@ -47,6 +47,10 @@
          L6 (passes.run-all Forms)
       (lower.compile-l6-dyn L6)))
 
+\\ A host without deep calls does not export any continuation globals.
+(define wasmgc.compile-dyn-kl-shallow
+  Src -> (lower.compile-l6-impl (passes.run-all (kl.read-all-str Src)) false false true))
+
 (define wasmgc.compile-files
   InPaths OutPath DeepCalls? Redef? ->
     (let Forms (wasmgc.read-kl-files-h InPaths [])

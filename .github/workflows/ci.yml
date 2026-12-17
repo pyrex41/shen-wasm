@@ -21,5 +21,68 @@ jobs:
       - run: npm run bootstrap:shen
       - run: npm run compose:fetch
       - run: npm run test:compose
+      - run: npm run test:evaluator-compose
+      - run: npm run test:evaluator
+      - uses: actions/checkout@v4
+        with:
+          repository: pyrex41/bifrost
+          ref: d667e08b0722da1133ebd0c9766f923a61fa6dff
+          path: build/bifrost-fixture
+      - name: Fetch verified native composer
+        run: |
+          file=shen-compose-0.4.0-linux-x86_64-static
+          curl -fsSL --max-time 90 --retry 2 "https://github.com/tizoc/shen-compose/releases/download/v0.4.0/$file.tar.gz" -o "$RUNNER_TEMP/$file.tar.gz"
+          echo "6ddfd5da8b1f85eb0be7afea961d8cd45c3eef349fc5bd942ab9ba3d22405199  $RUNNER_TEMP/$file.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/$file.tar.gz"
+      - name: Compare small compositions
+        run: |
+          export SHEN_COMPOSE_NATIVE="$RUNNER_TEMP/shen-compose-0.4.0-linux-x86_64-static/shen-compose"
+          export BIFROST_ROOT="$PWD/build/bifrost-fixture"
+          COMPAT_CASES=small node scripts/test-compose-compat.mjs
       - run: npm run test:shen-suite
       - run: npm run build
+
+  # Check cross-module calls and compare the production layer settings
+  # against a version-matched native shen-compose executable.
+  compose-large-input:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --legacy-peer-deps
+      - run: npm run bootstrap:shen
+      - run: npm run compose:fetch
+      - uses: actions/checkout@v4
+        with:
+          repository: pyrex41/yggdrasil
+          ref: dfff02aaba12f309d67a96d0931fc9501f401214
+          path: build/yggdrasil-fixture
+      - uses: actions/checkout@v4
+        with:
+          repository: pyrex41/bifrost
+          ref: d667e08b0722da1133ebd0c9766f923a61fa6dff
+          path: build/bifrost-fixture
+      - uses: actions/checkout@v4
+        with:
+          repository: tizoc/shen-jit
+          ref: 312aa6694ef5bcfcbb0661c5c1c00743495bbe39
+          path: build/shen-jit-fixture
+      - name: Fetch verified native composer
+        run: |
+          file=shen-compose-0.4.0-linux-x86_64-static
+          curl -fsSL --max-time 90 --retry 2 "https://github.com/tizoc/shen-compose/releases/download/v0.4.0/$file.tar.gz" -o "$RUNNER_TEMP/$file.tar.gz"
+          echo "6ddfd5da8b1f85eb0be7afea961d8cd45c3eef349fc5bd942ab9ba3d22405199  $RUNNER_TEMP/$file.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/$file.tar.gz"
+      - name: Dynamic deep-call regression
+        run: npm run test:dynamic-unwind
+      - name: Compare native and Wasm hosts
+        run: |
+          export SHEN_COMPOSE_NATIVE="$RUNNER_TEMP/shen-compose-0.4.0-linux-x86_64-static/shen-compose"
+          export YGGDRASIL_ROOT="$PWD/build/yggdrasil-fixture"
+          export BIFROST_ROOT="$PWD/build/bifrost-fixture"
+          export SHEN_JIT_ROOT="$PWD/build/shen-jit-fixture"
+          COMPAT_CASES=large node scripts/test-compose-compat.mjs

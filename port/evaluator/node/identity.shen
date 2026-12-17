@@ -1,0 +1,5 @@
+(target "evaluator.shen")
+(insert-before shen-wasm.implementation shen-wasm.boot-globals)
+(define shen-wasm.implementation -> "Self-Hosted Shen 43.9 -> WasmGC 3.0")
+(insert-before shen-wasm.os shen-wasm.boot-globals)
+(define shen-wasm.os -> "Node / WasmGC 3.0")
