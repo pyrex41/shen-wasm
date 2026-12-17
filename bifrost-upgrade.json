@@ -27,5 +27,5 @@
     "scripts/test-shen-suite.mjs",
     "src/data/evaluatorGenerated.ts"
   ],
-  "ProbeFile": "toplevel.shen"
+  "probe_file": "toplevel.shen"
 }
