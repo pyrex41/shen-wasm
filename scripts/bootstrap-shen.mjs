@@ -40,14 +40,7 @@ const STAGE2_WASM = path.join(BUILD_DIR, 'shen-stage2.wasm');
 
 const COMPILER_SHEN_MODULES = ['bytebuf', 'wasm-opcodes', 'passes', 'lower', 'driver'];
 
-const SHEN_SELFHOST_SHIM_KL = `
-(defun char-stream? (S) (= S stoutput))
-(defun read-unit-string (Stream)
-  (let B (read-byte Stream)
-    (if (< B 0) "" (n->string B))))
-
-${NODE_EVALUATOR_KL}
-`;
+const SHEN_SELFHOST_SHIM_KL = NODE_EVALUATOR_KL;
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');

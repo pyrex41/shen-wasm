@@ -1,9 +1,20 @@
 # Evaluator composition
 
-`base/evaluator.shen` contains the shared Shen reader, package and typechecking
-loop and shared boot globals. Each host layer adds its own implementation and OS identity functions. The
-minimal `char-stream?` and `read-unit-string` KLambda shims remain host-specific
-because they bootstrap the Shen image and implement different I/O.
+The upstream inputs come from the pinned kernel archive. Regeneration applies
+two layers with `--only-changed` and translates their output before the host profile.
+
+* `kernel/eval.shen` inserts a noninteractive form loop into the kernel's
+  `sources/toplevel.shen` package. It initializes and evaluates each form
+  separately so package and typechecking changes take effect immediately.
+* `launcher/eval.shen` replaces the single-form rule in
+  `extensions/launcher.shen` with a call to that loop. A changed upstream
+  rule requires review before regeneration.
+* `base/evaluator.shen` provides the stable Wasm entry point, stream predicate
+  and boot globals. Node and browser layers supply identity and character input.
+
+The stock kernel KLambda remains the bootstrap base. Only the new loop and
+specialized launcher function are included from the upstream sources.
+The interactive kernel REPL remains available unchanged.
 
 The checked-in generated Shen and KLambda files, and the generated TypeScript
 module, let the initial bootstrap run without a composer or an existing stage 2.

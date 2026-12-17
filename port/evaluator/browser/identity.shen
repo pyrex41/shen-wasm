@@ -3,3 +3,5 @@
 (define shen-wasm.implementation -> "Nanopass KLambda -> WasmGC 3.0")
 (insert-before shen-wasm.os shen-wasm.boot-globals)
 (define shen-wasm.os -> "Browser / V8 WasmGC")
+(insert-before read-unit-string shen-wasm.boot-globals)
+(define read-unit-string Stream -> (simple-error "read-unit-string is not supported in the browser REPL"))

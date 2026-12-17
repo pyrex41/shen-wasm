@@ -3,3 +3,5 @@
 (define shen-wasm.implementation -> "Self-Hosted Shen 43.9 -> WasmGC 3.0")
 (insert-before shen-wasm.os shen-wasm.boot-globals)
 (define shen-wasm.os -> "Node / WasmGC 3.0")
+(insert-before read-unit-string shen-wasm.boot-globals)
+(define read-unit-string Stream -> (let B (read-byte Stream) (if (< B 0) "" (n->string B))))

@@ -60,6 +60,8 @@ try {
   assert.match(run('native', ['--version']).out, /shen-compose 0\.4\.0/);
   const mode = process.env.COMPAT_CASES || 'all';
   if (mode !== 'large') {
+    scenario('wasm-toplevel', path.join(kernel, 'sources'), ['toplevel.shen'], path.resolve('port/evaluator/kernel'), ['--only-changed']);
+    scenario('wasm-launcher', path.join(kernel, 'extensions'), ['launcher.shen'], path.resolve('port/evaluator/launcher'), ['--only-changed']);
     for (const host of ['node', 'browser']) scenario(`evaluator-${host}`, path.resolve('port/evaluator/base'), ['evaluator.shen'], path.resolve(`port/evaluator/${host}`));
     for (const variant of ['trace', 'fault']) scenario(`bifrost-${variant}`, path.join(bifrost, 'programs'), ['fib.shen'], path.join(bifrost, `compose/layers/${variant}`));
   }

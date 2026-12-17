@@ -1,6 +1,9 @@
-
+(define char-stream? S -> (= S stoutput))
 (define shen-wasm.implementation -> "Nanopass KLambda -> WasmGC 3.0")
-(define shen-wasm.os -> "Browser / V8 WasmGC")(define shen-wasm.boot-globals
+(define shen-wasm.os -> "Browser / V8 WasmGC")
+(define read-unit-string Stream -> (simple-error "read-unit-string is not supported in the browser REPL"))
+
+(define shen-wasm.boot-globals
   -> (do (set *language* "WebAssembly GC")
          (set *implementation* (shen-wasm.implementation))
          (set *release* "43.9")
@@ -13,16 +16,5 @@
          (set *sterror* stoutput)
          true))
 
-(define shen-wasm.eval-forms
-  [] -> true
-  [Form | Forms] ->
-    (do (shen.initialise_environment)
-        (let Pkg (value shen.*package*)
-             One (shen.package-user-input Pkg [Form])
-          (do (if (value shen.*tc*)
-                  (shen.check-eval-and-print One)
-                  (shen.eval-and-print One))
-              (shen-wasm.eval-forms Forms)))))
-
 (define shen-wasm.eval-input
-  Src -> (shen-wasm.eval-forms (read-from-string Src)))
+  Src -> (shen.x.launcher.eval-string Src))
