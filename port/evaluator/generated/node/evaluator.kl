@@ -1,9 +1,15 @@
+(defun shen.wasm-eval-forms (V7) (cond ((= () V7) true) ((cons? V7) (do (shen.initialise_environment) (let W8 (value shen.*package*) (let W9 (shen.package-user-input W8 (cons (hd V7) ())) (do (if (value shen.*tc*) (shen.check-eval-and-print W9) (shen.eval-and-print W9)) (shen.wasm-eval-forms (tl V7))))))) (true (simple-error "partial function shen.wasm-eval-forms"))))
+
+(defun shen.x.launcher.eval-string (V10) (shen.wasm-eval-forms (read-from-string V10)))
+
+(defun char-stream? (V11) (= V11 stoutput))
+
 (defun shen-wasm.implementation () "Self-Hosted Shen 43.9 -> WasmGC 3.0")
 
 (defun shen-wasm.os () "Node / WasmGC 3.0")
 
+(defun read-unit-string (V12) (let W13 (read-byte V12) (if (< W13 0) "" (n->string W13))))
+
 (defun shen-wasm.boot-globals () (do (set *language* "WebAssembly GC") (do (set *implementation* (shen-wasm.implementation)) (do (set *release* "43.9") (do (set *port* "1.0") (do (set *porters* "shen-wasm") (do (set *os* (shen-wasm.os)) (do (set *home-directory* "") (do (set *stoutput* stoutput) (do (set *stinput* stinput) (do (set *sterror* stoutput) true)))))))))))
 
-(defun shen-wasm.eval-forms (V6) (cond ((= () V6) true) ((cons? V6) (do (shen.initialise_environment) (let W7 (value shen.*package*) (let W8 (shen.package-user-input W7 (cons (hd V6) ())) (do (if (value shen.*tc*) (shen.check-eval-and-print W8) (shen.eval-and-print W8)) (shen-wasm.eval-forms (tl V6))))))) (true (simple-error "partial function shen-wasm.eval-forms"))))
-
-(defun shen-wasm.eval-input (V9) (shen-wasm.eval-forms (read-from-string V9)))
+(defun shen-wasm.eval-input (V14) (shen.x.launcher.eval-string V14))

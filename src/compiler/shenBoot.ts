@@ -52,13 +52,7 @@ export interface ShenReplSession {
  * each form sequentially so `(tc +)` followed by a typed `(define ...)` works
  * in a single REPL submission.
  */
-const SHEN_BROWSER_REPL_SHIM = `
-(defun char-stream? (S) (= S stoutput))
-(defun read-unit-string (Stream)
-  (simple-error "read-unit-string is not supported in the browser REPL"))
-
-${BROWSER_EVALUATOR_KL}
-`;
+const SHEN_BROWSER_REPL_SHIM = BROWSER_EVALUATOR_KL;
 
 let cachedCompiledArtifact: ReturnType<typeof compileKLambdaToWasmGC> | null = null;
 
