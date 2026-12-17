@@ -1,11 +1,5 @@
 {
   "baseline": "43.9",
-  "digest": "c1f15da146c3b32e901925eacfba957dc7a2ba9908e1a4cc258a4d9e7374f63d",
-  "stage": [
-    "python3",
-    "-B",
-    "port/bifrost/stage.py"
-  ],
   "build": [
     "sh",
     "-ec",
@@ -16,10 +10,7 @@
     "-ec",
     "npm run test:evaluator-compose && npm run test:evaluator && node --no-liftoff --import tsx scripts/test-shen-suite.mjs"
   ],
-  "probe": [
-    "python3",
-    "port/bifrost/probe.py"
-  ],
+  "digest": "c1f15da146c3b32e901925eacfba957dc7a2ba9908e1a4cc258a4d9e7374f63d",
   "paths": [
     "shen-kernel.json",
     "port/evaluator",
@@ -28,5 +19,16 @@
     "src/data/evaluatorGenerated.ts",
     "bifrost-upgrade.json"
   ],
-  "probe_file": "toplevel.shen"
+  "probe": [
+    "python3",
+    "port/bifrost/probe.py"
+  ],
+  "probe_file": "toplevel.shen",
+  "restage": true,
+  "rolling": true,
+  "stage": [
+    "python3",
+    "-B",
+    "port/bifrost/stage.py"
+  ]
 }
