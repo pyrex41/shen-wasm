@@ -11,13 +11,27 @@ const scratch = mkdtempSync(path.join(tmpdir(), 'shen-evaluator-'));
 try {
   const outputs = {};
   const version = JSON.parse(readFileSync("shen-kernel.json", "utf8")).version;
-  const upstream = ['sources/toplevel.shen', 'extensions/launcher.shen'].map((file, i) => {
-    const layer = i === 0 ? 'kernel' : 'launcher';
+  const profile = JSON.parse(readFileSync('bifrost-port.json', 'utf8'));
+  const upstream = profile.groups.flatMap(group => {
     const dir = 'port/evaluator/generated';
-    execFileSync(tsx, [cli, 'compose', '--source', `vendor/shen-${version}/${path.dirname(file)}`,
-      '--file', path.basename(file), '--layer', `port/evaluator/${layer}`, '--only-changed',
-      '--output', dir, ...(write ? [] : ['--check'])], { stdio: 'inherit' });
-    return path.join(dir, path.basename(file));
+    const supplied = process.env.BIFROST_COMPOSED;
+    if (!supplied) {
+      execFileSync(tsx, [cli, 'compose', '--source', `vendor/shen-${version}/${group.source}`,
+        ...group.files.flatMap(file => ['--file', file]),
+        ...group.layers.flatMap(layer => ['--layer', layer]),
+        ...(group.only_changed ? ['--only-changed'] : []),
+        ...(group.reindent ? ['--reindent'] : []),
+        '--output', dir, ...(write ? [] : ['--check'])], { stdio: 'inherit' });
+    }
+    return group.files.map(file => {
+      const target = path.join(dir, file);
+      if (supplied) {
+        const input = readFileSync(path.join(supplied, file));
+        if (write) writeFileSync(target, input);
+        else if (!input.equals(readFileSync(target))) throw new Error(target + ' is stale');
+      }
+      return target;
+    });
   });
   for (const host of ['node', 'browser']) {
     const source = `port/evaluator/generated/${host}/evaluator.shen`;

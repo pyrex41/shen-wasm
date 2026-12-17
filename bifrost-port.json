@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "shen-wasm",
+  "groups": [
+    {
+      "source": "sources",
+      "files": [
+        "toplevel.shen"
+      ],
+      "layers": [
+        "port/evaluator/kernel"
+      ],
+      "only_changed": true,
+      "reindent": false
+    },
+    {
+      "source": "extensions",
+      "files": [
+        "launcher.shen"
+      ],
+      "layers": [
+        "port/evaluator/launcher"
+      ],
+      "only_changed": true,
+      "reindent": false
+    }
+  ]
+}

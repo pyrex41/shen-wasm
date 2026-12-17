@@ -24,3 +24,18 @@ translations with the Wasm host. This is a second-host consistency check, not
 native composer qualification. After bootstrap and `npm run compose:fetch`,
 run `npm run compose:evaluator` to regenerate all checked-in outputs; then run
 `npm run test:evaluator-compose` to verify them.
+
+## Optional Bifrost integration
+
+The upstream groups are declared in `bifrost-port.json`. From the repository
+root, with the kernel fetched and the evaluator tools installed, run
+
+```sh
+out=$(mktemp -d)
+bifrost kernel compose --kernel vendor/shen-43.9 --out "$out" .
+BIFROST_COMPOSED="$out/shen-wasm" npm run test:evaluator-compose
+```
+
+Only use trusted matching sources. The optional directory supplies the
+upstream fragments for both profiles. Leave BIFROST_COMPOSED unset for the
+ordinary Wasm-hosted build and independent drift check.
