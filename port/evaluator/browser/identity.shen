@@ -1,0 +1,5 @@
+(target "evaluator.shen")
+(insert-before shen-wasm.implementation shen-wasm.boot-globals)
+(define shen-wasm.implementation -> "Nanopass KLambda -> WasmGC 3.0")
+(insert-before shen-wasm.os shen-wasm.boot-globals)
+(define shen-wasm.os -> "Browser / V8 WasmGC")

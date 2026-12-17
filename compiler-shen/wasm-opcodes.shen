@@ -141,16 +141,17 @@
 (define w.tag-shen-err     -> 0)
 (define w.tag-i31-overflow -> 1)
 
-\\ ---- Fixed Globals (0..7) ----
-(define w.g-nil      -> 0)
-(define w.g-true     -> 1)
-(define w.g-false    -> 2)
-(define w.g-unwind   -> 3)
-(define w.g-fuel     -> 4)
-(define w.g-stack    -> 5)
-(define w.g-seg-head -> 6)
-(define w.g-seg-tail -> 7)
-(define w.g-pending  -> 8)
+\\ ---- Fixed Globals (0..8) ----
+\\ Imported globals come first. A dynamic module uses its VM's driver.
+(define w.g-unwind   -> 0)
+(define w.g-fuel     -> 1)
+(define w.g-stack    -> 2)
+(define w.g-seg-head -> 3)
+(define w.g-seg-tail -> 4)
+(define w.g-pending  -> 5)
+(define w.g-nil      -> 6)
+(define w.g-true     -> 7)
+(define w.g-false    -> 8)
 (define w.g-base-count -> 9)
 
 \\ ---- Fixed Host Imports (0..22) ----

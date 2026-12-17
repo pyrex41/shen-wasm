@@ -261,15 +261,16 @@ export function makePass7LowerToWasmGC(
 
       // Fixed module globals 0..8, followed by interned $Sym globals at 9..9+symbols.length-1,
       // followed by mutable function cell globals (when redefinable === true)
-      const G_NIL = 0;
-      const G_TRUE = 1;
-      const G_FALSE = 2;
-      const G_UNWIND = 3;
-      const G_FUEL = 4;
-      const G_STACK = 5;
-      const G_SEG_HEAD = 6;
-      const G_SEG_TAIL = 7;
-      const G_PENDING = 8;
+      // Imports precede definitions. Every dynamic module shares its VM's driver.
+      const G_UNWIND = 0;
+      const G_FUEL = 1;
+      const G_STACK = 2;
+      const G_SEG_HEAD = 3;
+      const G_SEG_TAIL = 4;
+      const G_PENDING = 5;
+      const G_NIL = 6;
+      const G_TRUE = 7;
+      const G_FALSE = 8;
       const SYM_GLOBAL_BASE = 9;
       const symGlobalIdx = (name: string) => SYM_GLOBAL_BASE + internSym(name);
 
@@ -432,7 +433,8 @@ export function makePass7LowerToWasmGC(
       const cExprCanUnwind = (c: L6_CExpr): boolean => {
         switch (c.tag) {
           case 'DirectCall':
-            return !c.tail && userFnIdx.has(c.fn) && (canReturnUnwind === null || canReturnUnwind.has(c.fn));
+            // An imported defun may be linked directly to a prior dynamic batch.
+            return !c.tail && (!userFnIdx.has(c.fn) || canReturnUnwind === null || canReturnUnwind.has(c.fn));
           case 'ClosureCall':
             return !c.tail;
           case 'PrimCall':
@@ -4366,6 +4368,14 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
     ];
     const typeSecPayload = encodeVec(typeEntries);
 
+    // Callbacks can return through a different module's apply1 or map.
+    // A marker must travel with its pending continuation and fuel counter.
+    const driveGlobals = !mod.deepCalls ? [] : [
+      { name: '$unwind', type: [...refNullType(TYPE_IDX.UNWIND), 0] },
+      { name: '$fuel', type: [VAL.I32, 1] },
+      ...['$stack', '$seg_head', '$seg_tail', '$pending'].map(name =>
+        ({ name, type: [...refNullType(TYPE_IDX.FRAME), 1] })),
+    ];
     // Import Section (id = 2)
     const importEntries = mod.imports.map((imp, i) => [
       ...encodeName(imp.module),
@@ -4381,6 +4391,9 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
         0x00,
         ...uleb128(errTagTypeIdx),
       ]);
+      for (const { name, type } of driveGlobals) {
+        importEntries.push([...encodeName('drive'), ...encodeName(name), 0x03, ...type]);
+      }
     }
     const importSecPayload = encodeVec(importEntries);
 
@@ -4404,10 +4417,7 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       OP.END,
     ];
     const singletonMut = mod.dynamicModule ? 0x01 : 0x00;
-    const globalEntries: number[][] = [
-      [VAL.REF, ...sleb128(TYPE_IDX.NIL), singletonMut, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.NIL), OP.END],
-      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 1, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
-      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 0, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
+    const globalEntries: number[][] = mod.dynamicModule && mod.deepCalls ? [] : [
       [VAL.REF, ...sleb128(TYPE_IDX.UNWIND), 0x00, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.UNWIND), OP.END],
       [VAL.I32, 0x01, OP.I32_CONST, ...sleb128(DEFAULT_FUEL), OP.END],
       nullFrameGlobal(), // G_STACK
@@ -4415,6 +4425,11 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
       nullFrameGlobal(), // G_SEG_TAIL
       nullFrameGlobal(), // G_PENDING
     ];
+    globalEntries.push(
+      [VAL.REF, ...sleb128(TYPE_IDX.NIL), singletonMut, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.NIL), OP.END],
+      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 1, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
+      [VAL.REF, ...sleb128(TYPE_IDX.BOOL), singletonMut, OP.I32_CONST, 0, OP.GC_PREFIX, GC.STRUCT_NEW, ...uleb128(TYPE_IDX.BOOL), OP.END],
+    );
     for (let i = 0; i < mod.symbols.length; i++) {
       const symId = mod.symbolIds ? (mod.symbolIds[i] ?? i) : i;
       globalEntries.push([
@@ -4463,6 +4478,12 @@ export const pass8EmitWasmGC: Nanopass<L7_WasmGCModule, L8_WasmGCArtifact> = {
     });
     exportNames.push('$err_tag');
     exportEntries.push([...encodeName('$err_tag'), 0x04, ...uleb128(TAG_IDX.SHEN_ERR)]);
+    if (!mod.dynamicModule) {
+      driveGlobals.forEach(({ name }, index) => {
+        exportNames.push(name);
+        exportEntries.push([...encodeName(name), 0x03, ...uleb128(index)]);
+      });
+    }
     const exportSecPayload = encodeVec(exportEntries);
 
     // Declarative Element Section (id = 9)
@@ -4598,15 +4619,20 @@ function renderWAT(mod: L7_WasmGCModule): string {
 
   lines.push('');
   lines.push('  ;; ── Canonical Singletons, Fuel/Unwind State & Interned Symbols ──');
+  const driveGlobal = (name: string, type: string, init: string) => {
+    const binding = mod.deepCalls ? `(export "$${name}") ` : '';
+    lines.push(mod.deepCalls && mod.dynamicModule
+      ? `  (import "drive" "$${name}" (global $g_${name} ${type}))`
+      : `  (global $g_${name} ${binding}${type} ${init})`);
+  };
+  driveGlobal('unwind', mod.deepCalls && mod.dynamicModule ? '(ref null $Unwind)' : '(ref $Unwind)', '(struct.new $Unwind)');
+  driveGlobal('fuel', '(mut i32)', `(i32.const ${DEFAULT_FUEL})`);
+  for (const name of ['stack', 'seg_head', 'seg_tail', 'pending']) {
+    driveGlobal(name, '(mut (ref null $Frame))', '(ref.null $Frame)');
+  }
   lines.push('  (global $g_nil      (ref $Nil)               (struct.new $Nil))');
   lines.push('  (global $g_true     (ref $Bool)              (struct.new $Bool (i32.const 1)))');
   lines.push('  (global $g_false    (ref $Bool)              (struct.new $Bool (i32.const 0)))');
-  lines.push('  (global $g_unwind   (ref $Unwind)            (struct.new $Unwind))');
-  lines.push(`  (global $g_fuel     (mut i32)                (i32.const ${DEFAULT_FUEL}))`);
-  lines.push('  (global $g_stack    (mut (ref null $Frame))  (ref.null $Frame))');
-  lines.push('  (global $g_seg_head (mut (ref null $Frame))  (ref.null $Frame))');
-  lines.push('  (global $g_seg_tail (mut (ref null $Frame))  (ref.null $Frame))');
-  lines.push('  (global $g_pending  (mut (ref null $Frame))  (ref.null $Frame))');
   mod.symbols.forEach((sym, i) => {
     lines.push(`  (global $sym_${i} (ref $Sym) (struct.new $Sym (i32.const ${i}))) ;; '${sym}`);
   });

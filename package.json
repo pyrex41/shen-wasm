@@ -23,7 +23,11 @@
     "test:yggdrasil": "tsx --stack-size=4000 --expose-gc scripts/test-yggdrasil-shaken.mjs",
     "test:rosette": "racket ../wasm-superopt/rosette/shen-wasm/tests.rkt",
     "kernel:fetch": "node scripts/fetch-kernel.mjs",
-    "postinstall": "node scripts/fetch-kernel.mjs"
+    "postinstall": "node scripts/fetch-kernel.mjs",
+    "test:evaluator-compose": "node scripts/check-evaluator.mjs",
+    "test:evaluator": "tsx scripts/test-evaluator.mjs",
+    "test:dynamic-unwind": "node scripts/test-dynamic-unwind.mjs",
+    "compose:evaluator": "node scripts/check-evaluator.mjs --write"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",

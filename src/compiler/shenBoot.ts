@@ -8,6 +8,7 @@
  *   - Mutable function cells so REPL redefinitions update compiled kernel callers
  */
 
+import { BROWSER_EVALUATOR_KL } from '../data/evaluatorGenerated';
 import { compileKLambdaToWasmGC } from './pipeline';
 import { instantiateWasmGC, type WasmGCInstance } from './wasmgc/runtime';
 import {
@@ -56,34 +57,7 @@ const SHEN_BROWSER_REPL_SHIM = `
 (defun read-unit-string (Stream)
   (simple-error "read-unit-string is not supported in the browser REPL"))
 
-(defun shen-wasm.boot-globals ()
-  (do (set *language* "WebAssembly GC")
-      (set *implementation* "Nanopass KLambda -> WasmGC 3.0")
-      (set *release* "${SHEN_KERNEL_VERSION}")
-      (set *port* "1.0")
-      (set *porters* "shen-wasm")
-      (set *os* "Browser / V8 WasmGC")
-      (set *home-directory* "")
-      (set *stoutput* stoutput)
-      (set *stinput* stinput)
-      (set *sterror* stoutput)
-      true))
-
-(defun shen-wasm.eval-forms (Forms)
-  (cond
-    ((= () Forms) true)
-    (true
-      (do (shen.initialise_environment)
-          (let Pkg (value shen.*package*)
-            (let One (shen.package-user-input Pkg (cons (hd Forms) ()))
-              (do (if (value shen.*tc*)
-                      (shen.check-eval-and-print One)
-                      (shen.eval-and-print One))
-                  (shen-wasm.eval-forms (tl Forms)))))))))
-
-(defun shen-wasm.eval-input (Src)
-  (let Forms (read-from-string Src)
-    (shen-wasm.eval-forms Forms)))
+${BROWSER_EVALUATOR_KL}
 `;
 
 let cachedCompiledArtifact: ReturnType<typeof compileKLambdaToWasmGC> | null = null;

@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { bootShen43WasmGC } from '../src/compiler/shenBoot.ts';
+import { SHEN_KERNEL_VERSION } from '../src/data/shen43Kernel.ts';
+
+const repl = await bootShen43WasmGC();
+const releasePattern = new RegExp(SHEN_KERNEL_VERSION.replaceAll('.', '\\.'));
+const multiple = repl.evalShen('(define evaluator-test X -> (+ X 1))\n(evaluator-test 41)');
+assert.equal(multiple.ok, true, multiple.error);
+assert.match(multiple.output, /42/);
+assert.match(repl.evalShen('(value *os*)').output, /Browser \/ V8 WasmGC/);
+assert.match(repl.evalShen('(value *implementation*)').output, /Nanopass KLambda -> WasmGC 3\.0/);
+assert.match(repl.evalShen('(value *release*)').output, releasePattern);
+const pkg = repl.evalShen('(package evaluator-test [] (define answer -> 42)) (evaluator-test.answer)');
+assert.equal(pkg.ok, true, pkg.error);
+assert.match(pkg.output, /42/);
+const unsupported = repl.evalShen('(read-unit-string (value *stinput*))');
+assert.equal(unsupported.ok, false);
+assert.match(unsupported.error, /not supported in the browser REPL/);
+const typed = repl.evalShen('(tc +) (define typed-evaluator { number --> number } X -> (+ X 1)) (typed-evaluator 41)');
+assert.equal(typed.ok, true, typed.error);
+assert.match(typed.output, /42/);
+assert.equal(repl.isTypeChecking(), true);
+assert.equal(repl.evalShen('(typed-evaluator "bad")').ok, false);
+repl.setTypeChecking(false);
+assert.equal(repl.isTypeChecking(), false);
+const scratch = mkdtempSync(path.join(tmpdir(), 'shen-evaluator-test-'));
+try {
+  const cli = path.resolve('scripts/shen-wasm-cli.mjs');
+  const run = expression => execFileSync(path.resolve('node_modules/.bin/tsx'), [cli, 'eval', '-e', expression], { encoding: 'utf8', timeout: 120000 });
+  const file = JSON.stringify(path.join(scratch, 'stream.txt'));
+  const result = run(`(value *os*) (value *implementation*) (value *release*) (package evaluator-node [] (define answer -> 42)) (evaluator-node.answer) (let O (open ${file} out) (do (write-byte 65 O) (close O) (let I (open ${file} in) (let C (read-byte I) (do (close I) C)))))`);
+  assert.match(result, /Node \/ WasmGC 3.0/);
+  assert.match(result, new RegExp(`Self-Hosted Shen ${releasePattern.source} -> WasmGC 3\\.0`));
+  assert.match(result, releasePattern);
+  assert.match(result, /42/);
+  assert.match(result, /65/);
+  assert.match(run('(tc +) (define typed-node { number --> number } X -> (+ X 1)) (typed-node 41)'), /42/);
+  assert.throws(() => run('(tc +) (+ "bad" 1)'));
+} finally { rmSync(scratch, { recursive: true, force: true }); }
+console.log('Browser and Node evaluator checks passed.');

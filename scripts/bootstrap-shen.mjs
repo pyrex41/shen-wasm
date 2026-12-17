@@ -17,12 +17,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { NODE_EVALUATOR_KL } from '../src/data/evaluatorGenerated.ts';
 import { compileKLambdaToWasmGC } from '../src/compiler/pipeline.ts';
 import { instantiateWasmGC } from '../src/compiler/wasmgc/runtime.ts';
 import {
   SHEN_KERNEL_FILES,
   SHEN_KERNEL_INIT_SOURCE,
-  SHEN_KERNEL_VERSION,
 } from '../src/data/shen43Kernel.ts';
 import {
   bootShenImage,
@@ -46,34 +46,7 @@ const SHEN_SELFHOST_SHIM_KL = `
   (let B (read-byte Stream)
     (if (< B 0) "" (n->string B))))
 
-(defun shen-wasm.boot-globals ()
-  (do (set *language* "WebAssembly GC")
-      (set *implementation* "Self-Hosted Shen 43.9 -> WasmGC 3.0")
-      (set *release* "${SHEN_KERNEL_VERSION}")
-      (set *port* "1.0")
-      (set *porters* "shen-wasm")
-      (set *os* "Node / WasmGC 3.0")
-      (set *home-directory* "")
-      (set *stoutput* stoutput)
-      (set *stinput* stinput)
-      (set *sterror* stoutput)
-      true))
-
-(defun shen-wasm.eval-forms (Forms)
-  (cond
-    ((= () Forms) true)
-    (true
-      (do (shen.initialise_environment)
-          (let Pkg (value shen.*package*)
-            (let One (shen.package-user-input Pkg (cons (hd Forms) ()))
-              (do (if (value shen.*tc*)
-                      (shen.check-eval-and-print One)
-                      (shen.eval-and-print One))
-                  (shen-wasm.eval-forms (tl Forms)))))))))
-
-(defun shen-wasm.eval-input (Src)
-  (let Forms (read-from-string Src)
-    (shen-wasm.eval-forms Forms)))
+${NODE_EVALUATOR_KL}
 `;
 
 function sha256File(filePath) {
