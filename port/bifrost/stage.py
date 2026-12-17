@@ -34,3 +34,10 @@ else:
         if old not in text:
             raise SystemExit(f"review version references in {name}")
         path.write_text(text.replace(old, v))
+
+# This port replaces its single bundled kernel. Review the next candidate
+# against the release that will be in this checkout after the PR merges.
+profile = Path("bifrost-upgrade.json")
+settings = json.loads(profile.read_text())
+settings.update(baseline=v, digest=sha)
+profile.write_text(json.dumps(settings, indent=2) + "\n")

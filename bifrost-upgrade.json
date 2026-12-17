@@ -25,7 +25,8 @@
     "port/evaluator",
     "scripts/bootstrap-shen.mjs",
     "scripts/test-shen-suite.mjs",
-    "src/data/evaluatorGenerated.ts"
+    "src/data/evaluatorGenerated.ts",
+    "bifrost-upgrade.json"
   ],
   "probe_file": "toplevel.shen"
 }
