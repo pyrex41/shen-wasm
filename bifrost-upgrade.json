@@ -1,0 +1,31 @@
+{
+  "baseline": "43.9",
+  "digest": "c1f15da146c3b32e901925eacfba957dc7a2ba9908e1a4cc258a4d9e7374f63d",
+  "stage": [
+    "python3",
+    "-B",
+    "port/bifrost/stage.py"
+  ],
+  "build": [
+    "sh",
+    "-ec",
+    "npm ci --legacy-peer-deps --ignore-scripts --no-fund --no-audit\nnode scripts/fetch-kernel.mjs --from \"$BIFROST_KERNEL\"\nnpm run bootstrap:shen\nnpm run compose:fetch\nnpm run compose:evaluator\nnpm run bootstrap:shen"
+  ],
+  "certify": [
+    "sh",
+    "-ec",
+    "npm run test:evaluator-compose && npm run test:evaluator && node --no-liftoff --import tsx scripts/test-shen-suite.mjs"
+  ],
+  "probe": [
+    "python3",
+    "port/bifrost/probe.py"
+  ],
+  "paths": [
+    "shen-kernel.json",
+    "port/evaluator",
+    "scripts/bootstrap-shen.mjs",
+    "scripts/test-shen-suite.mjs",
+    "src/data/evaluatorGenerated.ts"
+  ],
+  "ProbeFile": "toplevel.shen"
+}
