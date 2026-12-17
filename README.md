@@ -215,3 +215,21 @@ shen-wasm/
 ├── flake.nix                 # Reproducible Nix devShell (Node 22, Wasmtime, Racket, Z3)
 └── server.ts                 # Express + Vite server (/api/health, /api/superopt/*)
 ```
+
+## Bifrost upgrade adapter
+
+Use a clean committed checkout and a Bifrost CLI with `kernel upgrade`.
+The [adapter](bifrost-upgrade.json) runs in a separate clone.
+Supply SHEN_RELEASE_COMMIT and SHEN_RELEASE_DATE (YYYY-MM-DD) for a new release. npm and Node rebuild the bootstrap and both host evaluators against the verified sources. Certification includes the stage-2 suite. Rechecking an unchanged release should produce no PR.
+
+Set VERSION and SHA256 from the trusted upstream release. Commit values are
+full upstream Git IDs. Suite counts are reviewed totals for the selected
+release. SHEN_SUITE_COUNTS is a quoted pair of kernel and extension counts.
+
+```sh
+bifrost kernel upgrade "$VERSION" --sha256 "$SHA256" --execute \
+  --out "$(mktemp -d)/candidate" .
+```
+
+Inspect the staged diff under the reported clone path. Only add `--pr`
+when the local Git and gh accounts should publish the passing change.
